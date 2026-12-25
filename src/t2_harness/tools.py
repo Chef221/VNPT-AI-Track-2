@@ -1,0 +1,169 @@
+"""Công cụ giao cho model, thêm man_hinh khi dò được màn hình."""
+from __future__ import annotations
+
+import base64
+import json
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from .box import MAX_INLINE, Box
+
+if TYPE_CHECKING:
+    from .desk import Desk
+    from .screen import Screen
+
+DEFAULT_TIMEOUT, MAX_TIMEOUT = 60, 180
+MAX_IMAGE_BYTES = 6_000_000
+
+
+def make_tool(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "properties": properties, "required": list(properties) if required is None else required, "additionalProperties": False}}}
+
+
+TOOLS = [
+    make_tool("run", "Chạy lệnh bash trong máy làm việc, bắt đầu từ thư mục /app. Mỗi lần gọi là một shell mới: cd và "
+          "biến không giữ lại, tệp thì giữ. Trả mã thoát cùng stdout và stderr. Viết script Python qua heredoc được.",
+          {"command": {"type": "string", "description": "Lệnh hoặc script bash"},
+           "timeout": {"type": "integer", "description": f"Số giây tối đa, mặc định {DEFAULT_TIMEOUT}, "
+                                                         f"nhiều nhất {MAX_TIMEOUT}"}}, ["command"]),
+    make_tool("write_file", "Ghi nguyên văn nội dung ra tệp, tự tạo thư mục. Dùng cho script Python dài hoặc tệp kết quả, "
+          "khỏi phải lo dấu nháy. Ghi xong thì chạy luôn lệnh trong then_run và trả kết quả của lệnh đó.",
+          {"path": {"type": "string", "description": "Đường dẫn tuyệt đối"},
+           "content": {"type": "string", "description": "Toàn bộ nội dung tệp"},
+           "then_run": {"type": "string", "description": "Lệnh bash chạy ngay sau khi ghi, ví dụ python3 /tmp/a.py. "
+                                                         "Chỉ để chuỗi rỗng khi tệp không phải script"}},
+          ["path", "content", "then_run"]),
+    make_tool("view_image", "Mở một tệp ảnh PNG, JPEG, GIF hoặc WebP để nhìn trực tiếp nội dung.",
+          {"path": {"type": "string", "description": "Đường dẫn tuyệt đối của tệp ảnh"}}, ["path"]),
+    make_tool("finish", "Kết thúc khi mọi yêu cầu của đề đã xong và đã kiểm lại.",
+          {"summary": {"type": "string", "description": "Đã làm gì, kết quả nằm ở đâu"}}, ["summary"]),
+]
+
+
+SCREEN_ACTIONS = ["bam", "bam_dup", "go", "phim", "cuon_xuong", "cuon_len", "cuon_phai", "cuon_trai", "doc_het", "keo", "chup", "cho", "kiem"]
+NO_POINT = ("phim", "chup", "cho", "kiem")  # các bước không dùng tọa độ
+_COORD = {"type": "integer", "minimum": 0, "maximum": 1000}
+SCREEN_TOOLS = [*(t for t in TOOLS if t["function"]["name"] != "view_image"), make_tool(
+    "man_hinh", "Chạy một chuỗi bước trên màn hình, trả tối đa 8 ảnh, ảnh cuối luôn có. Tọa độ x,y từ 0..1000 theo ảnh toàn màn hình, gốc trên trái. "
+    "Mục không dùng thì điền 0 và chuỗi rỗng.\n"
+    "bam, bam_dup: bấm đơn, bấm đúp.\n"
+    "go: bấm vào ô, xóa nội dung cũ rồi nhập chu.\n"
+    "phim: nhấn phím ghi ở chu, ví dụ Return, ctrl+a, Page_Down, không bấm chuột.\n"
+    "cuon_xuong, cuon_len, cuon_phai, cuon_trai: cuộn vùng tại x,y gần một khung, hoặc đúng số nấc ghi ở chu.\n"
+    "doc_het: đọc trọn vùng cuộn tại x,y từ đầu tới cuối, giữ ảnh từng đoạn. Dùng cho tài liệu, bảng, danh sách dài hơn khung. Chưa hết thì gọi lại với chu là tiep.\n"
+    "keo: kéo chuột từ x,y tới chu dạng x2,y2.\n"
+    "chup: giữ ảnh tại bước này.\n"
+    "cho: chờ số giây ghi ở chu, tối đa 5. Bước nào cũng tự chờ màn hình đứng yên, chỉ dùng khi phần mềm tải lâu.\n"
+    "kiem: nhìn lại màn hình sau các bước trước nó, điều ghi ở chu không đúng thì các bước sau không chạy. Chu chỉ ghi mã mục và giá trị phải đang hiện, "
+    "ví dụ: đang mở phiếu PC-12, ô Quyết định hiện Từ chối.",
+    {"ghi_lai": {"type": "string", "description": "Viết trước khi chọn bước: dữ kiện mới đọc được từ các ảnh vừa nhận, từng mục kèm đủ mã, "
+                                                  "tên, số, ngày, trạng thái, dấu hay chữ đè. Ảnh sẽ bị bỏ, sau này chỉ còn phần ghi này. "
+                                                  "Không có gì mới thì ghi còn thiếu gì"},
+     "buoc": {"type": "array", "minItems": 1, "items": {
+        "type": "object", "additionalProperties": False, "required": ["loai", "x", "y", "chu"],
+        "properties": {"loai": {"type": "string", "enum": SCREEN_ACTIONS},
+                       "x": _COORD, "y": _COORD, "chu": {"type": "string"}}}}})]
+
+
+@dataclass
+class Outcome:
+    text: str
+    ok: bool = True
+    images: list[str] = field(default_factory=list)  # data URL, chỉ gửi cho model, không ghi nhật ký
+    labels: list[str] = field(default_factory=list)  # tên từng ảnh, đặt ngay trước ảnh
+    finished: bool = False
+    saved: str | None = None
+    after: str | None = None  # câu nhắc đặt ngay sau ảnh cuối
+
+    def content(self) -> str | list[dict[str, Any]]:
+        if not self.images:
+            return self.text
+        parts = []
+        for i, url in enumerate(self.images):
+            label = self.labels[i] if self.labels else f"Ảnh {i + 1}" if i else ""
+            parts.append({"type": "text", "text": "\n".join(filter(None, ("" if i else self.text, label)))})
+            parts.append({"type": "image_url", "image_url": {"url": url}})
+        if self.after:
+            parts.append({"type": "text", "text": self.after})
+        return parts
+
+
+async def execute(box: Box, name: str, raw_arguments: str, remaining: float, inline: int = MAX_INLINE,
+                  screen: Screen | None = None, desk: Desk | None = None) -> Outcome:
+    try:
+        args = json.loads(raw_arguments or "{}")
+    except ValueError as exc:
+        return Outcome(f"Tham số không phải JSON hợp lệ ({exc}). Lệnh chưa chạy, hãy gọi lại.", ok=False)
+    if not isinstance(args, dict):
+        return Outcome("Tham số phải là một object JSON. Lệnh chưa chạy.", ok=False)
+    if desk is not None:
+        if reason := desk.check(name, raw_arguments):
+            return Outcome(reason, ok=False)
+        if outcome := await desk.execute(name, args):
+            return outcome
+    if screen is not None:
+        if name == "man_hinh":
+            if desk is not None and str(args.get("ghi_lai") or "").strip():
+                desk.notes.append(str(args["ghi_lai"]).strip())
+            return await screen.act(args, remaining)
+        for key in {"run": ("command",), "write_file": ("content", "then_run", "path")}.get(name, ()):
+            value = args.get(key)
+            if isinstance(value, str) and (reason := screen.blocks(value)):
+                return Outcome(reason, ok=False)
+    if name == "run":
+        return await _run(box, args, remaining, inline)
+    if name == "write_file":
+        return await _write_file(box, args, remaining, inline)
+    if name == "view_image":
+        return await _view_image(box, args)
+    if name == "finish":
+        return Outcome(str(args.get("summary") or ""), finished=True)
+    return Outcome(f"Không có công cụ tên {name!r}.", ok=False)
+
+
+async def _run(box: Box, args: dict[str, Any], remaining: float, inline: int) -> Outcome:
+    command = args.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return Outcome("Thiếu tham số command.", ok=False)
+    try:
+        timeout = int(args.get("timeout") or DEFAULT_TIMEOUT)
+    except (TypeError, ValueError):
+        timeout = DEFAULT_TIMEOUT
+    result = await box.run(command, max(1, min(timeout, MAX_TIMEOUT, max(5, int(remaining) - 20))), inline)
+    return Outcome(f"exit={result.code}\n{result.output or '(không in gì)'}", ok=result.ok,
+                   saved=result.saved)
+
+
+async def _write_file(box: Box, args: dict[str, Any], remaining: float, inline: int) -> Outcome:
+    path, content = args.get("path"), args.get("content")
+    if not isinstance(path, str) or not path.startswith("/") or not isinstance(content, str):
+        return Outcome("Cần path là đường dẫn tuyệt đối và content là chuỗi.", ok=False)
+    written = await box.write(path, content)
+    if not written.ok:
+        return Outcome(f"Không ghi được {path}: {written.output}", ok=False)
+    if not args.get("then_run"):
+        return Outcome(written.output)
+    ran = await _run(box, {"command": args["then_run"]}, remaining, inline)
+    return Outcome(f"{written.output}\n{ran.text}", ok=ran.ok, saved=ran.saved)
+
+
+_MAGIC = ((b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpeg"), (b"GIF8", "gif"))
+
+
+async def _view_image(box: Box, args: dict[str, Any]) -> Outcome:
+    path = args.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return Outcome("Thiếu tham số path.", ok=False)
+    try:
+        data = await box.fetch(path, MAX_IMAGE_BYTES)
+    except ValueError as exc:
+        return Outcome(str(exc), ok=False)
+    except Exception as exc:  # docker cp lỗi thì báo cho model, không làm hỏng cả lượt
+        return Outcome(f"Không tải được ảnh: {type(exc).__name__}", ok=False)
+    kind = next((name for magic, name in _MAGIC if data.startswith(magic)), None)
+    if kind is None and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        kind = "webp"
+    if kind is None:
+        return Outcome(f"{path} không phải ảnh PNG, JPEG, GIF hay WebP.", ok=False)
+    return Outcome(f"Ảnh {path}", images=[f"data:image/{kind};base64,{base64.b64encode(data).decode()}"])
