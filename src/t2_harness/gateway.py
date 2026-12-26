@@ -23,9 +23,9 @@ except ImportError:
 
 NO_CHOICES = "gateway trả phản hồi không có choices"
 
-# Có lời gọi treo hẳn trong khi lời gọi khác vẫn thông. Mẩu đầu thường tới sau vài giây nên cắt sớm, giữa chừng thì chờ lâu hơn vì
-# cắt là mất phần đã sinh. Treo hai lần liền thì từ lần sau chờ gấp đôi, phòng khi gateway chậm thật.
-FIRST, SILENCE, MAX_SILENCE = 20.0, 30.0, 120.0
+# Có lời gọi treo hẳn trong khi lời gọi khác vẫn thông, gửi lại là xong, nên cắt sớm. Treo hai lần liền thì chờ mẩu đầu lâu gấp đôi,
+# phòng khi gateway chậm thật. Giữa các mẩu luôn chờ tối đa SILENCE.
+FIRST, SILENCE = 20.0, 30.0
 MAX_SERVER_ERRORS = 5  # số lần lỗi hạ tầng liên tiếp (5xx, mất kết nối) trước khi ném lỗi gốc
 
 
@@ -87,6 +87,7 @@ class Reply:
     waited: float
     retries: list[str] = field(default_factory=list)
     usage: dict | None = None
+    thought: str = ""  # chữ suy luận, chỉ dùng để viết tiếp khi phản hồi bị cắt
 
     @property
     def truncated(self) -> bool:
@@ -102,13 +103,16 @@ def _retry_after(exc: openai.APIStatusError) -> float | None:
     return value if 0 < value <= 120 else None
 
 
-def thinking_params(model: str, thinking: str) -> dict[str, Any]:
-    """Tham số lấy mẫu theo khuyến nghị của gateway. thinking: off, on, low, medium, xhigh."""
+def thinking_params(model: str, thinking: str, think: int | None = None) -> dict[str, Any]:
+    """Tham số lấy mẫu theo khuyến nghị của gateway. thinking: off, on, low, medium, xhigh. think: số token suy luận tối đa của v-pro,
+    tới đó gateway buộc model thôi nghĩ và trả lời."""
     if thinking == "off":
         return {"temperature": 0.7, "top_p": 0.8}
     params: dict[str, Any] = {"temperature": 1.0, "top_p": 0.95}
     if model.endswith("v-pro"):
         params["reasoning_effort"] = "low" if thinking == "on" else thinking
+        if think:
+            params["extra_body"] = {"thinking_token_budget": think}
     else:
         params["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
     return params
@@ -138,13 +142,13 @@ class Gateway:
 
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *, deadline: float,
                    thinking: str = "off", max_tokens: int = 16384, tool_choice: str = "auto",
-                   response_format: dict | None = None) -> Reply:
+                   response_format: dict | None = None, think: int | None = None) -> Reply:
         """Gọi một lần, tự gửi lại khi gặp 429 hoặc lỗi hạ tầng.
 
         deadline tính theo time.monotonic(). Hết giờ khi gateway vẫn lỗi thì ném đúng lỗi gốc, vì
         `track2 batch` nhận ra lỗi hạ tầng qua tên lớp lỗi.
         """
-        params = thinking_params(self.model, thinking)
+        params = thinking_params(self.model, thinking, think)
         if tools is not None:
             params.update(tools=tools, tool_choice=tool_choice)
         if response_format is not None:
@@ -161,13 +165,17 @@ class Gateway:
                 continue
             started, sent_at = time.monotonic(), time.time()
             try:
-                reply = await self._receive(params, 2 ** max(0, stalls - 1), deadline)
+                reply = await self._receive(params, FIRST if stalls < 2 else 2 * FIRST, deadline)
             except openai.RateLimitError as exc:
                 last = exc
                 retries.append("429")
                 self.pacer.block(sent_at, _retry_after(exc))
                 continue
             except (openai.APIStatusError, openai.APIConnectionError) as exc:
+                if think and "thinking_token_budget" in str(exc):  # gateway đổi phiên bản, không nhận tham số này nữa
+                    think = None
+                    params.pop("extra_body", None)
+                    continue
                 if isinstance(exc, openai.APIStatusError) and exc.status_code < 500 and exc.status_code not in (408, 409, 425):
                     raise
                 if isinstance(exc, openai.APITimeoutError) and deadline - time.monotonic() <= 1:
@@ -193,25 +201,24 @@ class Gateway:
             await asyncio.sleep(pause)
             waited += pause
 
-    async def _receive(self, params: dict[str, Any], factor: int, deadline: float) -> Reply | None:
+    async def _receive(self, params: dict[str, Any], first: float, deadline: float) -> Reply | None:
         """Nhận một phản hồi, coi im lặng quá lâu là gateway treo."""
         try:
-            return await self._stream(params, factor, deadline)
+            return await self._stream(params, first, deadline)
         except TimeoutError as exc:
             if deadline - time.monotonic() <= 1:
                 raise
             raise openai.APITimeoutError(request=httpx.Request("POST", str(self.client.base_url))) from exc
 
-    async def _stream(self, params: dict[str, Any], factor: int, deadline: float) -> Reply | None:
+    async def _stream(self, params: dict[str, Any], first: float, deadline: float) -> Reply | None:
         """Nhận phản hồi theo dòng rồi ghép lại. Trả None khi gateway không đưa lựa chọn nào."""
         # Gateway có thể giữ kết nối bằng dòng trống nên hạn đọc của HTTP chưa đủ, phải tự đếm giờ giữa hai mẩu.
         now = time.monotonic()
-        silence = min(SILENCE * factor, MAX_SILENCE, deadline - now)
-        until = min(now + FIRST * factor, now + MAX_SILENCE, deadline)
+        until = min(now + first, deadline)
         async with time_limit(until - now):
             stream = await self.client.chat.completions.create(
-                stream=True, stream_options={"include_usage": True}, timeout=silence, **params)
-        content, calls, slots, finish, usage, answered = [], [], {}, None, None, False
+                stream=True, stream_options={"include_usage": True}, timeout=min(max(first, SILENCE), deadline - now), **params)
+        content, thought, calls, slots, finish, usage, answered = [], [], [], {}, None, None, False
         head = (None, None)
         try:
             async with stream:
@@ -223,12 +230,13 @@ class Gateway:
                         chunk = await anext(chunks, None)
                     if chunk is None:
                         break
-                    until = time.monotonic() + silence + 5
+                    until = time.monotonic() + SILENCE
                     head = head if head[0] else (chunk.id, chunk.model)
                     usage = chunk.usage or usage
                     for choice in chunk.choices[:1]:
                         answered, finish = True, choice.finish_reason or finish
                         content.append(choice.delta.content or "")
+                        thought.append(getattr(choice.delta, "reasoning_content", None) or "")
                         for part in choice.delta.tool_calls or []:
                             call, name = slots.get(part.index), part.function and part.function.name
                             # Có nơi đánh cùng một số cho mọi lệnh, có nơi đổi mã ở từng mẩu: mã mới kèm tên hàm mới là lệnh khác.
@@ -258,7 +266,7 @@ class Gateway:
                 call["id"] = f"{head[0] or 'call'}_{i}"
         details = getattr(usage, "prompt_tokens_details", None)
         return Reply(
-            content="".join(content), finish_reason=finish,
+            content="".join(content), thought="".join(thought), finish_reason=finish,
             tool_calls=calls,
             response_id=head[0], model=head[1],
             prompt_tokens=getattr(usage, "prompt_tokens", 0) or 0,

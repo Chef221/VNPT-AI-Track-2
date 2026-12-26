@@ -388,7 +388,12 @@ def picture(page, f, stem):
         run("convert", source, "-fuzz", "6%", "-trim", "+repage", "-bordercolor", "#" + colors[0], "-border", "10", "-strip", crop)
         a, b = map(int, run("convert", crop, "-format", "%w %h", "info:").split())
         if min(a, b) >= 32 and a * b < w * h:
-            f, w, h = crop, a, b
+            source, f, w, h = str(crop), crop, a, b
+    grow = min(2, 2000 / max(w, h))
+    if grow > 1.2:  # chữ quét 100 dpi chỉ cao chừng 10 điểm ảnh, để nguyên thì model đọc lẫn ✓ với ✗
+        f = stem.with_suffix(".to.jpg" if page["kieu"] in ("jpg", "jpeg") else ".to.png")
+        w, h = round(w * grow), max(1, round(h * grow))
+        run("convert", source, "-filter", "Lanczos", "-resize", f"{w}x{h}!", "-strip", f)
     page.update(anh=str(f), rong=w, cao=h)
     return hashlib.sha256(Path(f).read_bytes()).hexdigest()
 
@@ -484,7 +489,7 @@ def _partial(raw):
         return tail
 
 
-async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=6000, on_reply=None) -> dict[int, str | None]:
+async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000, on_reply=None) -> dict[int, str | None]:
     result = {n: None for n, _ in pages}
     slots = asyncio.Semaphore(3)
 

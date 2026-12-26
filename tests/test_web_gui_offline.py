@@ -3,7 +3,8 @@ import json
 import unittest
 from urllib.parse import parse_qs
 
-from tests.web_gia import WebCase
+from tests.test_t2_offline import Clock
+from tests.web_gia import WebCase, web
 
 
 def form(inner, action="/luu", button="<button>Lưu</button>"):
@@ -11,6 +12,24 @@ def form(inner, action="/luu", button="<button>Lưu</button>"):
 
 
 class Sending(WebCase):
+    def test_gioi_han_doc_lai(self):
+        ns = dict(__file__=str(self.root / "lib/web.py"), __name__="web")
+        exec(web._LIB, ns)
+        clock, calls = Clock(), []
+
+        def request(url, method="GET", *args, **kwargs):
+            calls.append(method)
+            clock.offset += 5 if method == "GET" else 1
+            return dict(url=url, ma=200, json=dict(id=123, success=True))
+
+        ns.update(config=lambda: {"goc": ["http://app"]}, time=clock, request=request)
+        for start in (0, 30):
+            calls.clear()
+            jobs = [dict(ma=str(i), method="POST", url="/save", json=dict(i=i)) for i in range(start, start + 30)]
+            rows = ns["gui"](jobs)
+            self.assertEqual((calls.count("POST"), calls.count("GET")), (30, 3))
+            self.assertTrue(all(r["trang_thai"] == "DA_GUI" for r in rows))
+
     def check(self, trang="/", **job):
         return self.w.thu([dict(dict(ma="a", trang=trang), **job)])[0]
 

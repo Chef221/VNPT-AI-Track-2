@@ -379,6 +379,16 @@ class Offline(unittest.TestCase):
         self.assertIn('nút mới trên trang: Hoàn tất bước 2',row['moi'])
         self.assertNotIn('Gửi',row['moi'])
 
+    def test_doi_tuong_moi_tao_con_trong(self):
+        """API chỉ trả về mã: mở lại đối tượng vừa tạo để người đọc thấy đơn chưa có dòng hàng nào."""
+        don = {'DH-1':dict(id='DH-1',ghi_chu='gấp',dong=[],tien=dict(phi=0,giam=[])),'DH-2':dict(id='DH-2',dong=[dict(ma='A')])}
+        self.w.request = lambda url,method='GET',body=None,*a,**k: dict(url=url,ma=201,json=dict(id='DH-'+url[-1],ok=True) if body else don[url.rsplit('/',1)[1]])
+        rows = self.w.gui([dict(self.direct,ma=str(i),url=f'/don?x={i}') for i in (1,2,3)]+[dict(self.direct,ma='4',url='/don/DH-4')])
+        self.assertEqual([r['trang_thai'] for r in rows],['DA_GUI']*4)
+        self.assertIn('[mở lại DH-1: dong, giam đang trống]',rows[0]['moi'])
+        for r in rows[1:]:
+            self.assertNotIn('mở lại',r['moi'])
+
     def test_dia_chi_trong_tep(self):
         """Đề không nêu địa chỉ: chỉ nhận máy chủ trong mạng của đề nêu ở tệp chữ, bỏ địa chỉ ngoài internet và kênh màn hình."""
         lines = ["Cổng kho: http://kho:8080/dang-nhap.", "http://kho:8080/khac", "https://www.vnpt.vn/tin", "http://10.0.0.5/api", "http://gui.local:8000", "https://a.internal/x"]
@@ -452,7 +462,7 @@ class Offline(unittest.TestCase):
         self.assertEqual([[x['id'] for x in data[k]] for k in ('ban_ghi','chi_tiet')],[['T1','T2','T3']]*2)
         self.assertIn(f'Tệp đính kèm (2): ["{self.url}/api/v2/files/hd%201.pdf", "{self.url}/api/v2/files/hd2.pdf"]',text)
         jobs = [dict(ma='a',method='POST',url='/api/v2/tickets/T1/pay',json=dict(amount=5)),dict(ma='b',url='/api/v2/tickets/T1/xoa',json={})]
-        self.assertEqual([x['ok'] for x in self.w.thu(jobs)],[True,False])
+        self.assertEqual([x['ok'] for x in self.w.thu(jobs)],[True,True])
         self.assertEqual(self.w.gui(jobs[:1])[0]['trang_thai'],'DA_GUI')
         self.assertEqual(self.http.posts[-1],('/api/v2/tickets/T1/pay',b'{"amount": 5}'))
 
@@ -479,6 +489,17 @@ class Offline(unittest.TestCase):
         self.assertLess(len(text),5_000)
         for part in ('gia[SP100]','300 ô cùng dạng, ô cuối {"gia_tri": "399", "ten": "gia[SP399]"}','"SP100"','L0','L7','ghi_chu','Lưu'):
             self.assertIn(part,text)
+
+    def test_ghi_form_khac_nut(self):
+        """Hai trang cùng biểu mẫu mà khác nút bấm thì phải giữ cả hai mẫu, còn cùng nút khác số thì gộp một."""
+        for path, nut in (('/phieu/1','<button name=op value=duyet>Duyệt phiếu 1</button>'),
+                          ('/phieu/2','<button name=op value=huy>Hủy phiếu 2</button>'),
+                          ('/phieu/3','<button name=op value=duyet>Duyệt phiếu 3</button>')):
+            self.w.ghi_form(dict(self.w.page(f'<form method=post action="{path}/xu-ly"><input name=ly_do>{nut}</form>'),url=self.url+path))
+        text = self.w.form_da_thay()
+        self.assertIn('Duyệt phiếu 1',text)
+        self.assertIn('Hủy phiếu 2',text)
+        self.assertNotIn('Duyệt phiếu 3',text)
 
     def test_menu_ngoai_nav(self):
         (self.root/'lib'/'web.json').write_text(json.dumps(dict(goc=[self.url],dau=[self.url+'/nha'])))

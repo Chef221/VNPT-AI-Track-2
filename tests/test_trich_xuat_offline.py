@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -223,6 +224,61 @@ class GomTest(Nen):
         text = self.gom(self.root / "de" / "so.xlsx")
         self.co(text, "gạch ngang: A4", "nền FFFF00: dòng 6", "ghi chú ô B3: số này sai", "cột C", "ĐANG ẨN", "M7")
         self.co(self.gom(self.root / "de" / "sai_duoi.csv"), "M7", "gạch ngang: A4")
+
+    def test_json_gia_tri_le(self):
+        rows = [dict(gia={"vnd": i}, hang=[{"ma": i}], ghi_chu="a" * 250) for i in range(101)]
+        rows[11].update(gia="MIỄN_PHÍ", hang="HẾT_HÀNG")
+        rows[12].update(gia=-777, hang="ĐẶT_TRƯỚC")
+        text = self.gom(self.ghi("gia.json", json.dumps(rows, ensure_ascii=False)))
+        self.co(text, "MIỄN_PHÍ", "-777", "HẾT_HÀNG", "ĐẶT_TRƯỚC")
+
+    def test_json_web_tai_mo_ta_theo_cot(self):
+        """Tệp JSON từ web_tai: cột trong bang[].dong, nhãn trong thong_tin và dict con phải hiện giá trị hiếm, không lặp chu, và có trần khi lớn."""
+        phieu = {
+            "trang": [{
+                "url": f"http://a/ds?p={p}", "tieu_de": "DS", "chu": f"Trang {p}", "thong_tin": {},
+                "bang": [{"cot": ["Mã", "Trạng thái"], "dong": [
+                    {"Mã": f"P{p * 20 + i:02d}", "Trạng thái": "TẠM GIỮ" if p == 2 and i == 7 else "Chờ duyệt"} for i in range(20)
+                ]}], "link": [],
+            } for p in range(3)],
+            "chi_tiet": [{
+                "url": f"http://a/ct/{i}", "tieu_de": f"P{i}",
+                "chu": f"Mã: P{i:02d}\nGhi chú: {'KHÔNG TÍNH' if i == 42 else 'Bình thường'}\n{'Lưu ý ngoài khung' if i == 15 else ''}".strip(),
+                "thong_tin": {"Mã": f"P{i:02d}", "Ghi chú": "KHÔNG TÍNH" if i == 42 else "Bình thường"},
+                "bang": [
+                    {"cot": ["Hàng", "SL"], "dong": [{"Hàng": "Bút", "SL": "2"}]},
+                    {"cot": ["Người duyệt", "Kết quả"], "dong": [{"Người duyệt": "An", "Kết quả": "BẢO LƯU" if i == 31 else "Đồng ý"}]},
+                ], "link": [],
+            } for i in range(60)],
+        }
+        text = self.gom(self.ghi("web.json", json.dumps(phieu, ensure_ascii=False)))
+        self.co(text, "TẠM GIỮ", "KHÔNG TÍNH", "BẢO LƯU", "Lưu ý ngoài khung", "Trạng thái: str, trống 0, 2 giá trị", "Ghi chú: str, trống 0, 2 giá trị")
+        self.assertLess(len(text), 9000)
+        api = {
+            "ban_ghi": [{"id": f"T{i}", "status": "HOLD" if i == 35 else "OPEN"} for i in range(50)],
+            "chi_tiet": [{"id": f"T{i}", "owner": {"role": "VIP" if i == 40 else "Staff"}, "items": [{"flag": "LỖI" if i == 45 else "OK"}]} for i in range(50)],
+        }
+        self.co(self.gom(self.ghi("api.json", json.dumps(api, ensure_ascii=False))), "HOLD", "VIP", "LỖI")
+        big = {"ban_ghi": [{f"c{k}": f"ghi chú ngắn dòng {i} cột {k} khác nhau " + chr(65 + i % 26) * 15 for k in range(25)} for i in range(25)], "tong": "CUỐI TỆP"}
+        got_big = self.gom(self.ghi("big.json", json.dumps(big, ensure_ascii=False)), tran=60_000)
+        self.assertLessEqual(len(got_big), 20_500)
+        self.co(got_big, "ký tự ở giữa", "CUỐI TỆP")
+        la = [{"cot": ["Mã"], "dong": [{"Mã": i} for i in range(1000)], "chi_nhanh": "Bắc", "cuoi": 1000}]  # tệp của đề trùng tên khóa với bảng web
+        self.co(self.gom(self.ghi("la.json", json.dumps(la, ensure_ascii=False))), "Bắc", "cuoi: int")
+        don = "".join(f"<don><so>{i}</so><hang><ten>{'HÀNG LẺ' if i == 7 else 'Bút'}</ten></hang>{'' if i == 7 else '<hang><ten>Vở</ten></hang>'}</don>" for i in range(300))
+        self.co(self.gom(self.ghi("don.xml", f"<ds>{don}</ds>")), "HÀNG LẺ")  # XML một dòng hàng là object, nhiều dòng là danh sách
+        t0 = time.monotonic()
+        self.gom(self.ghi("trang.json", json.dumps([{"chu": "x" + " " * 60_000 + "y", "thong_tin": {"Mã": "1"}}] * 3)))
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_tai_lieu_dai_khong_cat_danh_sach_goc(self):
+        """Tài liệu dài hơn phần trống: danh sách tệp gốc và tệp dữ liệu nhỏ không bị trừ chỗ hai lần rồi cắt mất."""
+        rule = self.ghi("luat.txt", "Điều 1. Nội dung quy định dài dòng.\n" * 400)
+        for i in range(15):
+            self.ghi(f"goc_{i:02d}.txt", f"nội dung {i}")
+        small = self.ghi("nho.txt", "DỮ LIỆU QUAN TRỌNG CUỐI")
+        text = self.gom(small, tran=6000, tai_lieu=[rule], goc=str(self.root / "de"))
+        self.co(text, "goc_14.txt", "Không có hai tệp nào giống nhau từng byte.", "DỮ LIỆU QUAN TRỌNG CUỐI")
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,20 @@ MAX_IMAGE_BYTES = 6_000_000
 def make_tool(name: str, description: str, properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
     return {"type": "function", "function": {"name": name, "description": description, "parameters": {
         "type": "object", "properties": properties, "required": list(properties) if required is None else required, "additionalProperties": False}}}
+
+
+def unpack_arrays(tools: list[dict[str, Any]], name: str, args: dict[str, Any]) -> None:
+    """Cả hai model đôi khi gói danh sách trong một chuỗi JSON."""
+    properties = next((t["function"]["parameters"]["properties"] for t in tools if t["function"]["name"] == name), {})
+    for key, spec in properties.items():
+        if spec["type"] != "array" or not isinstance(args.get(key), str):
+            continue
+        try:
+            value = json.loads(args[key])
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, list):
+            args[key] = value
 
 
 TOOLS = [
@@ -41,25 +56,28 @@ TOOLS = [
 ]
 
 
-SCREEN_ACTIONS = ["bam", "bam_dup", "go", "phim", "cuon_xuong", "cuon_len", "cuon_phai", "cuon_trai", "doc_het", "keo", "chup", "cho", "kiem"]
+SCREEN_ACTIONS = ["bam", "bam_dup", "go", "go_tiep", "phim", "cuon_xuong", "cuon_len", "cuon_phai", "cuon_trai", "doc_het", "keo", "chup", "cho", "kiem"]
 NO_POINT = ("phim", "chup", "cho", "kiem")  # các bước không dùng tọa độ
 _COORD = {"type": "integer", "minimum": 0, "maximum": 1000}
 SCREEN_TOOLS = [*(t for t in TOOLS if t["function"]["name"] != "view_image"), make_tool(
     "man_hinh", "Chạy một chuỗi bước trên màn hình, trả tối đa 8 ảnh, ảnh cuối luôn có. Tọa độ x,y từ 0..1000 theo ảnh toàn màn hình, gốc trên trái. "
     "Mục không dùng thì điền 0 và chuỗi rỗng.\n"
     "bam, bam_dup: bấm đơn, bấm đúp.\n"
-    "go: bấm vào ô, xóa nội dung cũ rồi nhập chu.\n"
+    "go: bấm vào ô tại x,y, xóa nội dung cũ rồi nhập chu.\n"
+    "go_tiep: nhập chu ngay tại con trỏ đang đứng, không bấm, không xóa, x,y không có tác dụng. Dùng cho ô bảng tính vừa bấm hay vừa nhảy tới, trang văn bản, hộp thoại. "
+    "Bảng tính nhận nhiều ô một lần khi chu có tab giữa các cột và xuống dòng giữa các hàng. "
+    "Ngày trong bảng tính viết kiểu 2027-01-05, vì 05/01/2027 có thể bị hiểu là ngày 1 tháng 5.\n"
     "phim: nhấn phím ghi ở chu, ví dụ Return, ctrl+a, Page_Down, không bấm chuột.\n"
     "cuon_xuong, cuon_len, cuon_phai, cuon_trai: cuộn vùng tại x,y gần một khung, hoặc đúng số nấc ghi ở chu.\n"
     "doc_het: đọc trọn vùng cuộn tại x,y từ đầu tới cuối, giữ ảnh từng đoạn. Dùng cho tài liệu, bảng, danh sách dài hơn khung. Chưa hết thì gọi lại với chu là tiep.\n"
     "keo: kéo chuột từ x,y tới chu dạng x2,y2.\n"
     "chup: giữ ảnh tại bước này.\n"
-    "cho: chờ số giây ghi ở chu, tối đa 5. Bước nào cũng tự chờ màn hình đứng yên, chỉ dùng khi phần mềm tải lâu.\n"
+    "cho: chờ số giây ghi ở chu, tối đa 5, ngay sau bước vừa làm màn hình đổi thì tối đa 1. Bước nào cũng tự chờ màn hình đứng yên, chỉ dùng khi ảnh cho thấy đang tải.\n"
     "kiem: nhìn lại màn hình sau các bước trước nó, điều ghi ở chu không đúng thì các bước sau không chạy. Chu chỉ ghi mã mục và giá trị phải đang hiện, "
     "ví dụ: đang mở phiếu PC-12, ô Quyết định hiện Từ chối.",
-    {"ghi_lai": {"type": "string", "description": "Viết trước khi chọn bước: dữ kiện mới đọc được từ các ảnh vừa nhận, từng mục kèm đủ mã, "
+    {"ghi_lai": {"type": "string", "description": "Viết trước khi chọn bước, chỉ chép từ các ảnh trong tin ngay trên: từng mục đề cần, kèm đủ mã, "
                                                   "tên, số, ngày, trạng thái, dấu hay chữ đè. Ảnh sẽ bị bỏ, sau này chỉ còn phần ghi này. "
-                                                  "Không có gì mới thì ghi còn thiếu gì"},
+                                                  "Thứ của ảnh đã bỏ thì không ghi lại. Không có gì mới thì để trống"},
      "buoc": {"type": "array", "minItems": 1, "items": {
         "type": "object", "additionalProperties": False, "required": ["loai", "x", "y", "chu"],
         "properties": {"loai": {"type": "string", "enum": SCREEN_ACTIONS},
@@ -112,7 +130,7 @@ async def execute(box: Box, name: str, raw_arguments: str, remaining: float, inl
             if isinstance(value, str) and (reason := screen.blocks(value)):
                 return Outcome(reason, ok=False)
     if name == "run":
-        return await _run(box, args, remaining, inline)
+        return await _run(box, args, remaining, inline, screen)
     if name == "write_file":
         return await _write_file(box, args, remaining, inline)
     if name == "view_image":
@@ -122,7 +140,7 @@ async def execute(box: Box, name: str, raw_arguments: str, remaining: float, inl
     return Outcome(f"Không có công cụ tên {name!r}.", ok=False)
 
 
-async def _run(box: Box, args: dict[str, Any], remaining: float, inline: int) -> Outcome:
+async def _run(box: Box, args: dict[str, Any], remaining: float, inline: int, screen: Screen | None = None) -> Outcome:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         return Outcome("Thiếu tham số command.", ok=False)
@@ -131,8 +149,13 @@ async def _run(box: Box, args: dict[str, Any], remaining: float, inline: int) ->
     except (TypeError, ValueError):
         timeout = DEFAULT_TIMEOUT
     result = await box.run(command, max(1, min(timeout, MAX_TIMEOUT, max(5, int(remaining) - 20))), inline)
-    return Outcome(f"exit={result.code}\n{result.output or '(không in gì)'}", ok=result.ok,
-                   saved=result.saved)
+    text = f"exit={result.code}\n{result.output or '(không in gì)'}"
+    if screen and (hosts := " ".join(dict.fromkeys(re.findall(r"https?://(?:[^/\s@]*@)?([\w.-]*\w)(?![\w.{$-])", command)))):  # curl -s hỏng thì im lặng
+        lost = await box.run(f"for h in {hosts}; do getent ahosts $h >/dev/null 2>&1; [ $? = 2 ] && echo $h; done; true", 5)
+        if lost.ok and lost.output.strip():
+            text += (f"\nMáy chạy lệnh này không tới được {', '.join(lost.output.split())}. "
+                     "Trang của phần mềm chỉ mở được trên màn hình, bằng man_hinh.")
+    return Outcome(text, ok=result.ok, saved=result.saved)
 
 
 async def _write_file(box: Box, args: dict[str, Any], remaining: float, inline: int) -> Outcome:

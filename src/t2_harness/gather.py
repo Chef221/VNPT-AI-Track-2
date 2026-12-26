@@ -186,17 +186,32 @@ def free_text(seen):
     return len(words) >= 3 * len(seen[:300]) and 5 * sum(w[:1].islower() for w in words) >= 2 * len(words)
 
 
-def columns(rows):
+def rest_chu(r):
+    """Phần chữ trên trang chưa tách vào thong_tin, để không lặp lại hai lần."""
+    t, info = r.get("chu"), r.get("thong_tin")
+    if not (isinstance(t, str) and isinstance(info, dict) and info):
+        return t
+    return "\n".join(s for s in re.split(r"(?<!\s)\s+[·|]\s+(?=[^:·|\n]{1,40}:\s)|\n", t) if s.strip() and not (
+        (m := re.match(r"\s*([^:]{1,40}?)\s*:\s+(\S.*)", s)) and m[1] in info and (m[2].strip() == info[m[1]] or isinstance(info[m[1]], list) and m[2].strip() in info[m[1]])))
+
+
+def columns(rows, skip=()):
     """Mỗi cột: kiểu, số ô trống, mọi giá trị khác nhau khi ít, để không phải đoán từ khóa."""
     out, names = [], list(dict.fromkeys(k for r in rows for k in r))
     for name in names[:60]:
-        vals = [r.get(name) for r in rows]
+        trim = name == "chu" and "thong_tin" in skip
+        vals = [rest_chu(r) for r in rows] if trim else [r.get(name) for r in rows]
         full = [v for v in vals if v not in (None, "", [], {})]
         kinds = "/".join(k for k, _ in collections.Counter(type(v).__name__ for v in full).most_common(3)) or "trống"
+        if name in skip:
+            out.append(f"  {name}: {kinds}, trống {len(vals) - len(full)} (xem dưới)")
+            if odd := [v for v in full if not isinstance(v, (dict, list))]:
+                out[-1] += f", giá trị đơn lẻ: {short(odd)}"
+            continue
         count = collections.Counter(short(v if not isinstance(v, str) or v == v.strip() and "\n" not in v else json.dumps(v, ensure_ascii=False), 400) for v in full)
         seen = list(count)
         size, free = sum(map(len, seen)) + 3 * len(seen), free_text(seen)
-        line = f"  {name}: {kinds}, trống {len(vals) - len(full)}, {len(seen)} giá trị"
+        line = f"  {'chu (ngoài thong_tin)' if trim else name}: {kinds}, trống {len(vals) - len(full)}, {len(seen)} giá trị"
         if free and size > 2500:  # "giao trễ 3 ngày", "giao trễ 5 ngày": một mẫu câu
             alike, first = collections.Counter(), {}
             for s in seen:
@@ -217,12 +232,24 @@ def columns(rows):
 def describe(name, data, depth=0):
     rows = [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
     if rows and len(rows) * 2 >= len(data):
+        if len(rows) == len(data) and all({"cot", "dong"} <= x.keys() <= {"cot", "dong", "cuoi"} and all(isinstance(v, list) for v in x.values()) and all(isinstance(c, str) for c in x["cot"]) for x in rows):
+            groups = collections.defaultdict(list)
+            for b in rows:
+                groups[tuple(b["cot"])].append(b)
+            parts, out = list(groups.items()) if len(groups) <= 6 else [((), rows)], []
+            for i, (cot, bs) in enumerate(parts):
+                dong, cuoi = [r for b in bs for r in b["dong"]], [r for b in bs for r in b.get("cuoi") or () if isinstance(r, dict)]
+                tag = f"{name}[].dong (bảng {i + 1}/{len(parts)}, gộp {sum(bool(b['dong']) for b in bs)} bảng)" if len(parts) > 1 else f"{name}[].dong (gộp {sum(bool(b['dong']) for b in bs)} bảng)"
+                out += (describe(tag, dong, depth + 1) if dong else [f"{tag}: 0 dòng, cột {short(list(cot), 160)}"]) + (describe(tag.replace("].dong", "].cuoi"), cuoi, depth + 1) if cuoi else [])
+            return out
         odd = next((x for x in data if not isinstance(x, dict)), None)
-        out = [f"{name}: danh sách {len(data)} bản ghi" + (f", {len(data) - len(rows)} phần tử không phải object, ví dụ {short(odd, 80)}" if len(rows) < len(data) else ""), *columns(rows)]
-        out += [f"  bản ghi {i + 1}: {short(x, 900)}" for i, x in enumerate(rows[:2])] + ([f"  bản ghi cuối: {short(rows[-1], 500)}"] if len(rows) > 2 else [])
-        for key in dict.fromkeys(k for x in rows[:50] for k, v in x.items() if isinstance(v, list) and v and isinstance(v[0], dict)):
-            if depth < 2:
-                out += describe(f"{name}[].{key} (gộp)", [y for x in rows if isinstance(x.get(key), list) for y in x[key]], depth + 1)
+        kids = list(dict.fromkeys(k for x in rows for k, v in x.items() if isinstance(v, list) and v and isinstance(v[0], dict))) if depth < 3 else []
+        expand = (kids + list(dict.fromkeys(k for x in rows for k, v in x.items() if isinstance(v, dict) and v and k not in kids)))[:8]
+        out = [f"{name}: danh sách {len(data)} bản ghi" + (f", {len(data) - len(rows)} phần tử không phải object, ví dụ {short(odd, 80)}" if len(rows) < len(data) else ""), *columns(rows, expand)]
+        out += ([f"  bản ghi 1: {short({k: (f'<{len(v)} mục>' if isinstance(v, list) else f'<{len(v)} khóa>') if k in expand and v and isinstance(v, (list, dict)) else v for k, v in rows[0].items()}, 600)}"] if expand
+                else [f"  bản ghi {i + 1}: {short(x, 900)}" for i, x in enumerate(rows[:2])] + ([f"  bản ghi cuối: {short(rows[-1], 500)}"] if len(rows) > 2 else []))
+        for key in expand:
+            out += describe(f"{name}[].{key}", [y for x in rows for y in (x[key] if isinstance(x.get(key), list) else [x[key]] if x.get(key) else [])] if key in kids else [x.get(key) if isinstance(x.get(key), dict) else {} for x in rows], depth + 1)
         return out
     if isinstance(data, list) and len(data) > 5 and all(isinstance(x, list) for x in data):
         return [f"{name}: danh sách {len(data)} dòng, mỗi dòng là một mảng", *columns([{f"[{i}]": v for i, v in enumerate(x)} for x in data]), f"  dòng đầu: {short(data[0], 600)}", f"  dòng cuối: {short(data[-1], 600)}"]
@@ -806,7 +833,11 @@ def variants(path, depth=0):
                 if not data:
                     raise ValueError("không có dòng JSON nào")
             top = [x for x in (note, big, f"{bad} dòng không phải JSON" if bad else "") if x]
-            return whole + ["\n".join([*top, *describe("dữ liệu", data), *([f"cuối tệp: {short(tail[-600:], 600)}"] if tail else [])])]
+            desc = "\n".join([*top, *describe("dữ liệu", data), *([f"cuối tệp: {short(tail[-600:], 600)}"] if tail else [])])
+            desc = both_ends(desc, 20_000)
+            if not whole and not tail and len(text) < min(25_000, 2 * len(desc)):  # mô tả không ngắn hơn bao nhiêu mà mất chi tiết thì đưa luôn bản gốc
+                whole = [label + text]
+            return whole + [desc]
     except (ValueError, ElementTree.ParseError, csv.Error) as e:
         label = f"KHÔNG ĐÚNG ĐỊNH DẠNG {how} ({short(str(e), 160)}). " + label
     if re.fullmatch(r"\.env.*|.*\.(?:env|ini|conf|cfg|ya?ml|toml|properties)", os.path.basename(path)):
@@ -865,8 +896,8 @@ def main():
         files.append((head, [w for w in ways if w.strip()] or ["Không có chữ nào."]))
     if late:
         lost.append(f"### CHƯA GOM vì hết giờ, đọc bằng xem: {', '.join(late)}")
-    top = "\n".join([*lost, *([x] if job["goc"] and (x := listing(job["goc"])) else [])])[:room]
-    room -= len(top) + 1
+    top = "\n".join([*lost, *([x] if job["goc"] and (x := listing(job["goc"])) else [])])[:max(0, room - 1)]
+    room -= len(top) + 1 if top else 0
 
     def share(texts, space):
         """Chia chỗ: bản ngắn được đủ trước, phần còn lại chia đều cho các bản dài."""
@@ -878,14 +909,17 @@ def main():
 
     # Tài liệu là quy định nên được chỗ trước, chỉ chừa phần các tệp thật sự cần.
     need = sum(len(h) + len(w[-1]) + 1 for h, w in files)
-    spare = room - min(need, job["tran"] // 3) - sum(len(p) + 40 for p, _ in papers)
+    # Không nói rõ thì phiên quyết hay thử rút chữ lại từ bản quét gốc, mất một hai phút mà ra rỗng.
+    title = lambda path: f"### Tài liệu {path} (nguyên văn, chương trình cần thì đọc chính tệp chữ này: trang ghi 'ảnh' là bản quét, rút chữ từ tệp gốc chỉ ra rỗng)\n"
+    spare = room - min(need, job["tran"] // 3) - sum(len(title(p)) + 1 for p, _ in papers)
     for (path, text), n in zip(papers, share([t for _, t in papers], spare)):
-        head = f"### Tài liệu {path} (nguyên văn)\n"
+        head = title(path)
         if len(text) > n:
             note = f"\n[... còn {len(text) - n} ký tự, đọc tiếp bằng xem ...]"
             text = text[:max(0, n - len(note))] + note
         room -= emit(head + text, room)
-    room -= emit(top, room) if top else 0
+    if top:  # đã chừa chỗ cho top ở trên, không trừ room lần nữa
+        emit(top, len(top) + 1)
 
     # Tệp: trước hết bản gọn cho mọi tệp, còn chỗ thì nâng lên bản đầy đủ, tệp ngắn trước.
     use = [w[-1] for _, w in files]

@@ -237,7 +237,7 @@ def field(c, labels):
     value = a.get('value','on' if ty in ('radio','checkbox') else '')
     d = dict(ten=a.get('name'), loai=ty, nhan=label or a.get('placeholder'), gia_tri=value)
     for k in ('required','readonly','disabled','checked','multiple','maxlength','formaction'):
-        if k in a:
+        if k in a and (a[k] or k!='formaction'):  # formaction rỗng thì gửi theo action của biểu mẫu
             d[k] = a[k] or True
     if c.t == 'button':
         d['chu'] = clean(text(c))
@@ -696,10 +696,15 @@ THU_VIEN = re.compile(r'jquery|bootstrap|popper|font-?awesome|moment|chart|datat
 
 
 def khung_js(p):
-    """Các tệp mã của trang khi trang trông như khung chờ JavaScript đổ dữ liệu: không bảng nào có dòng và ít chữ. Mã nội tuyến được lưu ra tệp."""
-    if 'tep_html' not in p or len(p.get('chu',''))>800 or any(b['dong'] for b in p.get('bang',[])):
+    """Các tệp mã của trang khi trang trông như khung chờ JavaScript đổ dữ liệu: ít chữ chưa có dòng bảng, hoặc có bảng rỗng hay chỉ một dòng báo đang tải. Mã nội tuyến được lưu ra tệp."""
+    bang = p.get('bang',[])
+    rong = [b for b in bang if len(b['dong'])<2 and all(re.fullmatch(r'(?i).*(?:đang tải|loading|\.\.\.|…).*|',str(v)) for d in b['dong'] for v in d.values())]
+    can = len(p.get('chu',''))<=800 and len(rong)==len(bang)
+    if 'tep_html' not in p or not can and not rong:
         return []
-    h = Path(p['tep_html']).read_text('utf8','replace')
+    h = re.sub(r'(?s)<!--.*?-->','',Path(p['tep_html']).read_text('utf8','replace'))
+    if not can and not (any(b['cot'] for b in rong) or re.search(r'(?i)<tbody\b[^>]*>\s*</t(?:body|able)',h)):
+        return []
     urls = [urljoin(p['url'],html.unescape(u)) for u in re.findall(r'<script[^>]+?src\s*=\s*["\x27]?([^"\x27\s>]+)',h,re.I)]
     out = [u for u in urls if urlsplit(u).scheme in ('http','https') and origin(u)==origin(p['url']) and not THU_VIEN.search(urlsplit(u).path)][:10]
     if re.search(r'fetch\(|XMLHttpRequest|axios|\$\.(?:get|ajax|getJSON|post)\b|["\x27`]/?api/',p.get('ma_nhung','')):
@@ -977,29 +982,12 @@ def do_api(p, scripts, seen, cho=6000):
     lines.append(f'Toàn bộ mã của ứng dụng:\n{nguyen}' if len(nguyen)<=cho else f"Tệp mã của ứng dụng: {', '.join(map(str,tep_ma))}")
     if params:
         lines.append('Tham số lọc danh sách thấy trong mã: '+', '.join(params[:20]))
-    guide = (f"Ứng dụng {p['url']} nhận JSON, không có biểu mẫu HTML. Mỗi việc trong viec.json là "
+    guide = (f"Ứng dụng {p['url']} có API nhận JSON. Việc gửi qua API thì ghi trong viec.json là "
              '{"ma": "tên việc", "method": "POST", "url": "/đường/dẫn/API", "json": {"trường": giá trị}} thay cho trang, action, truong. '
              'Tên trường, kiểu và đường dẫn lấy đúng theo mã của ứng dụng:')
-    noi = lambda k,moi: list(dict.fromkeys([*cu.get(k,[]),*moi]))
-    moi_goc[ten_goc(p['url'])] = dict(goc=p['url'],song=noi('song',live),mau=noi('mau',map(ma_mau,raw)),tep=noi('tep',files),ma=noi('ma',map(str,tep_ma)),
-                                      gui=(cu.get('gui') or guide)+'\n'+'\n// ...\n'.join(snippets)[:20000])
+    moi_goc[ten_goc(p['url'])] = dict(tep=list(dict.fromkeys([*cu.get('tep',[]),*files])),gui=(cu.get('gui') or guide)+'\n'+'\n// ...\n'.join(snippets)[:20000])
     (WEB/'api.json').write_text(dump(moi_goc),'utf8')
     return '\n'.join(lines)
-
-
-def duong_api(url):
-    # Đường dẫn gửi có trong mã của ứng dụng không, để chặn địa chỉ bịa. Gốc nào không dò được API thì bỏ qua.
-    known = da_biet_api(url)
-    if not known:
-        return True
-    path = urlsplit(url).path.rstrip('/')
-    shapes = [re.sub(r'\\\{\w+\\\}','[^/]+',re.escape(t.split('?')[0].rstrip('/'))) for t in known['song']+known['mau']]
-    if any(re.fullmatch(x,path) for x in shapes):
-        return True
-    # Mã ghép địa chỉ theo kiểu không bóc được thì xét từng đoạn chữ: đoạn đầu và đoạn cuối phải có trong mã.
-    doan = [x for x in path.split('/') if x and not re.search(r'\d{2}|^\d+$',x)]
-    code = '\n'.join([config().get('de',''),*(Path(f).read_text('utf8','replace') for f in known['ma'] if Path(f).exists())])
-    return bool(doan) and all(re.search(r'(?<![\w-])'+re.escape(x)+r'(?![\w-])',code) for x in [*doan[:2],doan[-1]])
 
 
 def bo_json(ra, theo, lists, left, canh_bao=()):
@@ -1348,7 +1336,7 @@ def ghi_form(p):
     """Nhớ một mẫu cho mỗi dạng biểu mẫu POST đã thấy, để bước quyết biết gửi vào đâu."""
     for f in p.get('form',[]):
         if f['method']=='post':
-            ten = sorted({re.sub(r'\d+','#',d['ten'] or '') for d in f['truong']})
+            ten = sorted({re.sub(r'\d+','#',d['ten'] or '') for d in f['truong']}) + sorted({(re.sub(r'\d+','#',f"{d['ten'] or ''}|{d.get('chu') or ''}|{d['gia_tri'] or ''}"),mau(d.get('formaction') or '')) for d in f['nut']})
             name = hashlib.sha256(dump([mau(urlsplit(p['url']).path),mau(f['action']),ten]).encode()).hexdigest()[:16]
             (WEB/'form').mkdir(parents=True,exist_ok=True)
             try:
@@ -1603,8 +1591,6 @@ def chuan_bi(viec):
             if viec.get('json') is not None:
                 if data or tep:
                     raise ValueError('Không ghép JSON với trường hoặc tệp')
-                if not duong_api(req['url']):
-                    errors.append(f"{urlsplit(req['url']).path}: mã của ứng dụng không có đường dẫn này")
                 req['json'] = viec['json']
             else:
                 req['truong'] = {k:values(v) for k,v in data.items()}
@@ -1905,6 +1891,7 @@ def gui(ds, han=180, tin=()):
     da_kiem = json.loads(KIEM.read_text('utf8')) if KIEM.exists() else {}
     result, lan_nay, bat_dau, vi = [], set(), time.monotonic(), 'việc trước đó lỗi nên chưa tới lượt'
     hong, lien = {}, 0  # kiểu của việc chưa thành -> vì sao việc khác kiểu phải chờ
+    con_doc = 15  # giây cho việc mở lại thứ vừa tạo, ứng dụng chậm thì nhường giờ cho các việc chưa gửi
     # Giữ khóa từ lúc đọc sổ tới lúc ghi kết quả cuối.
     with SO.open('a+',encoding='utf8') as f:
         fcntl.flock(f,fcntl.LOCK_EX)
@@ -1983,6 +1970,10 @@ def gui(ds, han=180, tin=()):
             moi = '\n'.join(x for x in lines if x not in old)
             if them := [x for x in nut(p.get('form',[])) if x and x not in nut(r.get('form_cu') or []) and x not in moi]:
                 moi += f"\n[nút mới trên trang: {', '.join(them[:8])}]"
+            if con_doc > 0:
+                luc_doc = time.monotonic()
+                moi += doc_lai(p,r)
+                con_doc -= time.monotonic() - luc_doc
             moi = hide(moi.strip())
             row.update(ma_http=p['ma'],url=p['url'],moi=moi if len(moi)<=1500 else f'{moi[:900]}\n[... bỏ {len(moi)-1400} ký tự ...]\n{moi[-500:]}')
             if trang_dang_nhap(p) and not trang_dang_nhap(dict(p,url=r['url'],form=r.get('form_cu') or [])):
@@ -2013,6 +2004,21 @@ def gui(ds, han=180, tin=()):
             dich = None
         result.append(dict(ma=job.get('ma'),luc=time.time(),url=dich,ma_http=None,moi='',trang_thai='CHUA_GUI',loi=vi,than=hide(dump(job.get('json',job.get('truong') or {})))[:300]))
     return result
+
+
+def doc_lai(p, r):
+    """API chỉ trả về mã của đối tượng vừa tạo: mở lại chính nó xem còn phần nào trống, ví dụ đơn hàng chưa có dòng nào."""
+    data = p.get('json') if r['method']=='POST' and isinstance(p.get('json'),dict) else {}
+    data = data['data'] if isinstance(data.get('data'),dict) else data
+    trong = lambda x: [k for k,v in x.items() if v==[]]+[k for v in x.values() if isinstance(v,dict) for k in trong(v)]
+    for k,v in data.items():
+        if re.fullmatch(r'id|\w+_id|\w+Id|ma|ma_\w+|code|so',k) and re.fullmatch(r'[\w.-]{1,40}',str(v)) and str(v) not in r['url']:
+            try:
+                q = request(r['url'].split('?')[0].rstrip('/')+'/'+str(v),visible=True).get('json')
+            except Exception:
+                return ''
+            return f"\n[mở lại {v}: {', '.join(trong(q)[:8])} đang trống]" if isinstance(q,dict) and trong(q) else ''
+    return ''
 
 
 def gon(s):
@@ -2046,15 +2052,15 @@ def unsafe(url, name=''):
     """Liên kết mà chỉ mở ra đã đăng xuất, xóa hay hủy thứ gì đó. Danh sách đơn đã hủy hay chi tiết một yêu cầu hủy vẫn là trang đọc."""
     u, nhan = urlsplit(url), re.sub(r'\s+',' ',phang(name)).strip(' .…×')
     ra = r'(?:dang[\s-]*xuat|log[\s-]*out|sign[\s-]*out|thoat)'
-    if re.match(ra+r'(?![^\W_])',nhan) or re.fullmatch(DONG_XOA+r'(?: bo)?(?: [^\W\d]+){0,2}',nhan):
+    if re.match(ra+r'(?![^\W_])',nhan) or (u.query or not TEP.search(unquote(u.path))) and re.fullmatch(DONG_XOA+r'(?: bo)?(?: [^\W\d]+){0,2}',nhan):
         return True
     doans = [x for x in phang(u.path).split('/') if x]
     if len(doans)>1 and re.search(r'\d',doans[-2]) and THAO_TAC.fullmatch(doans[-1]):  # /phieu/12/duyet
         return True
     for doan in doans:
-        if re.fullmatch(ra+r'(?:\.\w+)?',doan) or re.fullmatch(DONG_XOA+r'(?:[\s.-](?!requests?\b|list\b|history\b|logs?\b|reports?\b|reasons?\b).*)?',doan):
+        if re.fullmatch(ra+r'(?:\.\w+)?',doan) or not TEP.fullmatch(doan) and re.fullmatch(DONG_XOA+r'(?:[\s.-](?!requests?\b|list\b|history\b|logs?\b|reports?\b|reasons?\b).*)?',doan):
             return True
-    return any(re.fullmatch(DONG_XOA+'|'+ra,phang(k)) or re.fullmatch(r'action|act|do|op|cmd|task|mode|thao tac|hanh dong',phang(k)) and re.match(f'(?:{DONG_XOA}|{ra})'+r'(?![^\W_])',phang(v))
+    return any(re.fullmatch(DONG_XOA+'|'+ra,phang(k)) or re.fullmatch(r'action|act|do|op|cmd|task|mode|_?method|thao tac|hanh dong',phang(k)) and re.match(f'(?:{DONG_XOA}|{ra})'+r'(?![^\W_])',phang(v))
                for k,v in parse_qsl(u.query,keep_blank_values=True))
 
 

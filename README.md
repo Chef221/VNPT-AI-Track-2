@@ -2,7 +2,7 @@
 
 Harness cho **VNPT AI Hackathon, Track 2: The Builder**. Một agent chạy trên Harbor, tự làm các đề việc văn phòng: xử lý tệp, thao tác trên trang web nội bộ và điều khiển phần mềm qua màn hình.
 
-Batch `kn0002` (25/12/2026) chạy bằng đúng mã trong `src/` và đạt **81,8 điểm** trên bộ public 100 đề.
+Batch `kn0003` (26/12/2026) chạy bằng đúng mã trong `src/` và đạt **93,7 điểm** trên bộ public 100 đề. Bản trước, `kn0002`, đạt 81,8 điểm.
 
 ## Cách hoạt động
 

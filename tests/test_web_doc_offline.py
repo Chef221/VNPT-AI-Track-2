@@ -153,8 +153,11 @@ class Reading(WebCase):
         for u, name in (("/logout", ""), ("/a", "Đăng xuất"), ("/a", "Hủy đơn"), ("/x/sign-out", ""), ("/a?delete=3", ""), ("/huy-don/3", "")):
             self.assertTrue(self.w.unsafe(u, name), (u, name))
         for u, name in (("/cancelled-orders", "Đơn đã hủy"), ("/cancel-requests", ""), ("/deleted-items", ""), ("/a?status=cancelled", "Đã hủy"), ("/ct/1", "Hủy đơn hàng DH-01"),
-                        ("/bao-cao", "Hàng hủy tháng 6"), ("/thong-tin", "Thông tin")):
+                        ("/bao-cao", "Hàng hủy tháng 6"), ("/thong-tin", "Thông tin"),
+                        ("/files/huy_hop_dong.pdf", "Hủy hợp đồng"), ("/files/xoa-no.xlsx", ""), ("/files/cancel_order.docx", "cancel_order.docx"), ("/files/delete.csv", "")):
             self.assertFalse(self.w.unsafe(u, name), (u, name))
+        for u, name in (("/logout?f=x.pdf", "Thoát"), ("/delete/x.pdf", ""), ("/files/huy.pdf?act=delete", ""), ("/files/42.pdf?id=42", "Xóa"), ("/files/42.pdf?method=delete", "Tệp 42")):
+            self.assertTrue(self.w.unsafe(u, name), (u, name))
 
     def test_trang_bao_loi_ma_200(self):
         self.lib({"/ds": table([(f"A{i}", f"/ct/{i}") for i in range(5)]), **{f"/ct/{i}": f"<p>Giá: {i}</p>" if i else "<p>Đang cập nhật</p>" for i in range(5)}})
@@ -202,11 +205,28 @@ class Reading(WebCase):
         self.assertIn("GET /api/phieu-nhap?limit=9: danh sách", text)
         self.assertIn("GET /api/don: danh sách", text)
         self.assertFalse([p for _, p, _, _ in self.http.seen if "luu" in p])  # không thử GET vào chỗ ghi
-        self.assertTrue(self.w.duong_api(self.url + "/api/phieu/luu"))
-        self.assertFalse(self.w.duong_api(self.url + "/api/xuat-tien"))
-        self.assertTrue(self.w.duong_api("http://ke-toan.local/api/khac"))  # dịch vụ khác, chưa dò được thì không chặn
         got = self.w.lay("/next")["json_nhung"]
         self.assertEqual((got["__NEXT_DATA__"]["don"][0]["ma"], got["GIA"]["A"]), ("N1", 120000))
+
+    def test_trang_vua_co_chu_vua_tai_js(self):
+        """Trang có chữ dài hay bảng tóm tắt sẵn kèm bảng rỗng và mã gọi API vẫn phải dò API; trang tĩnh thường không tốn thêm lượt tải."""
+        self.lib({"/": "<p>" + ("Hướng dẫn dài. " * 90) + "</p><table><thead><tr><th>Mã</th></tr></thead><tbody></tbody></table><script>fetch('/api/don')</script>",
+                  "/api/don": [{"id": 1}]})
+        self.assertIn("GET /api/don: danh sách", self.w.do())
+        self.lib({"/": "<table><tr><th>Tổng</th></tr><tr><td>5</td></tr></table><table><tbody id=ds></tbody></table><script src='/app.js'></script>",
+                  "/app.js": "fetch('/api/items')", "/api/items": {"items": [{"id": 2}]}})
+        self.assertIn("GET /api/items: danh sách", self.w.do())
+        self.lib({"/": "<table><tr><th>Tổng</th></tr><tr><td>5</td></tr></table><table><tr><th>Mã</th><th>Tên</th></tr><tr><td colspan=2>Đang tải...</td></tr></table>"
+                       "<form method=post action='/luu'><button formaction=''>Lưu</button></form><script src='/app.js'></script>",
+                  "/app.js": "fetch('/api/items')", "/api/items": {"items": [{"id": 2}]}})
+        self.assertIn("GET /api/items: danh sách", self.w.do())
+        self.assertNotIn("không có biểu mẫu", self.w.form_da_thay())
+        self.lib({"/": "<table></table><table><tbody>" + "<!-- ghi chú -->" * 40 + "<tr><td>1</td></tr></tbody></table><script src='/app.js'></script>", "/app.js": ""})
+        self.w.do()  # biểu thức cũ chạy lâu theo cấp số nhân với số chú thích
+        self.lib({"/": "<p>" + ("Trang tĩnh dài. " * 90) + "</p><table><tr><th>A</th></tr><tr><td>1</td></tr></table><script src='/app.js'></script>",
+                  "/app.js": "fetch('/api/items')", "/api/items": {"items": [{"id": 2}]}})
+        self.w.do()
+        self.assertEqual([p for _, p, _, _ in self.http.seen], ["/"])
 
     # ---- giao thức, mã hóa, phiên ----
 

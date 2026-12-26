@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import struct
 from typing import Any
 
@@ -11,7 +12,6 @@ from .gateway import Reply
 CONTEXT = {"v-flash": 128_000, "v-swift": 64_000, "v-pro": 64_000}
 SOFT_LIMIT = 70_000
 LONG_RESULT, LONG_ARGUMENT = 1_200, 1_000
-MAX_SCREENS = 10  # số ảnh màn hình giữ trong lịch sử, mỗi ảnh khoảng 1.000 token
 
 
 class History:
@@ -30,16 +30,21 @@ class History:
         if saved:
             self.saved[message["tool_call_id"]] = saved
         if self.screen and message["role"] == "tool" and isinstance(message["content"], list):
-            # Giữ ảnh của hai kết quả gần nhất. Kết quả mới nhất luôn giữ đủ, kết quả trước đó chỉ giữ khi tổng không quá nhiều.
-            kept = images = 0
-            for old in reversed(self.messages):
-                if not isinstance(old.get("content"), list):
-                    continue
-                images += sum(p["type"] == "image_url" for p in old["content"])
-                if kept >= 2 or kept and images > MAX_SCREENS:
-                    old["content"] = _without_images(old["content"])
-                elif old["role"] == "tool":
-                    kept += 1
+            self._fold()
+
+    def _fold(self) -> None:
+        """Đề màn hình, vừa có ảnh mới: các lượt trước thành bản ghi chữ ngay sau đề, chỉ lượt này còn nguyên lệnh và ảnh.
+        Để nguyên mọi lượt thì model chép lại tọa độ cũ thay vì đo trên ảnh mới, mở nhầm đúng một dòng bốn lần liền."""
+        now = max(i for i, m in enumerate(self.messages) if m["role"] == "assistant")
+        first, turns = self.messages[1], self.messages[2:now]
+        if isinstance(first["content"], list):  # lần gộp đầu
+            first = {**first, "content": _text(first["content"]) + "\n\n---\nViệc đã làm tới giờ, cũ trước mới sau:"}
+        calls = {c["id"]: c["function"] for m in turns for c in m.get("tool_calls") or []}
+        if self.estimate() > self.soft_limit:  # gộp rồi thì fit() hết rút được, nên rút kết quả run dài ngay lúc này
+            turns = [self._shorten(m) if m["role"] == "tool" and calls[m["tool_call_id"]]["name"] == "run" else m for m in turns]
+        lines = [_told(calls[m["tool_call_id"]], _text(m["content"])) if m["role"] == "tool" else "- " + _text(m["content"])
+                 for m in turns if not m.get("tool_calls")]
+        self.messages[1:now] = [{**first, "content": "\n".join([first["content"], *lines])}]
 
     def _rough(self) -> float:
         return self._tools_size + sum(_size(m) for m in self.messages)
@@ -65,21 +70,27 @@ class History:
             changed = self.compact(keep) or changed
         return changed
 
-    def compact(self, keep: int, images: bool = False) -> bool:
-        """Rút gọn mọi kết quả và lệnh dài nằm trước `keep` lượt gần nhất. images: bỏ cả ảnh màn hình trong phần đó."""
+    def compact(self, keep: int, spare: bool = True) -> bool:
+        """Rút gọn mọi kết quả và lệnh dài nằm trước `keep` lượt gần nhất. spare: chừa chương trình của lần `chay` cuối, vì mất nó là phải viết lại từ đầu."""
         turns = [i for i, m in enumerate(self.messages) if m["role"] == "assistant"]
         if len(turns) <= keep:
             return False
+        program = max((i for i in turns if any(c["function"]["name"] == "chay" and len(c["function"]["arguments"]) > LONG_ARGUMENT for c in self.messages[i].get("tool_calls") or [])), default=-1)
         changed = False
         for i in range(turns[-keep]):
-            short = self._shorten(self.messages[i], images)
+            if spare and i == program:
+                continue
+            short = self._shorten(self.messages[i])
             if short != self.messages[i]:
                 self.messages[i], changed = short, True
         return changed
 
     def squeeze(self) -> bool:
         """Gateway báo quá dài dù đã ước lượng: rút gọn kết quả cũ, hết cách thì cắt phần giữa của tin dài nhất. False khi không rút được nữa."""
-        if self.compact(1, images=True):
+        for message in reversed(self.messages):
+            if message.pop("reasoning_content", None):
+                return True
+        if self.compact(1, spare=False):
             return True
         texts = [m for m in self.messages[1:] if isinstance(m.get("content"), str)]
         longest = max(texts, key=lambda m: len(m["content"]), default={"content": ""})
@@ -90,10 +101,10 @@ class History:
         longest["content"] = f"{text[:keep * 3 // 4]}\n[... đã bỏ {len(text) - keep} ký tự ở giữa vì quá dài, đọc lại từ tệp khi cần ...]\n{text[-(keep // 4):]}"
         return True
 
-    def _shorten(self, message: dict[str, Any], images: bool = False) -> dict[str, Any]:
+    def _shorten(self, message: dict[str, Any]) -> dict[str, Any]:
         content = message.get("content")
-        if self.screen and isinstance(content, list):  # các ảnh cũ hơn đã bỏ ở add()
-            return {**message, "content": _without_images(content)} if images else message
+        if self.screen and isinstance(content, list):  # ảnh màn hình hiện tại, _fold() mới được bỏ
+            return message
         if message["role"] == "tool":
             if isinstance(content, list):
                 return {**message, "content": content[0]["text"] + " [đã bỏ ảnh khỏi lịch sử, cần thì mở lại]"}
@@ -109,8 +120,24 @@ class History:
         return message
 
 
-def _without_images(parts: list[dict[str, Any]]) -> str:
-    return next((p["text"] for p in parts if p["type"] == "text"), "") + " [đã bỏ ảnh khỏi lịch sử]"
+def _text(content: str | list[dict[str, Any]]) -> str:
+    """Phần chữ của một tin, bỏ ảnh và tên ảnh đứng ngay trước nó."""
+    return content if isinstance(content, str) else re.sub(r"\n?Ảnh \d+:$", "", content[0]["text"])
+
+
+def _told(call: dict[str, str], result: str) -> str:
+    """Một lệnh cũ và kết quả, kể lại bằng chữ. Lệnh màn hình thì không kèm tọa độ, để model không chép lại."""
+    if call["name"] != "man_hinh":
+        return f"- {call['name']}: {call['arguments'][:LONG_ARGUMENT]}\n  Kết quả: {result}"
+    args = json.loads(call["arguments"])
+    steps = args.get("buoc") or []
+    try:
+        steps = json.loads(steps) if isinstance(steps, str) else steps
+        done = ", ".join(f"{s['loai']} «{s['chu']}»" if s.get("chu") and s["loai"] in ("go", "go_tiep", "phim", "kiem") else s["loai"] for s in steps)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        done = "chuỗi bước viết sai mẫu"
+    result = re.sub(r"^(\d+ \w+) \(\d+,\d+\)| trong khung \(\d+,\d+\)-\(\d+,\d+\)", r"\1", result, flags=re.M)
+    return f"- Ghi lại: {args.get('ghi_lai') or ''}\n  Các bước đã gọi: {done}\n  Kết quả: {result}"
 
 
 def _image_tokens(url: str) -> int:
@@ -149,6 +176,7 @@ def _size(message: dict[str, Any]) -> float:
                    for p in content)
     else:
         size = len(content) / 2.5
+    size += len(message.get("reasoning_content") or "") / 2.5
     return size + sum(len(c["function"]["arguments"]) / 2.5 for c in message.get("tool_calls") or []) + 8
 
 

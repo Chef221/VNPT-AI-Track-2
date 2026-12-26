@@ -20,12 +20,13 @@ from .box import Box
 from .gateway import NO_CHOICES, Gateway
 from .history import History, assistant_message
 from .guard import sends_data, sends_itself, touches_input, writes_output
-from .tools import make_tool
+from .tools import Outcome, make_tool, unpack_arrays
 from .trace import Trace
 
 WORK, ROOT = "/tmp/t2", "/"
 STAGE, PLAN, OPS = f"{WORK}/ra", f"{WORK}/viec.json", f"{WORK}/thao_tac.sh"
-MAX_CALLS = 12  # giờ và ngữ cảnh mới là giới hạn thật, trần này chỉ chặn phiên đi vòng
+_REACHES_OUT = re.compile(r"^\s*(?:import|from)\b.*\b(?:subprocess|socket|requests|urllib3?|https?|httpx|aiohttp|web|playwright|selenium)\b|\bos\.(?:system|popen|exec|spawn)", re.M)
+MAX_CALLS = 12  # chỉ chặn phiên xem mãi. Đã có chương trình thì giờ và ngữ cảnh mới là giới hạn
 MAX_INPUT = 75_000  # ký tự dữ liệu đưa vào phiên quyết, khoảng 28.000 token trong ngữ cảnh 64K của v-pro
 WAITING = "chờ đọc câu trả lời của việc trước"  # lý do web.gui ghi khi dừng lô để chờ đọc, trùng CHO_DOC trong web._LIB
 
@@ -37,7 +38,8 @@ Chương trình phải:
 - Đề đòi thao tác trên ứng dụng web thì ghi {PLAN}: mảng JSON, mỗi phần tử là một lần gửi biểu mẫu, đúng thứ tự phải làm: \
 {{"ma": "tên riêng của việc", "trang": "địa chỉ trang có biểu mẫu", "action": "action của biểu mẫu", "truong": {{"tên trường": "giá trị"}}}}. \
 Trường ẩn và giá trị mặc định được tự điền. Có nhiều nút thì thêm "nut": "chữ trên nút". Đính kèm tệp thì thêm "tep": {{"tên trường": "đường dẫn"}}, tệp vừa sinh thì nêu đường dẫn dưới {STAGE}. \
-API nhận JSON thì dùng {{"ma", "method", "url", "json"}}. Chương trình không được tự gửi. Đề không cho làm hoặc quy định không cho làm thì không có trong mảng, không được làm việc nào thì ghi [].
+API nhận JSON thì dùng {{"ma", "method", "url", "json"}}. Chương trình không được tự gửi. Đề không cho làm hoặc quy định không cho làm thì không có trong mảng, không được làm việc nào thì ghi []. \
+Việc cần mã hay trang do một việc khác sinh ra, như thêm dòng hàng vào đơn vừa tạo, thì lần này chỉ ghi việc tạo và nêu việc sau trong viec_con_lai lúc chốt: gửi xong có mã thật rồi viết tiếp.
 - Đề đòi đổi trạng thái máy mà ghi tệp không làm được (xóa, đổi tên, phân quyền, cơ sở dữ liệu, git, dịch vụ) thì ghi lệnh bash vào {OPS}: \
 harness chạy đúng một lần khi chốt, sau khi chép tệp, bắt đầu ở /app, lệnh nào lỗi thì dừng ở đó. Chương trình không tự chạy các lệnh đó. Đề không đòi thì không tạo tệp này.
 - Lấy mã, ngày, số tiền, tên từ biến đã tính, không gõ tay lại vào kết quả hay nội dung gửi.
@@ -49,12 +51,13 @@ Quá nhiều giá trị thì lọc bằng các điều kiện khác của đề 
 - In gọn từng đối tượng đã xét: số liệu dùng, điều khoản áp dụng, kết luận, gồm cả đối tượng bị loại.
 
 Cách làm: gọi `chay` với chương trình đầy đủ, đọc kết quả in ra, sửa rồi chạy lại nếu còn sai, đúng rồi thì gọi `chot`. \
-Cần đọc thêm tệp hay trang web thì dùng `xem`. Nội dung nằm trong ảnh hay bản quét thì gọi `doc_anh`, không cài thêm gói và không tự nhận dạng chữ. \
+Phần ghi nguyên văn mà không có dòng báo cắt bớt là trọn tệp, đừng mở lại cho chắc: chương trình tự đọc tệp rồi in ra. \
+Thiếu dữ liệu thì dùng `xem` ngay từ đầu, gộp mọi tệp và trang web cần đọc vào một lần. Nội dung nằm trong ảnh hay bản quét thì gọi `doc_anh`, không cài thêm gói và không tự nhận dạng chữ. \
 Chỉ gọi `tra_lai` khi thiếu dữ liệu mà không công cụ nào ở đây đọc được."""
 
 
 TOOLS = [
-    make_tool("chay", f"Chạy thử chương trình. Mỗi lần chạy bắt đầu với vùng tạm {STAGE} trống. Chương trình chỉ in ra để kiểm, không sinh "
+    make_tool("chay", f"Chạy thử chương trình. Mỗi lần chạy có sẵn thư mục trống {STAGE}/app/output. Chương trình chỉ in ra để kiểm, không sinh "
                   "tệp hay việc nào, thì kết quả lần trước được giữ. Trả phần in ra, các tệp đã sinh và "
                   "kết quả kiểm danh sách gửi. Chưa có gì được ghi ra nơi thật.",
           {"quy_tac": {"type": "array", "items": {"type": "string"}, "description":
@@ -70,23 +73,16 @@ TOOLS = [
                      "Nghi bản chép đã có bị sai hay sót dấu, nét gạch thì gọi với đúng tệp và trang đó để nhìn lại ảnh.",
           {"tep": {"type": "array", "items": {"type": "string"}, "description": "Đường dẫn trong máy, hoặc địa chỉ http của tệp trên ứng dụng (phiên đăng nhập gắn sẵn)"},
            "trang": {"type": "string", "description": "Ví dụ 1-3,7. Chuỗi rỗng là mọi trang"}}),
-    make_tool("chot", "Nhận kết quả của lần chạy gần nhất: harness chép tệp ra nơi thật và gửi từng việc đúng một lần. Gọi ở phản hồi sau `chay`, khi đã đọc kết quả.",
-          {"yeu_cau": {"type": "array", "description":
-                       "Đọc lại đề rồi đối chiếu, mỗi thứ đề đòi ở trạng thái cuối một phần tử: từng tệp hay thư mục kết quả và định dạng, từng loại thao tác "
-                       "trên ứng dụng, thứ không được đổi",
-                       "items": {"type": "object", "additionalProperties": False, "required": ["doi", "thay", "dat"], "properties": {
-                           "doi": {"type": "string", "description": "Đề đòi gì"},
-                           "thay": {"type": "string", "description": "Dòng in ra, tệp hay việc trong lần chạy vừa rồi cho thấy điều đó"},
-                           "dat": {"type": "boolean", "description": "false khi chưa thấy hoặc thấy sai"}}}},
-           "viec_con_lai": {"type": "array", "items": {"type": "string"},
-                            "description": "Việc đề đòi mà chương trình không làm được, đồng nghiệp sẽ làm. Không có thì []"}}),
+    make_tool("chot", "Nhận kết quả của lần chạy gần nhất: harness chép tệp ra nơi thật và gửi từng việc đúng một lần. Gọi ở phản hồi sau `chay`, khi đã đọc kết quả. "
+                      "Đọc lại đề, thiếu tệp hay thao tác nào thì sửa chương trình và chạy lại trước khi chốt.",
+          {"viec_con_lai": {"type": "array", "items": {"type": "string"},
+                            "description": "Việc đề đòi mà lần chốt này chưa làm: phải chờ mã do việc vừa gửi sinh ra, hoặc chương trình không làm được. Không có thì []"}}),
     make_tool("tra_lai", "Trả đề lại cho đồng nghiệp thu thêm dữ liệu.",
           {"can_them": {"type": "string", "description": "Cần đúng dữ liệu nào, ở đâu, vì sao"}}),
 ]
 
-SHORT = "Còn khoảng {left} giây. Viết ngay chương trình đầy đủ sinh ra mọi kết quả của đề từ dữ liệu đang có."
+WRITE = "Viết ngay chương trình đầy đủ sinh ra mọi kết quả của đề, phần nào còn thiếu dữ liệu thì để chương trình tự đọc."
 LAST_CALL = ("Đây là lời gọi cuối của phiên. Kết quả của lần chạy gần nhất đúng thì gọi `chot`, sai thì gọi `tra_lai` và nêu đúng chỗ sai.")
-HURRY = "Còn 3 lời gọi. Viết ngay chương trình đầy đủ sinh ra mọi kết quả của đề, phần nào còn thiếu dữ liệu thì để chương trình tự đọc."
 
 REVIEW = f"""Phần đã chép, đã chạy, đã được nhận thì giữ nguyên, không làm lại. Dùng `xem` đọc trạng thái hiện tại của các việc bị nêu ở trên trong ứng dụng.
 - Còn phải làm gì thì gọi `chay` với chương trình mới, chỉ sinh các việc còn thiếu (việc chưa gửi giữ nguyên `ma`) và các tệp kết quả phải đổi theo, rồi `chot`. \
@@ -94,12 +90,16 @@ REVIEW = f"""Phần đã chép, đã chạy, đã được nhận thì giữ ngu
 - Trạng thái trên ứng dụng và các tệp đã đúng hết như đề đòi thì gọi `chot` luôn, không chạy gì thêm."""
 
 READ = """Các việc dưới đây vừa được gửi lên một ứng dụng web. Mỗi nhóm có một việc làm ví dụ và phần chữ mới mà ứng dụng trả về ngay sau khi gửi.
-Tìm các nhóm mà câu trả lời cho thấy việc CHƯA được thực hiện như yêu cầu: bị từ chối, bị giữ lại, chỉ làm được một phần, bị đổi sang giá trị khác, hoặc chính người gửi còn phải làm thêm bước.
-Không phải lỗi: báo đã ghi nhận, hiện lại dữ liệu của việc vừa gửi, chờ người khác duyệt, không có chữ mới. Từ "từ chối", "hủy", "lỗi" nằm trong nội dung mà chính việc đó gửi đi cũng không phải lỗi."""
+Với từng nhóm, xem người gửi muốn gì (tên việc, địa chỉ gửi, nội dung gửi), chép câu của ứng dụng nói rõ nhất về kết quả rồi kết luận:
+- CHUA_NHAN: việc chưa thành như người gửi muốn. Muốn duyệt mà ứng dụng báo từ chối, muốn hủy mà báo không hủy được, bị giữ lại, chỉ làm được một phần, bị đổi sang giá trị khác, \
+hoặc chính người gửi còn phải làm thêm bước. Đối tượng vừa tạo mà phần chính còn trống, như đơn hàng, phiếu nhập chưa có dòng hàng nào, cũng là CHUA_NHAN.
+- DA_NHAN: mọi trường hợp còn lại, gồm muốn từ chối, hủy, khóa và ứng dụng báo đã từ chối, đã hủy, đã khóa, báo đã ghi nhận, hiện lại dữ liệu của việc vừa gửi, \
+chờ người khác duyệt, chữ không liên quan tới việc."""
+# Kết luận riêng cho từng nhóm: khi chỉ được liệt kê nhóm bị từ chối, model hay điền bừa cho có.
 _READ_FORMAT = {"type": "json_schema", "json_schema": {"name": "tra_loi", "strict": True, "schema": {
-    "type": "object", "additionalProperties": False, "required": ["chua_nhan"], "properties": {"chua_nhan": {"type": "array", "items": {
-        "type": "object", "additionalProperties": False, "required": ["nhom", "vi"],
-        "properties": {"nhom": {"type": "integer"}, "vi": {"type": "string", "description": "Câu của ứng dụng cho thấy điều đó"}}}}}}}}
+    "type": "object", "additionalProperties": False, "required": ["cac_nhom"], "properties": {"cac_nhom": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["nhom", "cau_ung_dung", "ket_luan"],
+        "properties": {"nhom": {"type": "integer"}, "cau_ung_dung": {"type": "string"}, "ket_luan": {"type": "string", "enum": ["DA_NHAN", "CHUA_NHAN"]}}}}}}}}
 
 Reader = Callable[[list[str], str, float], Awaitable[str]]  # đọc ảnh, tài liệu: đường dẫn, các trang, hạn giờ -> bản chép chữ
 
@@ -109,6 +109,18 @@ ASK = """{instruction}
 Dữ liệu đồng nghiệp đã thu. Chương trình đọc lại từ chính các tệp này.
 
 {data}"""
+
+MAX_SHOTS = 30  # mỗi ảnh khoảng 1.000 token, v-pro chỉ nhận 64.000
+SHOTS = """
+
+### Ảnh màn hình đồng nghiệp đã xem
+{n} ảnh kèm dưới đây, cũ trước mới sau. Đọc dữ kiện từ chính các ảnh này, trong chương trình ghi số ảnh cạnh mỗi dữ kiện. \
+Dữ kiện cần để tính mà không có trong ảnh, trong đề hay trong tài liệu chữ là phần đồng nghiệp chưa mở xem: gọi tra_lai, nêu đúng chỗ phải mở."""
+OLDER = """
+
+### Lời đồng nghiệp chép lúc xem
+Các ảnh cũ hơn không kèm được nên phần đó chỉ còn lời chép. Khác ảnh thì theo ảnh.
+"""
 
 
 @dataclass
@@ -137,7 +149,7 @@ class _Run:
     shown: str = ""
     notes: list[str] = field(default_factory=list)  # lệnh đã xem và kết quả, để phiên sau khỏi dò lại từ đầu
     told: dict[str, Any] = field(default_factory=dict)  # điều đã hỏi lại khi chốt: lý do -> nội dung, y nguyên thì không hỏi nữa
-    # Model đã cho thấy kết quả đang giữ chưa đúng (bản sửa bị lỗi hay bị cắt, tự ghi là chưa đạt) mà chưa có bản đạt thay thế:
+    # Bản sửa bị lỗi hay bị cắt mà chưa có bản đạt thay thế:
     # không tự gửi khi hết giờ, và hỏi lại một lần khi chốt.
     fixing: bool = False
     ops: str = ""        # lệnh đổi trạng thái máy, chạy khi chốt
@@ -148,6 +160,8 @@ class _Run:
     saved: list[str] = field(default_factory=list)  # tệp đã chép ở các lần chốt trước
     looked: bool = False  # đã xem lại trạng thái sau lần chốt trước
     ran_after: bool = False  # đã chạy chương trình sinh kết quả mới sau lần chốt trước
+    shots: list[tuple[str, str]] = field(default_factory=list)  # đề màn hình: nhãn và ảnh người lái đã xem
+    copied: str = ""  # lời người lái chép lúc xem ảnh, chỉ dùng cho ảnh cũ không kèm được vì có lần nó chép sai hay bịa cả bảng
 
 
 def wanted_outputs(instruction: str) -> list[str]:
@@ -163,21 +177,27 @@ def missing_outputs(instruction: str, files: list[str]) -> list[str]:
 
 
 async def decide(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction: str, data: str, deadline: float,
-                 thinking: str, last: _Run | None = None, until: float | None = None, read: Reader | None = None) -> Verdict:
+                 thinking: str, last: _Run | None = None, until: float | None = None, read: Reader | None = None,
+                 blocks: Callable[[str], str | None] | None = None) -> Verdict:
     """last giữ lần chạy gần nhất qua nhiều phiên: vùng tạm vẫn còn trên máy nên phiên sau chốt luôn được.
 
-    deadline là hạn của phiên, until là hạn của cả đề: bước chép và gửi được dùng tới đó."""
+    deadline là hạn của phiên, until là hạn của cả đề: bước chép và gửi được dùng tới đó. blocks: phép dò lệnh chạm tới màn hình."""
     last = last if last is not None else _Run()
-    verdict = await _session(box, web, gateway, trace, instruction, data, deadline, thinking, last, until or deadline, read)
-    if verdict.failed and last.settled:  # hỏng giữa lúc xem lại: phần đã chốt vẫn có hiệu lực, người gọi xem tiếp
-        verdict = last.settled
+    verdict = await _session(box, web, gateway, trace, instruction, data, deadline, thinking, last, until or deadline, read, blocks)
+    if verdict.failed and last.settled:  # hỏng giữa lúc xem lại: phần đã chốt vẫn có hiệu lực, chương trình làm nốt đã chạy đạt thì chốt luôn
+        verdict = await salvage(box, web, last, instruction, until or deadline, gateway, trace) or last.settled
     verdict.shown = last.shown if verdict.ok else ""
-    if last.code:  # cả khi xin thêm dữ liệu hay gửi dở: phiên sau sửa tiếp, không viết lại từ đầu
-        verdict.draft = (f"```python\n{last.code[:20_000]}\n```\nKết quả chạy:\n{last.shown[:6000]}"
-                         + ("\nKết quả này còn nguyên ở vùng tạm: đúng rồi thì gọi `chot` ngay, không chạy lại." if last.ok and verdict.failed and not last.fixing else ""))
+    if last.code and not verdict.draft:  # cả khi xin thêm dữ liệu hay gửi dở: phiên sau sửa tiếp, không viết lại từ đầu
+        verdict.draft = (_draft(last)
+                         + ("\nKết quả này còn nguyên ở vùng tạm: đúng rồi thì gọi `chot` ngay, không chạy lại."
+                            if last.ok and verdict.failed and not last.fixing and not blocks else ""))  # đề màn hình thì lần tính sau bắt đầu lại
     if verdict.failed and last.notes:
         verdict.draft += "\nPhiên trước đã xem các chỗ sau, không cần dò lại:\n" + _recent(last.notes, 14_000)
     return verdict
+
+
+def _draft(last: _Run) -> str:
+    return f"```python\n{last.code[:20_000]}\n```\nKết quả chạy:\n{last.shown[:6000]}"
 
 
 def _recent(notes: list[str], limit: int) -> str:
@@ -193,24 +213,42 @@ def _recent(notes: list[str], limit: int) -> str:
 async def salvage(box: Box, web: Any, last: _Run, instruction: str, until: float, gateway: Gateway | None = None,
                   trace: Trace | None = None) -> Verdict | None:
     """Hết giờ mà chưa chốt: nhận kết quả của lần chạy đạt gần nhất, còn hơn không nộp gì."""
-    if not last.ok or last.fixing and (last.jobs or last.ops):
-        return None  # việc gửi đi không rút lại được, model đang sửa dở thì không gửi
-    verdict = await _commit(box, web, last, [], missing_outputs(instruction, last.files + last.saved), until, gateway, trace)
-    if last.settled:  # chưa ai xác nhận các việc của lần chốt trước
-        kept = [r for r in last.settled.pending if str(r.get("ma")) not in [p["ma"] for p in last.plan]]
-        verdict.pending, verdict.clear = kept + verdict.pending, verdict.clear and not kept
+    if not last.ok or last.half or last.fixing and (last.jobs or last.ops or last.settled):
+        return None  # việc gửi đi không rút lại được: model đang sửa dở, hay lệnh đã chạy một nửa ở lần chốt trước, thì không tự làm
+    todo = last.settled.todo if last.settled else []  # chưa ai xác nhận chương trình sau đã làm hết phần còn lại
+    verdict = await _commit(box, web, last, todo, missing_outputs(instruction, last.files + last.saved), until, gateway, trace)
     verdict.text = "Phiên quyết dừng trước khi chốt, harness nhận kết quả của lần chạy đạt gần nhất.\n" + verdict.text
+    if last.settled:  # chưa ai xác nhận các việc của lần chốt trước
+        kept = [r for r in last.settled.pending if str(r.get("ma")) not in [p["ma"] for p in last.plan] and not _goes_on(r, last.plan)]
+        verdict.pending, verdict.clear = kept + verdict.pending, verdict.clear and not (kept or last.settled.broken)
+    return _join(last.settled, verdict)
+
+
+def _join(before: Verdict | None, verdict: Verdict) -> Verdict:
+    """Hai lần chốt trong cùng một phiên thì báo chung."""
+    if before:
+        verdict.text = f"{before.text}\n\nLần chốt sau:\n{verdict.text}"
+        verdict.did, verdict.sent = "\n".join(filter(None, (before.did, verdict.did))), before.sent or verdict.sent
     return verdict
 
 
 async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction: str, data: str, deadline: float,
-                   thinking: str, last: _Run, until: float, read: Reader | None = None) -> Verdict:
-    history = History(gateway.model, 16_384, TOOLS)
+                   thinking: str, last: _Run, until: float, read: Reader | None = None,
+                   blocks: Callable[[str], str | None] | None = None) -> Verdict:
+    tools = TOOLS if read else [t for t in TOOLS if t["function"]["name"] not in ("xem", "doc_anh")]  # không có gì để đọc thêm
+    history = History(gateway.model, 16_384, tools)
     messages = history.messages
     history.add({"role": "system", "content": SYSTEM})
-    history.add({"role": "user", "content": ASK.format(instruction=instruction, data=data)})
+    text, shots = ASK.format(instruction=instruction, data=data), last.shots[-MAX_SHOTS:]
+    while True:  # tài liệu dài thì bỏ bớt ảnh cũ, chừa chỗ viết chương trình và xem kết quả
+        note = (SHOTS.format(n=len(shots)) if shots else "") + (OLDER + last.copied if last.copied and len(shots) < max(1, len(last.shots)) else "")
+        messages[1:] = [{"role": "user", "content": Outcome(text + note, images=[url for _, url in shots], labels=[name for name, _ in shots]).content()}]
+        if not shots or history.estimate() <= history.context - 24_000:
+            break
+        shots = shots[1:]
     # v-flash hay mở đầu bằng lời giải thích thay vì gọi công cụ, mất trọn một lượt.
     choice = "required" if thinking == "off" else "auto"
+    level = thinking
     turn, limit, warned = -1, MAX_CALLS, False
     while (turn := turn + 1) <= limit:
         if turn == limit and not (last.ok or last.settled):  # lượt thêm chỉ để chốt kết quả đã có
@@ -218,11 +256,13 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
         if deadline - time.monotonic() <= 20:
             return Verdict("Bước quyết hết giờ trước khi chốt. Chưa có gì được ghi hay gửi.", failed=True)
         history.fit()
-        while history.estimate() > history.context - 5_000 and history.squeeze():
+        while history.estimate() > history.context - 8_000 and history.squeeze():
             pass
+        # Chừa chỗ để viết trọn chương trình, và không nghĩ quá khoảng một phần tư thời gian còn lại (v-pro sinh chừng 90 token mỗi giây).
+        room = history.room()
+        think = max(1_000, min(room - 6_000, int(25 * (deadline - time.monotonic()))))
         try:
-            reply = await gateway.chat(messages, TOOLS, deadline=deadline, thinking=thinking, max_tokens=history.room(),
-                                       tool_choice=choice)
+            reply = await gateway.chat(messages, tools, deadline=deadline, thinking=level, max_tokens=room, tool_choice=choice, think=think)
         except BadRequestError as exc:  # thường là vượt ngữ cảnh vì ước lượng thiếu
             if not history.squeeze():
                 return Verdict(f"Bước quyết dừng vì gateway không nhận lời gọi ({str(exc)[:200]}). Chưa có gì được ghi hay gửi.", failed=True)
@@ -235,14 +275,22 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
                 raise
             return Verdict("Bước quyết dừng vì model không trả lời. Chưa có gì được ghi hay gửi.", failed=True)
         history.calibrate(reply.prompt_tokens)
-        step = trace.add_reply(reply, thinking)
+        step = trace.add_reply(reply, level)
+        level = "off" if reply.truncated else thinking
         step["extra"]["phase"] = "quyet"
         choice = "auto"
         calls = [] if reply.truncated else reply.tool_calls
         last.fixing = last.fixing or reply.truncated  # phần bị cắt có thể là bản sửa của kết quả đang giữ
-        history.add(assistant_message(reply) if calls else {"role": "assistant", "content": reply.content[:2000] or "(chưa gọi công cụ nào)"})
+        # Bị cắt thì đã mất hơn hai phút: đưa lại phần nghĩ và phần mã dở để lượt sau viết tiếp thay vì làm lại từ đầu.
+        half = [reply.thought[-12_000:], *(c["arguments"][:12_000] for c in reply.tool_calls)] if reply.truncated else []
+        for message in messages:
+            message.pop("reasoning_content", None)
+        history.add(assistant_message(reply) if calls else {"role": "assistant", "content": "\n\n".join(filter(None, [reply.content[:2000], *half]))
+                                                            or "(chưa gọi công cụ nào)"})
+        if read and thinking != "off" and calls and reply.thought and all(c["name"] in ("xem", "doc_anh") for c in calls):
+            messages[-1]["reasoning_content"] = reply.thought
         if not calls:
-            note = ("Phản hồi bị cắt vì quá dài nên chưa chạy. Viết chương trình ngắn hơn." if reply.truncated else
+            note = ("Phản hồi trên bị cắt vì hết ngân sách token nên chưa chạy. Đừng nghĩ lại từ đầu: viết ngay chương trình đầy đủ từ phần dở đó và gọi `chay`." if reply.truncated else
                     "Mã viết trong lời không được chạy. Gọi `chay` với chương trình đầy đủ, hoặc `chot` nếu đã đúng.")
             messages.append({"role": "user", "content": note})
             trace.add("user", note)
@@ -254,11 +302,12 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
             if ran and call["name"] == "chot":
                 text = f"Chưa chốt: đọc kết quả của `{ran}` ngay trên trước đã. Đúng thì gọi `chot` ở phản hồi sau."
             elif late and call["name"] in ("xem", "doc_anh"):
-                text = "Hết lượt xem. " + HURRY
+                text = "Hết lượt xem. " + WRITE
             else:
-                text, verdict = await _execute(box, web, call, last, instruction, deadline, until, gateway, trace, read)
+                text, verdict = await _execute(box, web, call, last, instruction, deadline, until, gateway, trace, read, blocks)
                 if verdict and verdict.review and deadline - time.monotonic() > 45:
                     # Người vừa quyết còn nhớ quy định và dữ liệu nên xử lý tiếp nhanh và chắc hơn là giao lại từ đầu.
+                    verdict.draft = _draft(last)  # hết giờ giữa lúc xem lại thì phiên sau nhận đúng chương trình đã chốt
                     text, last.settled, verdict = f"{text}\n\n{REVIEW}", verdict, None
                     last.ok = last.looked = last.ran_after = False
                     limit = max(limit, turn + 7)  # xem lại, sửa rồi chốt
@@ -272,9 +321,11 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
         if verdict:
             return verdict
         held, left = last.ok or last.settled, int(deadline - time.monotonic())
-        note = {1: LAST_CALL if held else "", 4: "" if held else HURRY}.get(limit - turn, "")
-        if not note and not held and not warned and left < 110:
-            note, warned = SHORT.format(left=left), True
+        if left > 90 and any(c["name"] == "chay" for c in calls):
+            limit = max(limit, turn + 5)
+        note = LAST_CALL if held and turn == limit - 1 else ""
+        if not held and (turn == limit - 4 or turn == 4 and not last.code or left < 110 and not warned):
+            note, warned = f"Còn khoảng {left} giây" + (" và 3 lời gọi. " if turn == limit - 4 else ". ") + WRITE, warned or left < 110
         if note:
             messages.append({"role": "user", "content": note})
             trace.add("user", note)
@@ -282,21 +333,26 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
 
 
 async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruction: str, deadline: float,
-                   until: float, gateway: Gateway, trace: Trace, read: Reader | None = None) -> tuple[str, Verdict | None]:
+                   until: float, gateway: Gateway, trace: Trace, read: Reader | None = None,
+                   blocks: Callable[[str], str | None] | None = None) -> tuple[str, Verdict | None]:
     before = replace(last) if last.ok else None
+    last.fixing = last.fixing or call["name"] == "chay" or "ma_python" in (call["arguments"] or "")  # bản sửa chưa chạy, kết quả đang giữ vẫn là bản trước
     try:
         args = json.loads(call["arguments"] or "{}")
     except ValueError as exc:
-        last.fixing = last.fixing or call["name"] == "chay"  # bản sửa chưa chạy, kết quả đang giữ vẫn là bản trước
         return f"Tham số không phải JSON hợp lệ ({exc}). Chưa chạy.", None
     if not isinstance(args, dict):
         return "Tham số phải là object JSON.", None
     left = max(5, int(deadline - time.monotonic()) - 15)
     if call["name"] not in ("chay", "xem", "doc_anh", "chot", "tra_lai"):  # v-pro đôi khi viết sai tên, ví dụ "see" thay cho "xem"
         call = {**call, "name": "chay" if "ma_python" in args else "xem" if "command" in args else call["name"]}
+    unpack_arrays(TOOLS, call["name"], args)
+    code = str(args.get("ma_python") or "")
+    # Chương trình chỉ tính toán thì tên máy màn hình nằm trong lời hướng dẫn nó in ra, không phải lệnh chạm màn hình.
+    if blocks and (call["name"] == "xem" and blocks(str(args.get("command") or "")) or call["name"] == "chay" and _REACHES_OUT.search(code) and blocks(code)):
+        return "Chưa chạy: phiên này không xem hay thao tác được màn hình. Dữ kiện trên màn hình còn thiếu thì gọi `tra_lai`, nêu đúng mục cần xem.", None
     if call["name"] == "chay" and isinstance(args.get("ma_python"), str):
         if sends_itself(args["ma_python"]):
-            last.fixing = True
             return (f"Chưa chạy: chương trình không được tự gửi lên ứng dụng. Ghi từng việc vào {PLAN}, harness gửi khi chốt. "
                     "POST chỉ để tra cứu hay đăng nhập thì dùng `web.hoi(url, than={...})`."), None
         last.code = args["ma_python"]
@@ -330,22 +386,17 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
         fresh, before = last.ok, last.settled
         if not fresh and (not before or last.ran_after):
             return "Chưa chốt được: lần chạy gần nhất lỗi hoặc chưa có. Sửa rồi gọi chay lại.", None
-        if before and not last.ran_after and not last.looked:
+        if before and (before.pending or before.broken) and not last.ran_after and not last.looked:
             last.told["xem_lai"] = True
             return "Chưa xong: dùng `xem` đọc lại trạng thái của các việc bị nêu trong ứng dụng trước đã, lệnh xem phải chạy được (exit=0).", None
-        matched = args.get("yeu_cau")
-        matched = [m for m in matched if isinstance(m, dict)] if isinstance(matched, list) else []
-        # Model hay đặt viec_con_lai lọt vào trong từng yêu cầu, và viết dat bằng chuỗi.
-        inner = [t for m in matched if isinstance(m.get("viec_con_lai"), list) for t in m["viec_con_lai"]]
-        todo = args.get("viec_con_lai", inner)
+        todo = args.get("viec_con_lai", [])
         if not isinstance(todo, list) or not all(isinstance(t, str) for t in todo):
             return "viec_con_lai phải là danh sách chuỗi.", None
-        unmet = [f"{m.get('doi')} ({m.get('thay')})" for m in matched if str(m.get("dat", True)).strip().lower() not in ("true", "1", "có", "đạt", "đúng", "rồi", "yes")]
         missing = missing_outputs(instruction, (last.files if fresh else []) + last.saved)
         # Việc chắc chắn chưa được nhận thì luôn phải nhắc. Việc không rõ kết quả thì model tự kết luận được sau khi đã xem.
         planned = {p["ma"] for p in last.plan} if fresh else set()
         left_out = [str(r.get("ma")) for r in before.pending if str(r.get("ma")) not in planned and
-                    (r.get("trang_thai") in ("CHUA_GUI", "TU_CHOI", "HONG") or not last.looked)] if before else []
+                    (r.get("trang_thai") in ("CHUA_GUI", "TU_CHOI", "HONG") or not last.looked and not (fresh and _goes_on(r, last.plan)))] if before else []
         why = []
 
         def ask(reason: str, about: Any, text: str) -> None:
@@ -353,18 +404,10 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             if about and last.told.get(reason) != about:
                 last.told[reason] = about
                 why.append(text)
-        acts = fresh and bool(last.jobs or last.ops)
         ask("bo_sot", left_out, f"lần trước các việc {', '.join(left_out[:30])} chưa được ứng dụng nhận mà kế hoạch {'mới không có' if fresh else 'không có gì thêm'}. "
             "Đề vẫn cần thì thêm vào rồi chạy lại. Đã xem và không cần nữa thì gọi chot lần nữa.")
-        if unmet and not todo:
-            last.fixing = last.told["dang_sua"] = True
-            why.append("chính bạn ghi các yêu cầu này chưa đạt: " + "; ".join(unmet) +
-                       ". Sửa chương trình rồi chạy lại. Việc chương trình không làm được thì nêu trong viec_con_lai.")
-        elif acts:
-            if unmet and last.told.get("chua_dat") != unmet:  # hết giờ trước khi chốt lại thì không được tự gửi
-                last.fixing = last.told["dang_sua"] = True
-            ask("chua_dat", unmet, "bạn ghi chưa đạt: " + "; ".join(unmet) + ". Chốt là gửi thật mọi việc trong danh sách và chạy mọi lệnh đã nêu, không rút lại được. "
-                "Có việc nào trong đó sai thì bỏ ra rồi chạy lại. Chúng đều đúng, chỉ còn thiếu phần làm tay, thì gọi chot lần nữa.")
+        ask("con_lai", before.todo if before and not fresh and not todo else [], f"lần chốt trước còn việc: {'; '.join(before.todo) if before else ''}. "
+            "Chưa làm thì viết chương trình làm nốt rồi chạy. Đã xem và không cần nữa thì gọi chot lần nữa.")
         ask("dang_sua", fresh and last.fixing, "thứ đang giữ là kết quả và danh sách gửi của lần chạy TRƯỚC, sau đó bạn đã sửa mà bản sửa chưa chạy được. "
             "Đang sửa dở thì sửa lỗi rồi chạy lại. Kết quả trước vẫn đúng thì gọi chot lần nữa.")
         ask("chay_do", fresh and last.half, f"đúng các lệnh trong {OPS} này lần trước đã chạy rồi lỗi giữa chừng, các lệnh đầu đã có hiệu lực. "
@@ -373,8 +416,6 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             "Bổ sung rồi chạy lại. Nếu đề không cần tệp đó thì gọi chot lần nữa.")
         ask("buoc_loi", before.broken if before and not fresh else "", f"lần chốt trước {before.broken if before else ''} nên các phần sau đó chưa làm. "
             "Còn thiếu thì chạy chương trình chỉ sinh phần còn lại rồi chốt. Đã xem và trạng thái máy đúng hết như đề đòi thì gọi chot lần nữa.")
-        blank = 0 if matched else 1 + (last.told.get("doi_chieu") or 0)  # nhắc hai lần, để lượt gọi thiếu mục này không lọt ngay ở lần sau
-        ask("doi_chieu", blank if blank < 3 else 0, "đọc lại đề, ghi vào yeu_cau từng thứ đề đòi kèm chỗ lần chạy vừa rồi cho thấy nó, rồi gọi chot lại.")
         if why:
             return "Chưa chốt:\n" + "\n".join(f"- {w}" for w in why), None
         missing = []  # đã hỏi lại, model khẳng định đề không cần
@@ -382,17 +423,28 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             whole = not todo
             return "Đã nhận.", replace(before, text=before.text + "\n\nĐã xem lại trạng thái." + _rest(todo), ok=True, pending=[], review=False,
                                        todo=todo, complete=whole, clear=whole)
-        verdict = await _commit(box, web, last, todo, missing, until, gateway, trace)
-        if before:
-            verdict.text = f"{before.text}\n\nLần chốt sau:\n{verdict.text}"
-            verdict.did, verdict.sent = "\n".join(filter(None, (before.did, verdict.did))), before.sent or verdict.sent
+        verdict = _join(before, await _commit(box, web, last, todo, missing, until, gateway, trace))
         return verdict.text, verdict
     return "Công cụ hoặc tham số không đúng. Dùng: chay, xem, doc_anh, chot, tra_lai.", None
 
 
 def _rest(todo: list[str]) -> str:
-    return ("\nViệc còn lại (việc gửi lên ứng dụng thì gọi quyet lần nữa để làm tiếp, việc khác thì tự làm):\n" +
-            "\n".join(f"- {t}" for t in todo)) if todo else ""
+    return "\nViệc còn lại:\n" + "\n".join(f"- {t}" for t in todo) if todo else ""
+
+
+def _goes_on(row: dict[str, Any], plan: list[dict[str, Any]]) -> bool:
+    """Các việc trong plan có làm tiếp trên đối tượng mà việc này vừa tạo không, như thêm dòng vào đơn mới."""
+    if row.get("trang_thai") != "DA_GUI":
+        return False
+    bare = lambda url: re.sub(r"^\w+://[^/?#]*", "", str(url or ""))  # tên máy và cổng không phải là mã
+    page, sent_to = (bare(row.get(k)).split("?")[0].rstrip("/") for k in ("url", "dich"))
+    found = re.search(r"\[mở lại ([\w.-]+):", str(row.get("moi")))
+    code = found[1] if found else page.rsplit("/", 1)[-1]
+    if not re.search(r"\d", code) or not found and code in sent_to.split("/"):
+        return False  # trang danh sách, hoặc đối tượng đã có từ trước khi gửi việc này
+    # Mã chỉ gồm vài chữ số thì trong nội dung gửi đi nó thường là số lượng.
+    aimed = " ".join(f"{bare(p.get('url'))} {'' if re.fullmatch(r'[0-9]{1,3}', code) else p.get('than')}" for p in plan)
+    return bool(re.search(rf"(?<![\w.-]){re.escape(code)}(?![\w-]|\.\w)", aimed))
 
 
 def _sees(last: _Run, text: str) -> bool:
@@ -408,7 +460,7 @@ def _mark(ops: str) -> str:
 async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, timeout: int, until: float) -> str:
     last.ok, last.files, last.jobs = False, [], 0
     last.ops, last.half, last.nothing, last.fixing, last.plan = "", False, False, False, []
-    for reason in ("dang_sua", "chua_dat", "doi_chieu", "thieu_tep"):
+    for reason in ("dang_sua", "thieu_tep"):
         last.told.pop(reason, None)
     checked, last.ran_after = last.ran_after, True
     written = await box.write(f"{WORK}/quyet.py", code)
@@ -418,7 +470,7 @@ async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, t
     old, real = shlex.quote(f"{WORK}/truoc"), f"{shlex.quote(ROOT)}/$o"
     # Chương trình lỡ ghi thẳng vào nơi thật thì dời tệp đó về vùng tạm rồi trả lại tệp cũ, để vẫn qua bước xem rồi mới chốt.
     ran = await box.run(f"o=app/output; rm -rf {old} && mkdir -p {old}/goc && {{ mv {stage} {old}/ra; mv {plan} {old}/viec.json; mv {ops} {old}/thao_tac.sh; }} 2>/dev/null; "
-                        f"test ! -d {real} || test $(du -sm {real} | cut -f1) -gt 50 || cp -a {real}/. {old}/goc; mkdir -p {stage} && touch {old}/moc && cd {work} && python3 quyet.py; rc=$?; "
+                        f"test ! -d {real} || test $(du -sm {real} | cut -f1) -gt 50 || cp -a {real}/. {old}/goc; mkdir -p {stage}/$o && touch {old}/moc && cd {work} && python3 quyet.py; rc=$?; "
                         f"cd {real} 2>/dev/null && find . -type f -newer {old}/moc | cut -c3- | while IFS= read -r f; do t={stage}/$o/\"$f\"; mkdir -p \"${{t%/*}}\"; "
                         f"if test -e \"$t\"; then rm -f \"$f\"; else mv \"$f\" \"$t\"; fi; test ! -e {old}/goc/\"$f\" || cp -p {old}/goc/\"$f\" \"$f\"; "
                         f"echo \"(chương trình ghi thẳng $f vào /app/output, đã dời về vùng tạm)\"; done; exit $rc", timeout, 9_000)
@@ -430,16 +482,6 @@ async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, t
     listed = await box.run(f"find {stage} -type f -printf '%s %p\\n' -o -type d -empty -path '*/output/*' -printf '0 %p/\\n' | sort -k2 | head -5000", 10, 600_000)
     sizes = {path: size for size, _, path in (line.partition(" ") for line in listed.output.splitlines()) if path.startswith(STAGE)} if listed.ok else {}
     last.files = list(sizes)
-    if before and not last.files:
-        kept = await box.run(f"test ! -e {plan} && test ! -e {ops} && test -z \"$(find {stage} -type f)\" && rm -rf {stage} && mv {old}/ra {stage} && {{ test ! -e {old}/viec.json || mv {old}/viec.json {plan}; }} "
-                             f"&& {{ test ! -e {old}/thao_tac.sh || mv {old}/thao_tac.sh {ops}; }}", 10)
-        if kept.ok:
-            last.ok, last.files, last.jobs, last.code, last.shown = True, before.files, before.jobs, before.code, before.shown
-            last.ops, last.half, last.nothing, last.plan = before.ops, before.half, before.nothing, before.plan
-            last.fixing = before.fixing or not ran.ok  # chạy kiểm đạt không có nghĩa là bản sửa đã xong
-            parts.append("Chương trình này không sinh tệp hay việc nào nên kết quả của lần chạy trước được giữ nguyên, CHƯA có gì được sửa. "
-                         f"Kết quả đó đúng rồi thì gọi `chot`. Muốn đọc lại tệp đã sinh thì dùng `xem` ở {STAGE}.")
-            return "\n\n".join(parts)
     names = [f[len(STAGE):] + (" (RỖNG)" if sizes[f] == "0" else "") for f in last.files]
     parts.append("Tệp đã sinh: " + (", ".join(names[:20]) + (f" và {len(names) - 20} tệp nữa" if len(names) > 20 else "")
                                     if names else "chưa có"))
@@ -459,7 +501,7 @@ async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, t
         last.jobs = len(last.plan)
         parts.append(text)
         last.ok, last.nothing = last.ok and good, good and not last.jobs
-    else:
+    elif web:
         parts.append("Danh sách gửi: không có. Đề đòi thao tác trên ứng dụng thì chương trình phải ghi " + PLAN)
     listed = await box.run(f"test ! -s {ops} || {{ bash -n {ops} && head -c 20000 {ops}; }}", 10, 20_000)
     last.ops = listed.output.strip() if listed.ok else ""
@@ -470,7 +512,19 @@ async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, t
         parts.append(f"Lệnh sẽ chạy khi chốt, chưa chạy:\n{last.ops[:3000]}")
         mark = shlex.quote(_mark(last.ops))
         last.half = (await box.run(f"test -e {mark}.do && test ! -e {mark}.xong", 5)).ok
-    if last.ok and not (last.files or last.jobs or last.ops or last.nothing):
+    empty = not (last.files or last.jobs or last.ops or last.nothing)
+    if before and (not last.ok or empty):
+        guard = f'test ! -e {plan} && test ! -e {ops} && test -z "$(find {stage} -type f)" && ' if last.ok else ""
+        kept = await box.run(f"{guard}test -d {old}/ra && rm -rf {stage} {plan} {ops} && mv {old}/ra {stage} && {{ test ! -e {old}/viec.json || mv {old}/viec.json {plan}; }} "
+                             f"&& {{ test ! -e {old}/thao_tac.sh || mv {old}/thao_tac.sh {ops}; }}", 10)
+        if kept.ok:
+            last.fixing = before.fixing or not last.ok  # chạy kiểm đạt không có nghĩa là bản sửa đã xong
+            last.ok, last.files, last.jobs, last.code, last.shown = True, before.files, before.jobs, before.code, before.shown
+            last.ops, last.half, last.nothing, last.plan = before.ops, before.half, before.nothing, before.plan
+            parts.append("Chương trình lỗi hoặc không sinh kết quả. Kết quả của lần chạy trước được giữ nguyên, CHƯA có gì được sửa. "
+                         f"Kết quả đó đúng rồi thì gọi `chot`. Muốn đọc lại tệp đã sinh thì dùng `xem` ở {STAGE}.")
+            return "\n\n".join(parts)
+    if last.ok and empty:
         last.ok, last.ran_after, last.looked = False, checked, last.looked or _sees(last, code)  # chỉ in ra để kiểm
         parts.append(f"Chương trình chưa sinh tệp hay việc nào. Kết luận đúng là không phải làm gì thì ghi [] vào {PLAN}.")
     return "\n\n".join(parts)
@@ -483,12 +537,11 @@ async def _check_plan(web: Any, raw: str, seconds: float = 60) -> tuple[str, lis
             raise ValueError
     except ValueError:
         return f"{PLAN} phải là một mảng JSON các object.", [], False
-    names = [{"ma": str(j.get("ma"))} for j in jobs]
     if not jobs:
         return "Danh sách gửi: rỗng, sẽ không gửi gì.", [], True
     if web is None:
-        return "Đề này không có ứng dụng web nên không gửi được danh sách việc.", names, False
-    checked = await web.dry_run(PLAN, seconds)
+        return "Đề này không có ứng dụng web nên danh sách việc bị bỏ qua, sẽ không gửi gì.", [], True
+    names, checked = [{"ma": str(j.get("ma"))} for j in jobs], await web.dry_run(PLAN, seconds)
     if isinstance(checked, str):
         return f"Không kiểm được danh sách gửi: {checked}", names, False
     if len(checked) != len(jobs):
@@ -530,11 +583,12 @@ async def _read_replies(gateway: Gateway, trace: Trace, results: list[dict[str, 
         for r in results:
             if r.get("trang_thai") == "DA_GUI" and (r.get("moi") or r.get("ngo")):  # không có chữ mới thì không có gì để đọc
                 own = set(re.findall(r"[\w.-]*\d[\w.-]*", f"{r.get('ma')} {r.get('than') or ''}")) - {"0"}
-                same = lambda s: re.sub(r"[\w.-]*\d[\w.-]*", lambda m: "#" if m[0] in own and len(m[0]) > 2 else m[0], str(s or ""))
+                # Số ngắn dễ trùng ngẫu nhiên nên giữ lại, chỉ đánh dấu là khớp với việc: "nhận 2" của việc gửi 9 không được gộp với việc gửi 2.
+                same = lambda s: re.sub(r"[\w.-]*\d[\w.-]*", lambda m: ("#" if len(m[0]) > 2 else m[0] + "*") if m[0] in own else m[0], str(s or ""))
                 groups.setdefault((alike(same(r.get("moi"))), _alike(same(r.get("ngo")))), []).append(r)
     group(lambda text: text)
     if len(groups) > 60:  # số do ứng dụng cấp thì mỗi việc một khác. Số 0 và dạng 3/10 vẫn giữ vì nói lên việc làm được tới đâu.
-        group(lambda text: re.sub(r"\d+ */ *\d+|\S*\d\S*", lambda m: m[0] if m[0] == "0" or "/" in m[0] else "#", text))
+        group(lambda text: re.sub(r"\d+ */ *\d+|\S*\d\S*", lambda m: "*" if "*" in m[0] else m[0] if m[0] == "0" or "/" in m[0] else "#", text))
     if not groups or until - time.monotonic() < 40:
         return
 
@@ -543,10 +597,10 @@ async def _read_replies(gateway: Gateway, trace: Trace, results: list[dict[str, 
                            f"Ứng dụng trả về: {g[0].get('moi') or '(không có chữ mới)'}"
                            + (f"\nMáy dò từ khóa nghi chỗ: {g[0]['ngo']}" if g[0].get("ngo") else "") for i, g in enumerate(batch, 1))
         try:
-            reply = await gateway.sibling("v-flash").chat([{"role": "system", "content": READ}, {"role": "user", "content": text}], None,
+            reply = await gateway.sibling("v-pro").chat([{"role": "system", "content": READ}, {"role": "user", "content": text}], None,
                                                           deadline=min(until - 20, time.monotonic() + 60), thinking="off", max_tokens=4096, response_format=_READ_FORMAT)
             trace.add_reply(reply, "off")["extra"]["phase"] = "doc_tra_loi"
-            found = {int(x["nhom"]): str(x["vi"]) for x in json.loads(reply.content)["chua_nhan"]}
+            found = {int(x["nhom"]): str(x["cau_ung_dung"]) or "ứng dụng chưa nhận" for x in json.loads(reply.content)["cac_nhom"] if x["ket_luan"] == "CHUA_NHAN"}
         except (APIError, TimeoutError, RuntimeError, ValueError, KeyError, TypeError):
             return  # không đọc được thì giữ kết quả dò từ khóa
         for i, g in enumerate(batch, 1):
@@ -554,7 +608,7 @@ async def _read_replies(gateway: Gateway, trace: Trace, results: list[dict[str, 
                 # Trang trả về còn nguyên bước xác nhận mang đủ dữ liệu vừa gửi (cung) là dấu hiệu chắc chắn, không xóa theo lời đọc.
                 r["ngo"] = found.get(i, "")[:300] or (r.get("ngo") if r.get("cung") else "") or ""
     shown = list(groups.values())
-    await asyncio.gather(*(ask(shown[i:i + 40]) for i in range(0, min(len(shown), 240), 40)))
+    await asyncio.gather(*(ask(shown[i:i + 20]) for i in range(0, min(len(shown), 240), 20)))
 
 
 async def _send(web: Any, waiting: dict[str, dict[str, Any]], left: Callable[[int], int], until: float, gateway: Gateway | None,
@@ -656,4 +710,4 @@ async def _commit(box: Box, web: Any, last: _Run, todo: list[str], missing: list
     complete = not (stopped or todo or missing)
     doubtful = any(r.get("ngo") for r in results)
     return Verdict("\n".join(parts), ok=not stopped, sent=sent, complete=complete, todo=todo, clear=complete and not doubtful,
-                   review=stopped or doubtful, pending=pending, did=did, broken=broken)
+                   review=stopped or doubtful or bool(todo and last.jobs), pending=pending, did=did, broken=broken)

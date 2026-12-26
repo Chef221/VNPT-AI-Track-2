@@ -32,7 +32,7 @@ from t2_harness import box as box_mod
 from t2_harness import gateway as gw
 from t2_harness import guard
 from t2_harness.history import History
-from t2_harness.tools import Outcome
+from t2_harness.tools import Outcome, execute
 from t2_harness.trace import Trace
 
 KEY = "sk-test-0123456789abcdef"
@@ -45,10 +45,10 @@ def call(name, args, id="c1"):
             "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}}
 
 
-def ok(content="", calls=None, finish=None):
+def ok(content="", calls=None, finish=None, thought=None):
     body = {"id": "resp-1", "object": "chat.completion", "created": 0, "model": "v-flash",
             "choices": [{"index": 0, "finish_reason": finish or ("tool_calls" if calls else "stop"),
-                         "message": {"role": "assistant", "content": content, "tool_calls": calls}}],
+                         "message": {"role": "assistant", "content": content, "tool_calls": calls, "reasoning_content": thought}}],
             "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}}
     return httpx.Response(200, json=body)
 
@@ -70,7 +70,8 @@ def streamed(response):
         cut = [{**c, "function": {**c["function"], "arguments": c["function"]["arguments"][:5]}} for c in calls]
         rest = [{"index": c["index"], "function": {"arguments": c["function"]["arguments"][5:]}} for c in calls]
         text = message.get("content") or ""
-        for delta, finish in (({"role": "assistant", "content": text[:3], "tool_calls": cut or None}, None),
+        thought = [{"reasoning_content": message["reasoning_content"]}] if message.get("reasoning_content") else []
+        for delta, finish in (*((d, None) for d in thought), ({"role": "assistant", "content": text[:3], "tool_calls": cut or None}, None),
                               ({"content": text[3:], "tool_calls": rest or None}, choice["finish_reason"])):
             chunks.append({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
     chunks.append({**base, "choices": [], "usage": body.get("usage")})
@@ -278,12 +279,24 @@ class GatewayTest(Base):
         hang = httpx.ReadTimeout("treo")
         with mock.patch.object(gw, "time_limit", wraps=LIMIT) as limit:
             await self.chat(self.gateway([hang, hang, hang, ok("a")]))
-        self.assertEqual([round(c.args[0]) for c in limit.call_args_list[:4]], [20, 20, 40, 80])
+        self.assertEqual([round(c.args[0]) for c in limit.call_args_list[:4]], [20, 20, 40, 40])
         self.assertEqual(self.clock.sleeps, [])
-        self.assertEqual(self.timeouts, [30.0, 30.0, 60.0, 120.0])
+        self.assertEqual(self.timeouts, [30, 30, 40, 40])
         self.timeouts.clear()
         await self.chat(self.gateway([ok("a")]), seconds=20)
         self.assertLessEqual(self.timeouts[0], 20)
+
+    async def test_im_lang_sau_mau_dau_o_lan_gui_thu_tu(self):
+        async def stalled():
+            yield streamed(ok("abcde")).content.split(b"\n\n")[0] + b"\n\n"
+            raise httpx.ReadTimeout("treo giữa chừng")
+
+        hang = httpx.ReadTimeout("treo")
+        partial = httpx.Response(200, content=stalled(), headers={"content-type": "text/event-stream"})
+        with mock.patch.object(gw, "time_limit", wraps=LIMIT) as limit:
+            reply = await self.chat(self.gateway([hang, hang, hang, partial, ok("b")]))
+        self.assertEqual(round(limit.call_args_list[5].args[0]), gw.SILENCE)
+        self.assertEqual(reply.content, "b")
 
     async def test_mau_dau_tinh_ca_thoi_gian_cho_header(self):
         def slow_header():
@@ -292,7 +305,7 @@ class GatewayTest(Base):
 
         with mock.patch.object(gw, "time_limit", wraps=LIMIT) as limit:
             await self.chat(self.gateway([slow_header]))
-        self.assertEqual([round(c.args[0]) for c in limit.call_args_list[:3]], [20, 12, 35])
+        self.assertEqual([round(c.args[0]) for c in limit.call_args_list[:3]], [20, 12, 30])
 
     async def test_het_gio_cua_luot_khong_bao_thanh_loi_gateway(self):
         def cut():
@@ -335,6 +348,16 @@ class GatewayTest(Base):
         self.assertEqual((pro["reasoning_effort"], pro["temperature"]), ("low", 1.0))
         self.assertNotIn("chat_template_kwargs", off)
         self.assertEqual((off["temperature"], off["top_p"]), (0.7, 0.8))
+
+    async def test_tran_suy_luan(self):
+        """Đặt được số token suy luận tối đa cho v-pro. Gateway đổi phiên bản không nhận tham số đó nữa thì gọi lại không kèm nó."""
+        pro = "vnptai-hackathon-2026/v-pro"
+        refused = httpx.Response(400, json={"error": {"message": "Unknown field: thinking_token_budget"}})
+        await self.chat(self.gateway([ok("a")], model=pro), thinking="low", think=700)
+        await self.chat(self.gateway([ok("a")], model=pro), thinking="off", think=700)
+        reply = await self.chat(self.gateway([refused, ok("b")], model=pro), thinking="low", think=700)
+        self.assertEqual(reply.content, "b")
+        self.assertEqual([body.get("thinking_token_budget") for _, body in self.requests], [700, None, 700, None])
 
 
 class AgentTest(Base):
@@ -446,23 +469,25 @@ class AgentTest(Base):
 
     async def test_man_hinh(self):
         image = "data:image/png;base64," + base64.b64encode(PNG).decode()
-        screen = SimpleNamespace(count=1, channel={}, first=mock.AsyncMock(
+        screen = SimpleNamespace(count=1, shots=[], idle=0, channel={}, blocks=lambda text: "chặn" if "xdotool" in text else None, first=mock.AsyncMock(
             return_value=Outcome("Ảnh /tmp/1.png", images=[image])))
 
         async def act(args, remaining):
             self.assertEqual(screen.seen, 1)  # lệnh thứ hai cũng dựa trên ảnh model đã thấy lúc viết
-            screen.count += 1
+            screen.count, screen.idle = screen.count + 1, 2
             return Outcome("Ảnh /tmp/2.png", images=[image, image])
 
         screen.act = act
         args = {"buoc": [dict(loai="chup", x=0, y=0, chu="")]}
         with mock.patch.object(agent_mod.Screen, "detect", return_value=screen):
-            trace, _ = await self.play([ok(calls=[call("man_hinh", args, "a"), call("man_hinh", args, "b")]), FINISH],
+            trace, _ = await self.play([ok(calls=[call("run", {"command": "xdotool"}, "r"), call("run", {"command": "ls"}, "s"),  # run bị chặn không làm mất man_hinh
+                                                  call("man_hinh", args, "a"), call("man_hinh", args, "b")]), FINISH],
                                        thinking="on", time_budget=500)
         self.assertEqual(len(self.requests), 2)
         first, last = [body for _, body in self.requests]
         self.assertTrue(first["model"].endswith("/v-pro"))
-        self.assertNotIn("reasoning_effort", first)
+        self.assertEqual((first["reasoning_effort"], first["thinking_token_budget"]), ("low", agent_mod.THINK))
+        self.assertEqual(last["thinking_token_budget"], 5 * agent_mod.THINK)  # hai lần gọi liền vô ích thì cho nghĩ kỹ một lượt
         self.assertIn("man_hinh", [t["function"]["name"] for t in first["tools"]])
         self.assertEqual(first["messages"][0]["content"], agent_mod.SCREEN_PROMPT)
         self.assertEqual(first["messages"][1]["content"][1]["image_url"]["url"], image)
@@ -502,6 +527,24 @@ class AgentTest(Base):
         self.assertEqual(len(sizes), 3)
         self.assertLess(sum(sizes), 17_000)
 
+    async def test_run_nhac_may_khong_toi_duoc(self):
+        """Đề màn hình: curl trang của phần mềm thường hỏng trong im lặng, phải nói rõ là máy này không tới được."""
+        box = box_mod.Box(FakeEnv(self.root))
+        getent = self.root / "getent"  # không hỏi DNS thật
+        getent.write_text('#!/bin/sh\n[ "$2" = noi-bo ] || exit 2\n')
+        getent.chmod(0o755)
+        self.enterContext(mock.patch.dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}"))
+
+        async def run(cmd, screen=agent_mod.Screen(box, {"token": "/app/.token"})):
+            return (await execute(box, "run", json.dumps({"command": cmd}), 60, screen=screen)).text
+
+        cmd = ": http://noi-bo:80 https://erp.test/a http://erp.test/b"
+        self.assertEqual(await run(cmd), "exit=0\n(không in gì)\nMáy chạy lệnh này không tới được erp.test. "
+                                         "Trang của phần mềm chỉ mở được trên màn hình, bằng man_hinh.")
+        self.assertEqual(await run(cmd, None), "exit=0\n(không in gì)")
+        for right in ("http://ten:mk@noi-bo", "http://erp.{ten}/a"):  # có tên đăng nhập, hay mẫu chưa ghép xong
+            self.assertEqual(await run(f"echo '{right}'"), f"exit=0\n{right}\n")
+
     async def test_lenh_qua_gio_va_tien_trinh_nen(self):
         started = REAL_MONOTONIC()
         trace, _ = await self.play([ok(calls=[call("run", {"command": "sleep 30 & echo nen"})]),
@@ -518,7 +561,7 @@ class AgentTest(Base):
             return ok(calls=[call("run", {"command": "true"})])
         trace, _ = await self.play([slow])
         self.assertEqual(trace["extra"]["stopped_reason"], "time_budget")
-        self.assertEqual(sum("Ghi ngay" in s["message"] for s in trace["steps"]), 1)
+        self.assertEqual(sum("còn việc thì chưa gọi finish" in s["message"] for s in trace["steps"]), 1)
 
     async def test_gateway_hong_van_co_nhat_ky(self):
         with self.assertRaises(openai.InternalServerError):
@@ -568,6 +611,26 @@ class AgentTest(Base):
         self.assertIn("[redacted]", trace["steps"][2]["observation"]["results"][0]["content"])
 
 
+class LongOutputTest(unittest.IsolatedAsyncioTestCase):
+    async def test_doc_lai_ket_qua_da_luu_thi_duoc_doan_ke(self):
+        """In lại tệp giữ kết quả dài thì đi tiếp phần giữa chưa hiện, hết thì quay lại từ đầu. Lệnh khác vẫn cho đầu và cuối."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(box_mod, "OUT_DIR", f"{folder}/.t2"):
+            box = box_mod.Box(FakeEnv(Path(folder)))
+            command, text = "seq 1000 1999", "".join(f"{i}\n" for i in range(1000, 2000))  # 5.000 byte
+            first = await box.run(command, 5, 2_000)
+            self.assertTrue(first.output.startswith("1000\n") and first.output.endswith("1999\n"))
+            shown = [text[:1_500]]
+            saved = first.saved
+            for _ in range(2):  # mỗi lần in lại thì kết quả lại được lưu sang tệp mới, model in tệp mới đó
+                again = await box.run(f"cat {saved}", 5, 2_000)
+                self.assertIn("Đoạn kế tiếp", again.output)
+                shown.append(again.output.split("]\n", 1)[1])
+                saved = again.saved
+            self.assertEqual("".join(shown), text)
+            self.assertTrue((await box.run(f"cat {saved}", 5, 2_000)).output.startswith("1000\n"))
+            self.assertTrue((await box.run(command, 5, 2_000)).output.startswith("1000\n"))
+
+
 class GuardTest(unittest.TestCase):
     def test_gui_du_lieu(self):
         for cmd in ("curl -d x", "curl --data-binary x", "curl -F x", "curl --form x", "curl -XPOST",
@@ -575,6 +638,11 @@ class GuardTest(unittest.TestCase):
                     'method = "DELETE"', "urlopen(url, data=x)"):
             self.assertTrue(guard.sends_data("run", json.dumps({"command": cmd})), cmd)
         self.assertFalse(guard.sends_data("run", "curl -s url"))
+        for cmd in ("""curl -s -b "session=$(cat .session | tr -d '\\n')" http://may/erp | head -200""", "curl -s -H 'X-Ghi-chu: bật -d thì gửi' http://may", 'curl -s "http://may/tim?q=a -F b"'):
+            self.assertFalse(guard.sends_data("run", json.dumps({"command": cmd})), cmd)
+        for cmd in ("""curl -H "X: $(curl -d a http://may/a)" http://may/b""", 'curl -X "POST" http://a', "curl '-d' x http://a", 'curl --data "x" http://a', "curl -sXPOST http://a", 'curl -H "X: y" -d "$(cat f)" http://a',
+                    """subprocess.run(["curl", "-s", "-X", "POST", url])""", """subprocess.run(['curl', '-d', body, url])"""):
+            self.assertTrue(guard.sends_data("run", json.dumps({"command": cmd})), cmd)
         self.assertFalse(guard.sends_data("finish", "s.post("))
 
 
@@ -650,6 +718,23 @@ class HistoryTest(unittest.TestCase):
             for m in h.messages:
                 for c in m.get("tool_calls") or []:
                     self.assertEqual(json.loads(c["function"]["arguments"])["timeout"], 9)
+
+    def test_giu_chuong_trinh_gan_nhat(self):
+        """Hết chỗ thì rút kết quả xem và chương trình cũ, chương trình của lần chay gần nhất còn nguyên để sửa tiếp."""
+        h = History("v-pro", 16384, [])
+        h.add({"role": "system", "content": "s"})
+        h.add({"role": "user", "content": "Đề " * 2_000})
+        for i, name in enumerate(["chay", "chay", "chay"] + ["xem"] * 12):
+            h.add({"role": "assistant", "content": "", "tool_calls": [call(name, {"ma_python": f"# {i}\n" + "x" * (8_000 if i < 2 else 90)} if name == "chay" else {"command": "ls"}, f"c{i}")]})
+            h.add({"role": "tool", "tool_call_id": f"c{i}", "content": "y" * 9_000})
+        self.assertTrue(h.fit())
+        self.assertLessEqual(h.estimate(), h.soft_limit)
+        first, last = (json.loads(h.messages[i]["tool_calls"][0]["function"]["arguments"])["ma_python"] for i in (2, 4))
+        self.assertLess(len(first), 1_000)
+        self.assertEqual(len(last), 8_004)
+        while h.squeeze():  # gateway vẫn báo dài thì mới rút nốt
+            pass
+        self.assertLess(len(h.messages[4]["tool_calls"][0]["function"]["arguments"]), 1_000)
 
     def test_uoc_luong_theo_token_that(self):
         h = self.build("v-pro", 2)

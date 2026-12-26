@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import posixpath
+import re
 import shlex
 import tempfile
 from dataclasses import dataclass
@@ -18,8 +19,11 @@ _WRAPPER = """mkdir -p {dir}; cd /app 2>/dev/null
 export PYTHONPATH="{dir}/lib${{PYTHONPATH:+:$PYTHONPATH}}"
 setsid -w timeout -k 5 {timeout} bash -c {command} > {out} 2>&1 < /dev/null; rc=$?
 size=$(stat -c %s {out}); echo "$rc $size"
-if [ "$size" -le {limit} ]; then cat {out}; else head -c {head} {out}; printf '\\n\\n[... bỏ bớt phần giữa, \
-toàn bộ %s byte nằm ở {out} ...]\\n\\n' "$size"; tail -c {tail} {out}; fi"""
+if [ "$size" -le {limit} ]; then cat {out}; else
+seen={dir}/.$(cksum < {out} | tr ' ' _); at=$({onward} && cat $seen 2>/dev/null || echo 0); [ "$at" -ge "$size" ] && at=0
+if [ "$at" = 0 ]; then echo {head} > $seen; head -c {head} {out}; printf '\\n\\n[... bỏ bớt phần giữa, \
+toàn bộ %s byte nằm ở {out}, in lại tệp này thì được đoạn kế tiếp ...]\\n\\n' "$size"; tail -c {tail} {out}
+else echo $((at + {limit})) > $seen; printf '[Đoạn kế tiếp, từ byte %s trên %s]\\n' "$at" "$size"; tail -c +$((at + 1)) {out} | head -c {limit}; fi; fi"""
 
 
 # Chạy trong setup(), nằm ngoài 600 giây của lượt. Không cài pandas: nó tự đổi kiểu dữ liệu khi đọc và làm mất
@@ -58,7 +62,9 @@ class Box:
         self.count += 1
         script = _WRAPPER.format(
             dir=OUT_DIR, timeout=timeout, command=shlex.quote(command), out=f"{OUT_DIR}/{self.count}.txt",
-            limit=inline, head=inline * 3 // 4, tail=inline // 4)
+            limit=inline, head=inline * 3 // 4, tail=inline // 4,
+            # Đọc lại tệp kết quả đã lưu mà lại bị cắt y như cũ thì đưa đoạn chưa hiện, không thì model in đi in lại mãi một phần đầu.
+            onward="true" if re.search(rf"{re.escape(OUT_DIR)}/\w+\.txt", command) else "false")
         try:
             done = await self.env.exec(script, timeout_sec=timeout + 20)
         except Exception as exc:  # Harbor ném RuntimeError khi exec quá giờ hoặc Docker lỗi

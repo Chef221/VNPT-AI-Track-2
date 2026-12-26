@@ -1,4 +1,5 @@
 """Chạy luồng quyết qua gateway giả và bash thật trong thư mục tạm."""
+import base64
 import json
 import time
 import unittest
@@ -10,6 +11,7 @@ from tests.test_t2_offline import Base, FakeEnv, FINISH, call, err, gw, httpx, o
 from t2_harness import agent as agent_mod, box, decide, desk, docs, guard
 from t2_harness.gather import gather
 from t2_harness.tools import Outcome
+from t2_harness.trace import Trace
 from t2_harness.web import View, Web
 
 
@@ -18,8 +20,7 @@ def ask(name, **args):
 
 
 QUYET = ask("quyet", du_lieu=[], ghi_chu="")
-DAT = [dict(doi="tệp kết quả", thay="kq.txt", dat=True)]
-CHOT = ask("chot", yeu_cau=DAT, viec_con_lai=[])
+CHOT = ask("chot", viec_con_lai=[])
 TRA = ask("tra_lai", can_them="ảnh hóa đơn")
 
 
@@ -46,7 +47,7 @@ class FakeWeb:
         return View("Không có tệp", False)
 
     async def dry_run(self, path, seconds=60):
-        rows = [dict(ma=j["ma"], khoa=j["ma"], ok=not self.bad, loi=["thiếu mã"] if self.bad else [])
+        rows = [dict(ma=j["ma"], khoa=j["ma"], url=j.get("url"), ok=not self.bad, loi=["thiếu mã"] if self.bad else [])
                 for j in json.loads(Path(path).read_text())]
         self.bad = False
         return rows
@@ -72,6 +73,107 @@ class FakeWeb:
 
 
 class DeskTest(Base):
+    async def man_hinh_gia(self, script, tep=False, data="bảng", cuoi=32):
+        app = self.root / "de"
+        app.mkdir(exist_ok=True)
+        if tep:
+            (app / "a.csv").write_text("a,b")
+        async def fetch(path, limit):
+            return path.encode()
+        screen = agent_mod.Screen(SimpleNamespace(fetch=fetch), {})
+        async def first():
+            return await screen._show("", ["1.png"], True)
+        async def act(args, remaining):
+            return await screen._show("", [f"{i}.png" for i in range(2, cuoi + 1)], True)
+        screen.first, screen.act = first, act
+        with patch.object(agent_mod.Screen, "detect", return_value=screen), patch.object(Web, "start", return_value=None), \
+             patch.object(desk, "APP", str(app)), patch.object(desk, "DATA", str(self.root / "data")), \
+             patch.object(desk.Desk, "_gather", return_value=data):
+            trace, _ = await self.play(script, flow="quyet")
+        return trace
+
+    async def anh_tinh(self, data):
+        await self.man_hinh_gia([ask("man_hinh", ghi_lai="P1", buoc=[]), ask("tinh"), TRA, FINISH], data=data)
+        body = self.requests[2][1]
+        parts = body["messages"][1]["content"]
+        self.assertIsInstance(parts, list)
+        n = len(parts) // 2
+        self.assertIn(f"{n} ảnh kèm dưới đây", parts[0]["text"])
+        self.assertIn("ảnh cũ hơn", parts[0]["text"])
+        self.assertIn("P1", parts[0]["text"])
+        for i, label, image in zip(range(33 - n, 33), parts[::2], parts[1::2], strict=True):
+            self.assertEqual(label["text"].splitlines()[-1], f"Ảnh {i}:")
+            self.assertEqual(image["image_url"]["url"], "data:image/png;base64," + base64.b64encode(f"{i}.png".encode()).decode())
+        history = decide.History("v-pro", 16_384, body["tools"])
+        history.messages = body["messages"]
+        self.assertLessEqual(history.estimate(), 40_000)
+        return n
+
+    async def test_tinh_30_anh_moi_nhat(self):
+        self.assertEqual(await self.anh_tinh("bảng"), 30)
+
+    async def test_tinh_chua_cho_cho_anh(self):
+        """Tài liệu chữ nhường chỗ cho ảnh. Lời chép chỉ kèm phần cũ nhất, vì đó là phần không còn ảnh."""
+        asked = []
+
+        async def gather(box, texts, files, room, *args, **kwargs):
+            asked.append(room)
+            return ""
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 400, decides=False, reasons=True)
+        with patch.object(desk, "gather", gather):
+            await d._gather([], [])
+            d.shots = [("Ảnh", "data:")] * 10
+            await d._gather([], [])
+            d.shots *= 4
+            await d._gather([], [])
+        self.assertEqual(asked, [desk.MAX_INPUT, desk.MAX_INPUT - 26_000, 25_000])
+        d.notes = ["cũ nhất", *["giữa" * 100] * 60, "mới nhất"]
+        with patch.object(d, "_ask", return_value=decide.Verdict("")), patch.object(d, "_gather", return_value=""):
+            await d._reason_once()
+        self.assertIn("cũ nhất", d.last.copied)
+        self.assertNotIn("mới nhất", d.last.copied)
+
+    async def test_tinh_lai_sau_khi_bi_ngat(self):
+        """Phiên tính bị ngắt sau khi chương trình đã chạy đạt: lần gọi sau không được dặn chốt ngay, vì nó phải chạy lại mới chốt được."""
+        chat = gw.Gateway.chat
+
+        async def cut(gateway, messages, *args, **kwargs):
+            if len(self.requests) == 2 and messages[0]["content"] == decide.SYSTEM:
+                raise TimeoutError
+            return await chat(gateway, messages, *args, **kwargs)
+        with patch.object(gw.Gateway, "chat", cut):
+            await self.man_hinh_gia([ask("tinh"), self.run_code(), ask("man_hinh", buoc=[]), ask("tinh"), TRA, FINISH], cuoi=3)
+        text = self.requests[4][1]["messages"][1]["content"][0]["text"]
+        self.assertIn("### Phiên trước", text)
+        self.assertNotIn("Kết quả này còn nguyên ở vùng tạm", text)
+
+    async def test_tinh_khong_tin_loi_chep(self):
+        """Người lái có lần chép cả một bảng chưa mở: đủ ảnh thì phiên tính chỉ nhận ảnh, không nhận lời chép."""
+        await self.man_hinh_gia([ask("man_hinh", ghi_lai="bảng bịa", buoc=[]), ask("tinh", du_kien="số bịa"), TRA, FINISH], cuoi=5)
+        text = "".join(p.get("text", "") for p in self.requests[2][1]["messages"][1]["content"])
+        self.assertIn("5 ảnh kèm dưới đây", text)
+        self.assertNotIn("bịa", text)
+
+    async def test_tinh_bot_anh_khi_tai_lieu_dai(self):
+        self.assertTrue(0 < await self.anh_tinh("x" * 60_000) < 30)
+
+    async def test_man_hinh_an_cong_cu_hai_luot(self):
+        script = [ok("đọc"), ok("xem"), FINISH]
+        names = lambda tools: {t["function"]["name"] for t in tools}
+        trace = await self.man_hinh_gia(script)
+        full = names(trace["agent"]["tool_definitions"])
+        hidden = {"run", "write_file"}
+        self.assertTrue(hidden <= full)
+        self.assertEqual([names(b["tools"]) for _, b in self.requests], [full - hidden, full - hidden, full])
+        await self.man_hinh_gia([FINISH], tep=True)
+        self.assertEqual(names(self.requests[-1][1]["tools"]), full)
+
+    async def test_quyet_giu_nguyen_tin_chu(self):
+        gateway = self.gateway([TRA])
+        await decide.decide(box.Box(FakeEnv(self.root)), None, gateway, Trace(self.root / "q.json", agent={}, secret=""),
+                            "Đề", "bảng", self.clock.monotonic() + 110, "low")
+        self.assertEqual(self.requests[0][1]["messages"][1], dict(role="user", content=decide.ASK.format(instruction="Đề", data="bảng")))
+
     def setUp(self):
         super().setUp()  # Base đã đổi box.OUT_DIR.
         work = self.root / "vung tam"
@@ -105,6 +207,44 @@ class DeskTest(Base):
         self.steps = [s for s in trace["steps"] if s["source"] == "agent"]
         self.models = [b["model"].split("/")[-1] for _, b in self.requests]
         self.results = [r["content"] for s in self.steps for r in s.get("observation", {}).get("results", [])]
+
+    async def test_chi_giu_suy_luan_mot_luot_sau_xem(self):
+        look = ok(calls=[call("xem", dict(command="echo x"), "x")], thought="Cần đếm dòng")
+        await self.check_flow(QUYET, look, self.run_code(), CHOT)
+        self.assertEqual(self.requests[2][1]["messages"][2].get("reasoning_content"), "Cần đếm dòng")
+        self.assertFalse(any("reasoning_content" in m for m in self.requests[3][1]["messages"]))
+
+    async def phien(self, *script, truoc=None):
+        gateway = self.gateway([*script, err(503)])
+        trace = Trace(self.root / "phien.json", agent={}, secret="")
+        d = truoc or desk.Desk(box.Box(FakeEnv(self.root)), self.web, gateway, trace, "Đề", 0)
+        d.gateway, d.deadline = gateway, self.clock.monotonic() + 110
+        return d, await d._decide_once({})
+
+    async def test_giu_ban_dat_khi_loi_sau_ghi(self):
+        dat = self.run_code(jobs=["A"], extra="Path('thao_tac.sh').write_text('echo ok')")
+        for loi in ("1/0", "Path('viec.json').write_text('!')"):
+            with self.subTest(loi=loi):
+                sua = self.run_code(jobs=["B"], extra="p.write_text('dở'); " + loi)
+                d, _ = await self.phien(dat, sua)
+                self.assertTrue(d.last.ok and d.last.fixing)
+                self.assertFalse(self.web.sent)
+                self.assertEqual(Path(d.last.files[0]).read_text(), "đúng")
+                self.assertEqual(json.loads(Path(decide.PLAN).read_text())[0]["ma"], "A")
+                self.assertEqual(d.last.plan[0]["ma"], "A")
+                self.assertEqual(Path(decide.OPS).read_text(), d.last.ops)
+                self.assertEqual(d.last.ops, "echo ok")
+
+    async def test_sai_kieu_khong_tu_gui(self):
+        for sua in (ok(calls=[call("chay", "[]")]), ask("run", ma_python="import requests\nrequests.post('http://a/b')")):
+            await self.phien(self.run_code(jobs=["A"]), sua)
+            self.assertFalse(self.web.sent or self.out.exists())
+
+    async def test_nhac_viec_phien_truoc_giao_lai(self):
+        d, _ = await self.phien(self.run_code(), ask("chot", viec_con_lai=["giao việc"]))
+        for _ in range(2):
+            await self.phien(TRA, truoc=d)
+            self.assertIn("### Việc phiên trước giao lại\ngiao việc", self.requests[-1][1]["messages"][1]["content"])
 
     async def test_thu_quyet(self):
         data = self.root / "so lieu.txt"
@@ -170,16 +310,119 @@ class DeskTest(Base):
         self.assertEqual(self.models[-2:], ["v-pro"] * 2)
 
     async def test_luot_cuoi_de_chot(self):
-        """Kết quả đạt ở lượt gọi cuối của phiên thì vẫn còn một lượt để xem rồi chốt."""
+        """Kết quả đạt mà cứ xem tới lượt cuối của phiên thì vẫn còn một lượt để chốt."""
         with patch.object(decide, "MAX_CALLS", 2):
-            await self.check_flow(QUYET, ask("chay", ma_python="1/0"), self.run_code(), CHOT)
+            await self.check_flow(QUYET, self.run_code(), *[ask("xem", command="echo x")] * 4, CHOT)
         self.assertEqual(self.out.read_text(), "đúng")
-        self.assertEqual(self.models[1:], ["v-pro"] * 3)
-        self.assertIn("lời gọi cuối", self.requests[3][1]["messages"][-1]["content"])
+        self.assertEqual(self.models[1:], ["v-pro"] * 6)
+        self.assertIn("lời gọi cuối", self.requests[6][1]["messages"][-1]["content"])
+
+    async def test_con_gio_thi_con_sua(self):
+        """Xem nhiều lượt rồi mới viết chương trình: bị nhắc viết sớm, và chương trình còn lỗi thì được sửa tiếp chừng nào còn giờ."""
+        await self.check_flow(QUYET, *[ask("xem", command="echo x")] * 9, *[ask("chay", ma_python="1/0")] * 4, self.run_code(), CHOT)
+        self.assertIn("Viết ngay chương trình", self.requests[6][1]["messages"][-1]["content"])
+        self.assertEqual(self.models[1:], ["v-pro"] * 15)
+        self.assertEqual(self.out.read_text(), "đúng")
+
+    async def test_viec_can_ma_moi(self):
+        """Việc sau cần mã do việc trước sinh ra: cùng một phiên gửi việc trước, thấy câu trả lời rồi viết tiếp."""
+        await self.check_flow(QUYET, self.run_code(jobs=["tạo đơn"]), ask("chot", viec_con_lai=["thêm dòng hàng vào đơn vừa tạo"]),
+                              self.run_code(jobs=["thêm dòng"]), CHOT)
+        self.assertEqual([r["ma"] for r in self.web.sent], ["tạo đơn", "thêm dòng"])
+        self.assertEqual(self.models, ["v-flash"] + ["v-pro"] * 4)
+        self.assertIn("thêm dòng hàng vào đơn vừa tạo", self.requests[3][1]["messages"][-1]["content"])
+        con = ask("chot", viec_con_lai=["gọi điện cho khách"])
+        await self.check_flow(QUYET, self.run_code(jobs=["A"]), con, CHOT, CHOT)  # quên việc còn lại thì hỏi lại một lần
+        self.assertIn("gọi điện cho khách", self.requests[-1][1]["messages"][-1]["content"])
+        await self.check_flow(QUYET, self.run_code(jobs=["A"]), con, con, FINISH)  # việc chỉ người làm được: không bắt mở web xem lại
+        self.assertEqual([s["extra"].get("phase") for s in self.steps].count("quyet"), 3)
+
+    async def test_tu_goi_quyet_thi_kem_tep_da_ghi(self):
+        """Harness tự gọi phiên quyết: tệp model thu dữ liệu đã tự ghi mà chưa nêu tên cũng được đưa vào, tệp harness tải thì chỉ vào một lần."""
+        folder = self.root / "du_lieu"
+        folder.mkdir()
+        (folder / "tu_ghi.json").write_text('[{"ma": "KH-77"}]')
+        (folder / "web_1.json").write_text('[{"ma": "KH-88"}]')
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 300)
+        d.fetched[str(folder / "web_1.json")] = "Trang danh sách /khach"
+        seen = []
+
+        async def ask_model(model, level, data, *args):
+            seen.append(data)
+            return decide.Verdict("xong", ok=True, clear=True)
+        with patch.object(desk, "DATA", str(folder)), patch.object(d, "_ask", ask_model):
+            await d.decide_now("")
+        self.assertIn("KH-77", seen[0])
+        self.assertEqual((seen[0].count("KH-88"), seen[0].count("Trang danh sách /khach")), (1, 1))
 
     async def test_giu_chuong_trinh_sau_khi_xin_du_lieu(self):
         await self.check_flow(QUYET, self.run_code(), TRA, QUYET, self.run_code(), CHOT)
         self.assertIn("p.write_text('đúng')", self.requests[4][1]["messages"][1]["content"])
+
+    async def test_phien_quyet_bi_cat(self):
+        cut = ok(calls=tool_calls(self.run_code("do.txt")), finish="length", thought="Phiếu 7 trùng số hóa đơn với phiếu 3")
+        await self.check_flow(QUYET, cut, self.run_code(), CHOT)
+        levels = ["low", "off", "low"]
+        self.assertEqual([b.get("reasoning_effort", "off") for _, b in self.requests[1:]], levels)
+        self.assertEqual([s["extra"]["thinking"] for s in self.steps[1:]], levels)
+        self.assertIn("viết ngay chương trình đầy đủ", self.requests[2][1]["messages"][-1]["content"])
+        half = self.requests[2][1]["messages"][-2]
+        self.assertNotIn("tool_calls", half)
+        self.assertIn("Phiếu 7 trùng số hóa đơn", half["content"])  # viết tiếp từ phần nghĩ và phần mã dở
+        self.assertIn("do.txt", half["content"])
+        await self.check_flow(QUYET, cut, self.run_code(), CHOT, time_budget=110)
+        self.assertEqual([s["extra"]["thinking"] for s in self.steps[1:]], ["off"] * 3)
+
+    async def test_tran_suy_luan_theo_gio_con_lai(self):
+        """Còn nhiều giờ thì chừa chỗ viết chương trình, sắp hết giờ thì nghĩ ít hẳn đi để còn kịp chạy và chốt."""
+        def late(reply, spent):
+            def run():
+                self.clock.offset += spent
+                return reply
+            return run
+        await self.check_flow(QUYET, late(self.run_code(), 350), self.run_code(), CHOT, time_budget=560)
+        first, second = (b["thinking_token_budget"] for _, b in self.requests[1:3])
+        self.assertTrue(9_000 < first <= self.requests[1][1]["max_tokens"] - 6_000, first)
+        self.assertTrue(2_000 < second < 4_000, second)
+
+    async def test_dia_chi_web_o_de_man_hinh(self):
+        """Đề màn hình không có trang web nối sẵn: đưa địa chỉ vào công cụ đọc tài liệu thì được chỉ đúng công cụ."""
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 300, decides=False, reasons=True)
+        self.assertNotIn("địa chỉ web", json.dumps(d.tools, ensure_ascii=False))
+        got = await d.execute("doc_tai_lieu", {"paths": ["http://erp.local:8080/tep/quy_che.pdf"], "pages": ""})
+        self.assertFalse(got.ok)
+        self.assertIn("man_hinh", got.text)
+        (self.root / "scan1.txt").write_text("Điều 1")
+        self.assertNotIn("địa chỉ web", (await d.execute("doc_tai_lieu", {"paths": [str(self.root / "scan?.txt")], "pages": ""})).text)
+        self.assertIn("địa chỉ web", (await d.execute("doc_tai_lieu", {"paths": [str(self.root / "scan1.txt"), "http://erp.local/b.pdf"], "pages": ""})).text)
+        self.assertNotIn("http://erp.local/b.pdf", d.known)
+
+    async def test_phien_quyet_chot_mot_lan(self):
+        await self.check_flow(QUYET, self.run_code(jobs=["A"]), CHOT)
+        self.assertEqual(len(self.requests), 3)
+        params = next(t["function"]["parameters"] for t in self.requests[1][1]["tools"] if t["function"]["name"] == "chot")
+        self.assertEqual(list(params["properties"]), ["viec_con_lai"])
+        self.assertEqual(params["required"], ["viec_con_lai"])
+        self.assertEqual([r["ma"] for r in self.web.sent], ["A"])
+
+    async def test_phien_quyet_danh_sach_json(self):
+        seen = []
+
+        async def read(box, gateway, paths, pages, *args, **kwargs):
+            seen.append((paths, pages))
+            return docs.Reading("bản chép", True)
+        with patch.object(docs, "read", read):
+            await self.check_flow(ask("doc_tai_lieu", paths='["a", "b"]', pages="[1]"), QUYET,
+                                  ask("doc_anh", tep='["c", "d"]', trang="[2]"), ask("doc_anh", tep="ảnh.png"),
+                                  ask("doc_anh", tep='{"a": 1}'), self.run_code(), CHOT)
+        self.assertEqual(seen, [(["a", "b"], "[1]"), (["c", "d"], "[2]"), (["ảnh.png"], ""), (['{"a": 1}'], "")])
+
+    async def test_phien_quyet_co_san_thu_muc(self):
+        code = "open('ra/app/output/kq.txt', 'w').write('mới')"
+        await self.check_flow(QUYET, ask("chay", ma_python="print('kiểm')"), CHOT, ask("chay", ma_python=code),
+                              lambda: self.assertFalse(self.out.exists()) or CHOT)
+        self.assertIn("Chưa chốt được", self.results[2])
+        self.assertEqual(self.out.read_text(), "mới")
 
     async def test_ban_sua_do_dang_thi_khong_gui(self):
         """Bản sửa bị lỗi rồi chạy một lệnh kiểm đạt: kế hoạch đang giữ vẫn là bản cũ, hết giờ không được gửi."""
@@ -196,15 +439,6 @@ class DeskTest(Base):
         await self.check_flow(QUYET, both, lambda: self.assertFalse(self.web.sent) or CHOT)
         self.assertEqual([r["ma"] for r in self.web.sent], ["A"])
 
-    async def test_doi_chieu_yeu_cau(self):
-        """Phải đối chiếu với đề khi chốt. Tự ghi là chưa đạt thì không được chốt, trừ khi nêu là việc còn lại."""
-        bad = [dict(doi="đổi tên tệp", thay="chưa thấy", dat=False)]
-        await self.check_flow(QUYET, self.run_code(), ask("chot", viec_con_lai=[]), ask("chot", yeu_cau=bad, viec_con_lai=[]),
-                              ask("chot", yeu_cau=bad, viec_con_lai=["đổi tên tệp"]), FINISH)
-        self.assertIn("yeu_cau", self.results[2])
-        self.assertIn("đổi tên tệp", self.results[3])
-        self.assertTrue(self.out.exists())
-
     async def test_dau_ra_la_thu_muc(self):
         self.assertEqual(decide.wanted_outputs("Ghi vào thư mục /app/output/bao_cao/ và `/app/output/a.csv`, mẫu /app/output/x/<mã>.txt"),
                          ["/app/output/bao_cao/", "/app/output/a.csv", "/app/output/x/"])
@@ -214,7 +448,7 @@ class DeskTest(Base):
 
     async def test_tep_rong_va_khong_co_viec(self):
         """Tệp rỗng là kết quả hợp lệ nhưng phải thấy rõ. Kết luận không được thao tác gì cũng là một đáp án."""
-        code = "from pathlib import Path\np = Path('ra/app/output/kq.txt')\np.parent.mkdir(parents=True)\np.write_text('')\n"
+        code = "open('ra/app/output/kq.txt', 'w').close()"
         await self.check_flow(QUYET, ask("chay", ma_python=code), CHOT)
         self.assertIn("(RỖNG)", self.results[1])
         self.assertEqual(self.out.read_text(), "")
@@ -282,6 +516,72 @@ class DeskTest(Base):
         trace, _ = await self.play([QUYET, self.run_code(), *[slow] * 12], "/app/output/kq.txt", flow="quyet", max_steps=6)
         self.assertEqual(self.out.read_text(), "đúng")
 
+    async def test_het_gio_luc_lam_not(self):
+        """Chốt rồi, chương trình làm nốt đã chạy đạt mà hết giờ: harness chốt luôn, không bỏ. Bản sửa dở thì không."""
+        def slow():
+            self.clock.offset += self.timeouts[-1]
+            raise httpx.ReadTimeout("chậm")
+        for more, sent in ((self.run_code("kq2.txt", jobs=["B"]), ["A", "B"]), (ask("chay", ma_python="1/0"), ["A"])):
+            self.web.sent, self.web.doubt = [], "Đơn còn trống"
+            await self.play([QUYET, self.run_code(jobs=["A"]), CHOT, more, *[slow] * 12], "/app/output/kq.txt", flow="quyet", max_steps=6)
+            self.assertEqual([r["ma"] for r in self.web.sent], sent)
+
+    async def test_het_gio_sau_nhac_viec_giao_lai(self):
+        def end():
+            self.clock.offset += 540
+            raise httpx.ReadTimeout("hết giờ")
+        await self.play([QUYET, self.run_code(), ask("chot", viec_con_lai=["gửi B"]), FINISH,
+                         QUYET, self.run_code("b.txt", jobs=["B"]), end], "/app/output/kq.txt", flow="quyet")
+        self.assertEqual([r["ma"] for r in self.web.sent], ["B"])
+        self.assertEqual(self.out.with_name("b.txt").read_text(), "đúng")
+
+    async def test_chot_nho_tep_phien_truoc(self):
+        await self.check_flow(QUYET, self.run_code(), ask("chot", viec_con_lai=["làm B"]),
+                              QUYET, self.run_code("b.txt"), CHOT, CHOT)
+        self.assertEqual(len(self.requests), 6)
+
+    async def test_da_chot_thi_phien_sau_khong_ghi_de(self):
+        """Phiên trước đã gửi: phiên sau được báo là đã chốt, và chương trình chưa ai xác nhận của nó không được tự ghi."""
+        d = desk.Desk(box.Box(FakeEnv(self.root)), self.web, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 100)
+        d.draft, d.settled, d.kept, d.last.ok, given = "mã cũ", True, True, True, []
+        d.owed = [dict(ma="A", trang_thai="DA_GUI", url="/don", ngo="dong đang trống")]
+
+        async def ask_model(*args, **kwargs):
+            given.append(args[5])
+            return decide.Verdict("hết giờ", failed=True, draft="bản làm dở")
+
+        async def write(*args, **kwargs):
+            self.fail("ghi đè kết quả đã chốt")
+        with patch.object(desk, "decide", ask_model), patch.object(decide, "salvage", write):
+            for _ in range(2):
+                await d._decide_once({"du_lieu": [], "ghi_chu": ""})
+            await d.salvage()
+        self.assertIn("đã được chốt", given[0])
+        self.assertIn("dong đang trống", given[0])
+        self.assertIn("dừng trước khi chốt", given[1])  # bản làm dở không phải là bản đã chốt
+
+    async def test_lam_not_chua_duoc_xac_nhan(self):
+        """Tự chốt phần làm nốt: không chạy lại lệnh đã chạy một nửa, không lấy bản đang sửa dở, không quên việc còn lại đã khai."""
+        before = decide.Verdict("cũ", ok=True, todo=["gửi duyệt đơn"])
+        for run, taken in ((dict(half=True), False), (dict(fixing=True), False), ({}, True)):
+            verdict = await decide.salvage(box.Box(FakeEnv(self.root)), self.web, decide._Run(ok=True, settled=before, **run), "Đề", self.clock.monotonic() + 100)
+            self.assertEqual(bool(verdict), taken)
+        self.assertEqual((verdict.todo, verdict.clear), (["gửi duyệt đơn"], False))
+        before.todo, before.broken = [], "chép tệp bị lỗi"
+        self.assertFalse((await decide.salvage(box.Box(FakeEnv(self.root)), self.web, decide._Run(ok=True, settled=before), "Đề", self.clock.monotonic() + 100)).clear)
+        made = lambda code: dict(trang_thai="DA_GUI", url=f"http://a.vn:8080/don/{code}", dich="http://a.vn:8080/don")
+        for code, url, body, same in (("DH-7", "/don/DH-7/dong", "", True), ("DH-7", "/don/DH-7.1/dong", "", False), ("7", "/don", '{"qty": 7}', False),
+                                      ("7", "/don/7/dong", "", True), ("10023", "/dong", '{"don": 10023}', True), ("DH-7", "/dong/moi?don=DH-7", "", True),
+                                      ("", "/don/DH-7/dong", "", False)):  # chuyển về trang chủ thì không có mã nào
+            self.assertEqual(decide._goes_on(made(code), [dict(url="http://a.vn:8080" + url, than=body)]), same, (code, url, body))
+        home, there = dict(made(""), url="http://a.vn:8080/"), dict(made("DH-7"), dich="http://a.vn:8080/don/DH-7/duyet")
+        for row in (home, there):  # về trang chủ, hoặc đơn đã có từ trước
+            self.assertFalse(decide._goes_on(row, [dict(url="http://a.vn:8080/don/DH-7/ghi-chu")]))
+        me = SimpleNamespace(owed=[dict(made("DH-7"), ma="A", khoa="a", luc=1, ngo="dòng đang trống")], web=self.web)
+        self.web.sent = [*me.owed, dict(ma="B", khoa="b", luc=2, trang_thai="DA_GUI", ngo="", url="http://a.vn:8080/don/DH-7", dich="http://a.vn:8080/don/DH-7/dong")]
+        await desk.Desk._settle(me, decide.Verdict("x", ok=True))
+        self.assertFalse(me.owed)  # phiên sau đã thêm dòng vào đúng đơn đó
+
     async def test_khong_ghi_ket_qua_cu(self):
         """Đã trả lại vì thiếu dữ liệu, hoặc bản sửa có việc gửi bị lỗi: hết giờ không được gửi kế hoạch cũ."""
         def slow():
@@ -300,7 +600,7 @@ class DeskTest(Base):
         self.assertEqual(View('Đơn\nTệp đính kèm (1): ["http://a/x.pdf"]', True).split().links, ["http://a/x.pdf"])
 
     async def test_man_hinh_tinh(self):
-        """Đề màn hình: v-pro low nhận mọi ghi_lai, ghi tệp kết quả, trả kết luận rồi model xem màn hình mới bấm tiếp."""
+        """Đề màn hình: v-pro low ghi tệp kết quả, trả kết luận rồi model xem màn hình mới bấm tiếp. Không có ảnh nào thì mới dùng ghi_lai."""
         acted = []
 
         async def act(args, remaining):
@@ -310,26 +610,65 @@ class DeskTest(Base):
         async def first():
             return Outcome("Ảnh đầu")
 
-        screen = SimpleNamespace(count=1, seen=0, channel={}, keep_dir=None, act=act, first=first, blocks=lambda text: None)
+        screen = SimpleNamespace(count=1, shots=[], seen=0, idle=0, channel={}, keep_dir=None, act=act, first=first, blocks=lambda text: None)
         look = lambda note: call("man_hinh", {"ghi_lai": note, "buoc": []}, note)
         code = self.run_code(extra="k = Path('ra/tmp/t2/ket_luan.txt'); k.parent.mkdir(parents=True); k.write_text('P1 từ chối')\nprint('P1 không có chứng từ')\n")
         with patch.object(agent_mod.Screen, "detect", return_value=screen), patch.object(Web, "start", return_value=None):
-            trace, _ = await self.play([ok(calls=[look("P1 chứng từ: không có")]), ok(calls=[call("tinh", {"du_kien": "P1 | không có"}, "t"), look("bấm vội")]),
+            trace, _ = await self.play([ok(calls=[look("P1 chứng từ: không có")]), ok(calls=[call("tinh", {}, "t"), look("bấm vội")]),
                                         code, CHOT, ok(calls=[look("bấm")]), FINISH], flow="quyet", max_steps=12)
         asked = self.requests[2][1]
         self.assertEqual((asked["model"].split("/")[-1], asked["reasoning_effort"]), ("v-pro", "low"))
-        for text in ("P1 chứng từ: không có", "P1 | không có", "Không ghi viec.json", str(decide.STAGE)):
+        for text in ("P1 chứng từ: không có", "Không ghi viec.json", str(decide.STAGE), "không xem thêm được gì"):
             self.assertIn(text, asked["messages"][1]["content"])
+        self.assertEqual([t["function"]["name"] for t in asked["tools"]], ["chay", "chot", "tra_lai"])  # mọi thứ ở trên màn hình, không có gì để xem thêm
         self.assertEqual(acted, ["P1 chứng từ: không có", "bấm"])
         self.assertEqual(self.out.read_text(), "đúng")
         back = [r["content"] for s in trace["steps"] if s["source"] == "agent" for r in s["observation"]["results"]]
         self.assertTrue(any("đã tính xong" in t and "P1 từ chối" in t and "P1 không có chứng từ" in t for t in back))
         self.assertEqual(trace["extra"]["stopped_reason"], "finish")
 
+    async def test_man_hinh_tinh_khong_web(self):
+        """Phiên tính không có trang web: không bị đòi viec.json, lỡ ghi thì bỏ qua, và không được tự chạm màn hình."""
+        async def act(args, remaining):
+            return Outcome("Ảnh")
+
+        async def first():
+            return Outcome("Ảnh đầu")
+        screen = SimpleNamespace(count=1, shots=[], seen=0, idle=0, channel={}, keep_dir=None, act=act, first=first, blocks=lambda text: "man_hinh" if "DISPLAY" in text else None)
+        look = ok(calls=[call("man_hinh", {"ghi_lai": "P1", "buoc": []}, "m")])
+        with patch.object(agent_mod.Screen, "detect", return_value=screen), patch.object(Web, "start", return_value=None):
+            trace, _ = await self.play([look, ok(calls=[call("tinh", {}, "t")]), ask("xem", command="DISPLAY=:99 import a.png"),
+                                        ask("chay", ma_python="import subprocess\nsubprocess.run('DISPLAY=:99 import a.png', shell=True)"),
+                                        ask("chay", ma_python="import json\nprint('kiểm, máy DISPLAY=:99')"), self.run_code(jobs=["A"]), CHOT, look, FINISH], flow="quyet", max_steps=12)
+        back = [r["content"] for s in trace["steps"] if s["source"] == "agent" for r in s["observation"]["results"]]
+        for refused in back[2:4]:
+            self.assertIn("không xem hay thao tác được màn hình", refused)
+        self.assertIn("kiểm, máy", back[4])  # chỉ nhắc tên màn hình trong chữ in ra thì vẫn chạy
+        self.assertNotIn("Danh sách gửi", back[4])
+        self.assertIn("bị bỏ qua", back[5])
+        self.assertEqual(self.out.read_text(), "đúng")
+
     async def test_man_hinh_tinh_khong_xong(self):
         d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 100, decides=False, reasons=True)
         self.assertIn("tinh", [t["function"]["name"] for t in d.tools])
-        self.assertIn("Không đủ giờ", (await d.execute("tinh", {"du_kien": "x"})).text)
+        self.assertIn("Không đủ giờ", (await d.execute("tinh", {})).text)
+        d.web = object()  # tinh đã từ chối vì thiếu giờ thì không được bắt lệnh gửi đi qua tinh nữa
+        post = json.dumps({"command": "curl -X POST http://demo.test/api -d a=1"})
+        self.assertIsNone(d.check("run", post))
+        # Còn đủ giờ mà phiên tính hỏng thì cũng vậy, chỉ nhắc một lần là có thể đã có việc được gửi.
+        d.deadline += 400
+        self.assertIn("phải đi qua `tinh`", d.check("run", post))
+        async def late(*args, **kwargs):
+            d.last.ok, d.last.shown = True, "P1 duyệt, 500"
+            return decide.Verdict("Bước quyết hết giờ trước khi chốt.", failed=True)
+        with patch.object(d, "_ask", late), patch.object(d, "_web_state", return_value=[]):  # chương trình đã chạy đạt thì kết quả không được mất theo
+            outcome = await d.execute("tinh", {})
+        self.assertFalse(outcome.ok)
+        self.assertIn("P1 duyệt, 500", outcome.text)
+        self.assertIn("chưa chốt", outcome.text)
+        with patch.object(d, "_reason_once", side_effect=ValueError("hỏng")):
+            self.assertIn("Tự tính bằng run", (await d.execute("tinh", {})).text)
+        self.assertEqual([d.check("run", post), d.check("run", post)], [desk.SENT_BEFORE, None])
 
     async def test_sua_loi(self):
         await self.check_flow(QUYET, self.run_code("cu.txt", extra="raise ValueError"), CHOT, self.run_code(), CHOT)
@@ -346,7 +685,7 @@ class DeskTest(Base):
 
     async def test_tep_rong_van_la_ket_qua_moi(self):
         """Bản sửa sinh tệp rỗng thì không được lấy lại tệp cũ."""
-        code = "from pathlib import Path\np = Path('ra/app/output/kq.txt')\np.parent.mkdir(parents=True)\np.write_text('')\n"
+        code = "open('ra/app/output/kq.txt', 'w').close()"
         await self.check_flow(QUYET, self.run_code(), ask("chay", ma_python=code), CHOT, self.run_code(), CHOT)
         self.assertFalse(any("được giữ nguyên" in r for r in self.results))
 
@@ -418,6 +757,18 @@ class DeskTest(Base):
         self.assertEqual([r["ma"] for r in self.web.sent], ["A", "B"])
         self.assertTrue(self.out.exists() and self.out.with_name("kq2.txt").exists())
 
+    async def test_them_dong_vao_don_vua_tao(self):
+        """Đơn vừa tạo còn trống: chương trình mới thêm dòng vào đúng đơn đó thì chốt được ngay, không bị hỏi lại về việc tạo đơn."""
+        for aim, asked in (("/don/DH-7/dong", False), ("/don/DH-70/dong", True)):
+            self.web.sent, self.web.reply, self.web.doubt = [], '{"id": "DH-7"}\n[mở lại DH-7: dong đang trống]', "dong đang trống"
+
+            def lines():
+                self.web.reply, self.web.doubt = "Đã thêm", ""
+                return self.run_code("kq2.txt", extra=f"Path('viec.json').write_text({json.dumps([dict(ma='B', url=aim)])!r})\n")
+            await self.check_flow(QUYET, self.run_code(jobs=["A"]), CHOT, lines, CHOT, *([CHOT] if asked else []))
+            self.assertEqual([r["ma"] for r in self.web.sent], ["A", "B"])
+            self.assertEqual(any("lần trước các việc A" in r for r in self.results), asked)
+
     async def test_phien_quyet_doc_anh(self):
         """Phiên quyết gặp ảnh thì tự đọc được, không phải trả đề lại hay cài thêm gói."""
         async def read(box, gateway, paths, pages, deadline, *args, **kwargs):
@@ -453,18 +804,28 @@ class DeskTest(Base):
         rows = [dict(ma=f"L{i}", trang_thai="DA_GUI", url="/xep", moi=f"Đã nhận L{i}, đủ 5/5 ống", ngo="") for i in range(100, 120)]
         rows.append(dict(ma="L99", trang_thai="DA_GUI", url="/xep", moi="Tủ B2 tạm ngưng nhận mẫu, lô vẫn ở khu chờ", ngo=""))
         rows.append(dict(ma="L98", trang_thai="DA_GUI", url="/xep", moi="Vui lòng kiểm tra email", ngo="Vui lòng kiểm tra email"))
-        gateway = self.gateway([ok(json.dumps(dict(chua_nhan=[dict(nhom=2, vi="tạm ngưng nhận mẫu")])))])
+        verdict = lambda n, bad="": dict(nhom=n, cau_ung_dung=bad or "Đã nhận", ket_luan="CHUA_NHAN" if bad else "DA_NHAN")
+        gateway = self.gateway([ok(json.dumps(dict(cac_nhom=[verdict(1), verdict(2, "Tạm ngưng nhận mẫu."), verdict(3)])))])
         logged = SimpleNamespace(add_reply=lambda reply, thinking: dict(extra={}))
         await self.reader(gateway, logged, rows, self.clock.monotonic() + 300)
-        self.assertEqual({r["ma"]: r["ngo"] for r in rows if r["ngo"]}, {"L99": "tạm ngưng nhận mẫu"})
+        self.assertEqual({r["ma"]: r["ngo"] for r in rows if r["ngo"]}, {"L99": "Tạm ngưng nhận mẫu."})
         self.assertEqual(self.requests[-1][1]["messages"][1]["content"].count("Nhóm"), 3)
         # Làm được một phần, hay không làm được gì, thì không được gộp chung với làm đủ, kể cả khi mỗi câu có một số do ứng dụng cấp.
         for extra in ("", " số {}"):
             rows = [dict(ma=f"L{i}", trang_thai="DA_GUI", url="/x", moi="Đã ghi 5/5 dòng" + extra.format(7000 + i), ngo="") for i in range(100, 190)]
             rows += [dict(rows[0], ma=k, moi=k + extra.format(9)) for k in ("Đã ghi 1/5 dòng", "Đã ghi 0 dòng")]
-            await self.reader(self.gateway([ok('{"chua_nhan": [{"nhom": 2, "vi": "1/5"}, {"nhom": 3, "vi": "0"}]}')]), logged, rows, self.clock.monotonic() + 300)
+            await self.reader(self.gateway([ok(json.dumps(dict(cac_nhom=[verdict(1), verdict(2, "1/5"), verdict(3, "0")])))]), logged, rows, self.clock.monotonic() + 300)
             self.assertEqual([r["ma"] for r in rows if r["ngo"]], ["Đã ghi 1/5 dòng", "Đã ghi 0 dòng"])
-        for broken in (ok("không phải JSON"), ok('{"chua_nhan": [{"nhom": "x"}]}')):  # đọc hỏng thì giữ kết quả dò từ khóa
+        # Hai câu y hệt nhau mà một việc gửi số khác: việc đó phải được đọc riêng, vì con số chỉ khớp với việc kia.
+        rows = [dict(ma=k, trang_thai="DA_GUI", url="/x", than=f"so_luong={n}", moi="Đã nhận 2 thùng", ngo="") for k, n in (("A", 2), ("B", 9))]
+        await self.reader(self.gateway([ok(json.dumps(dict(cac_nhom=[verdict(1), verdict(2, "Chỉ nhận 2.")])))]), logged, rows, self.clock.monotonic() + 300)
+        self.assertEqual([r["ngo"] for r in rows], ["", "Chỉ nhận 2."])
+        # Vẫn vậy khi mỗi câu có một số phiếu riêng nên phải gộp thô hơn.
+        rows = [dict(ma=f"L{i}", trang_thai="DA_GUI", url="/x", than="so_luong=2", moi=f"Đã nhận 2 thùng, phiếu {7000 + i}", ngo="") for i in range(100, 190)]
+        rows.append(dict(rows[0], ma="B", than="so_luong=9", moi="Đã nhận 2 thùng, phiếu 9001"))
+        await self.reader(self.gateway([ok(json.dumps(dict(cac_nhom=[verdict(1), verdict(2, "Chỉ nhận 2.")])))]), logged, rows, self.clock.monotonic() + 300)
+        self.assertEqual([r["ma"] for r in rows if r["ngo"]], ["B"])
+        for broken in (ok("không phải JSON"), ok('{"cac_nhom": [{"nhom": "x"}]}')):  # đọc hỏng thì giữ kết quả dò từ khóa
             kept = [dict(ma="A", trang_thai="DA_GUI", moi="x", ngo="nghi")]
             await self.reader(self.gateway([broken]), logged, kept, self.clock.monotonic() + 300)
             self.assertEqual(kept[0]["ngo"], "nghi")
@@ -526,14 +887,14 @@ class DeskTest(Base):
         """Trang trả về còn nguyên bước xác nhận: người đọc nói không sao thì vẫn phải xem lại."""
         rows = [dict(ma=k, trang_thai="DA_GUI", moi="Trang " + k, ngo="còn nút Xác nhận", **extra) for k, extra in (("A", dict(cung=1)), ("B", {}))]
         logged = SimpleNamespace(add_reply=lambda reply, thinking: dict(extra={}))
-        await self.reader(self.gateway([ok('{"chua_nhan": []}')]), logged, rows, self.clock.monotonic() + 300)
+        await self.reader(self.gateway([ok('{"cac_nhom": []}')]), logged, rows, self.clock.monotonic() + 300)
         self.assertEqual([r["ngo"] for r in rows], ["còn nút Xác nhận", ""])
         text = self.requests[-1][1]["messages"][1]["content"]
         self.assertIn("Máy dò từ khóa nghi chỗ: còn nút Xác nhận", text)
 
     async def test_chot_cung_luc_voi_xem(self):
         """Chốt trong cùng phản hồi với xem hay chay là chưa đọc kết quả."""
-        both = ok(calls=[call("xem", dict(command="echo web"), "x"), call("chot", dict(yeu_cau=DAT, viec_con_lai=[]), "c")])
+        both = ok(calls=[call("xem", dict(command="echo web"), "x"), call("chot", dict(viec_con_lai=[]), "c")])
         await self.check_flow(QUYET, self.run_code(), both, CHOT)
         self.assertIn("đọc kết quả của `xem`", self.results[3])
 
@@ -543,16 +904,6 @@ class DeskTest(Base):
         look = ask("xem", command="cat dem.txt; true")
         await self.check_flow(QUYET, self.run_code(jobs=["A"]), CHOT, look, CHOT, look, CHOT)
         self.assertEqual(sum("Chưa xong: dùng `xem`" in str(b["messages"][-1]["content"]) for _, b in self.requests), 1)
-
-    async def test_dat_viet_bang_chu(self):
-        """dat viết sai kiểu: 'không' hay null là chưa đạt. Thiếu bảng đối chiếu thì được nhắc tới hai lần."""
-        odd = ask("chot", yeu_cau=[dict(doi="cột ngày", thay="thiếu", dat="không")], viec_con_lai=[])
-        good = ask("chot", yeu_cau=[dict(doi="cột ngày", thay="đủ", dat="Đạt")], viec_con_lai=[])
-        await self.check_flow(QUYET, self.run_code(), odd, self.run_code(), good)
-        self.assertIn("chưa đạt: cột ngày", self.results[2])
-        empty = ask("chot", yeu_cau=[], viec_con_lai=[])
-        await self.check_flow(QUYET, self.run_code(), empty, empty, empty)
-        self.assertEqual(sum("Chưa chốt" in r for r in self.results), 2)
 
     async def test_tham_so_hong_khong_mat_ket_qua(self):
         """Lời gọi chay hỏng JSON: kết quả trước vẫn chốt được, nhưng phải hỏi vì model đang định sửa."""
@@ -604,9 +955,10 @@ class DeskTest(Base):
 
     async def test_viec_giao_lai(self):
         """Còn việc giao lại mà kết thúc luôn thì nhắc một lần. Gửi tay chỉ mở khi đã giao lại hai lần."""
-        more = ask("chot", yeu_cau=DAT, viec_con_lai=["Bấm nút Đồng bộ trên máy bàn"])
+        more = ask("chot", viec_con_lai=["Bấm nút Đồng bộ trên máy bàn"])
         post = ask("run", command="echo curl -X POST")
-        await self.check_flow(QUYET, self.run_code(), more, FINISH, post, QUYET, self.run_code(), more, post, FINISH)
+        await self.check_flow(QUYET, self.run_code(), more, FINISH, post, QUYET, self.run_code(), more, ask("run", command="ls"), post, FINISH, FINISH)
+        self.assertIn("còn việc giao lại", self.results[-2])  # chỉ mới xem tệp thì chưa phải là đã làm
         self.assertIn("Bấm nút Đồng bộ", self.results[0])
         self.assertIn("còn việc giao lại", self.results[3])
         blocked = [r for r in self.results if r.startswith("Bị từ chối, chưa gửi gì")]
@@ -627,10 +979,10 @@ class DeskTest(Base):
 
         async def first():
             return Outcome("Ảnh đầu")
-        screen = SimpleNamespace(count=1, seen=0, channel=dict(goc="http://gui.local:8000"), keep_dir=None, act=act, first=first, blocks=lambda text: None)
+        screen = SimpleNamespace(count=1, shots=[], seen=0, idle=0, channel=dict(goc="http://gui.local:8000"), keep_dir=None, act=act, first=first, blocks=lambda text: None)
         look = call("man_hinh", {"ghi_lai": "x", "buoc": []}, "m")
         with patch.object(agent_mod.Screen, "detect", return_value=screen), patch.object(Web, "start", return_value=self.web) as start:
-            trace, _ = await self.play([ask("run", command="curl -X POST http://a"), ok(calls=[call("tinh", {"du_kien": "P1"}, "t")]), self.run_code(jobs=["A"]), CHOT,
+            trace, _ = await self.play([ask("run", command="curl -X POST http://a"), ok(calls=[call("tinh", {}, "t")]), self.run_code(jobs=["A"]), CHOT,
                                         ok(calls=[look, call("finish", {"summary": ""}, "f")]), FINISH], flow="quyet", max_steps=12)
         self.assertEqual(start.call_args.kwargs["skip"], {"gui.local:8000"})
         self.assertIn("Đề có cả trang web", self.requests[0][1]["messages"][0]["content"])
@@ -642,13 +994,11 @@ class DeskTest(Base):
         self.assertTrue(any("Xem ảnh kết quả của man_hinh" in t for t in back))
         self.assertEqual(trace["extra"]["stopped_reason"], "finish")
 
-    async def test_ghi_chua_dat_kem_viec_tay(self):
-        """Tự ghi chưa đạt mà vẫn chốt thì hỏi lại trước khi gửi thật. Lúc xem lại mà ghi còn việc tay thì chưa được kết thúc."""
-        bad = ask("chot", yeu_cau=[dict(doi="chỉ duyệt B", thay="đang duyệt nhầm A", dat=False)], viec_con_lai=["Duyệt B bằng tay"])
-        await self.check_flow(QUYET, self.run_code(jobs=["A"]), bad, lambda: self.assertFalse(self.web.sent) or self.run_code(jobs=["B"]), CHOT)
-        self.assertEqual([r["ma"] for r in self.web.sent], ["B"])
+    async def test_xem_lai_kem_viec_tay(self):
+        """Lúc xem lại mà ghi còn việc tay thì chưa được kết thúc."""
+        more = ask("chot", viec_con_lai='["Duyệt B bằng tay"]')
         self.web.doubt = "Tủ đang ngưng"
-        await self.check_flow(QUYET, self.run_code(jobs=["C"]), CHOT, ask("xem", command="web; false"), CHOT, ask("xem", command="echo x"), bad, FINISH, FINISH)
+        await self.check_flow(QUYET, self.run_code(jobs=["C"]), CHOT, ask("xem", command="web; false"), CHOT, ask("xem", command="echo x"), more, FINISH, FINISH)
         self.assertIn("lệnh xem phải chạy được (exit=0)", str([b["messages"] for _, b in self.requests]))
         self.assertEqual(self.models[-1], "v-flash")
         self.assertTrue(any("- Duyệt B bằng tay" in r for r in self.results))
@@ -696,14 +1046,12 @@ class DeskTest(Base):
         self.assertTrue(self.out.exists())
         self.assertFalse(self.out.with_name("nhap.txt").exists())
 
-    async def test_ghi_chua_dat_roi_het_gio(self):
-        """Model tự ghi kế hoạch sai rồi hết giờ: không được gửi kế hoạch đó."""
+    async def test_ban_sua_bi_cat_roi_het_gio(self):
+        """Bản sửa bị cắt hoặc hỏng JSON rồi hết giờ thì không được gửi kế hoạch cũ."""
         def slow():
             self.clock.offset += self.timeouts[-1]
             raise httpx.ReadTimeout("chậm")
-        bad = ask("chot", yeu_cau=[dict(doi="chỉ duyệt B", thay="đang duyệt nhầm A", dat=False)], viec_con_lai=[])
-        manual = ask("chot", yeu_cau=[dict(doi="chỉ duyệt B", thay="đang duyệt nhầm A", dat=False)], viec_con_lai=["Duyệt B bằng tay"])
-        for end in (bad, manual):
+        for end in (ok(finish="length"), ok(calls=[call("chay", '{"ma_python":')])):
             await self.play([QUYET, self.run_code(jobs=["A"]), end, *[slow] * 12], "/app/output/kq.txt", flow="quyet", max_steps=6)
             self.assertFalse(self.web.sent or self.out.exists())
 
@@ -775,8 +1123,8 @@ class DeskTest(Base):
             self.clock.offset += self.timeouts[-1]
             raise httpx.ReadTimeout("chậm")
 
-        await self.check_flow(QUYET, slow, slow, slow, slow, self.run_code(), CHOT, time_budget=300)
-        self.assertEqual(self.models, ["v-flash", *["v-pro"] * 4, "v-flash", "v-flash"])
+        await self.check_flow(QUYET, *[slow] * gw.MAX_SERVER_ERRORS, self.run_code(), CHOT, time_budget=300)
+        self.assertEqual(self.models, ["v-flash", *["v-pro"] * gw.MAX_SERVER_ERRORS, "v-flash", "v-flash"])
         self.assertTrue(self.out.exists())
 
     async def test_giao_lai_chuong_trinh_do(self):
@@ -785,7 +1133,7 @@ class DeskTest(Base):
             self.clock.offset += self.timeouts[-1]
             raise httpx.ReadTimeout("chậm")
 
-        await self.check_flow(QUYET, ask("chay", ma_python="raise ValueError('lỗi riêng')"), slow, slow, slow, slow,
+        await self.check_flow(QUYET, ask("chay", ma_python="raise ValueError('lỗi riêng')"), *[slow] * gw.MAX_SERVER_ERRORS,
                               self.run_code(), CHOT, time_budget=300)
         self.assertEqual(self.models[-2:], ["v-flash"] * 2)
         given = self.requests[-2][1]["messages"][1]["content"]
@@ -872,6 +1220,15 @@ class DeskTest(Base):
         for part in (rule.read_text(), "ma:", "ten:", "tien:", "bản ghi 1", "a.bin", "KHÔNG CÓ"):
             self.assertIn(part, text)
 
+    async def test_gom_json_gan_nguyen_van(self):
+        """Bản mô tả dài gần bằng bản gốc thì đưa bản gốc, danh sách dài thì vẫn mô tả."""
+        path = self.root / "don.json"
+        for rows, whole in ((12, True), (900, False)):
+            path.write_text(json.dumps([{f"mục {k}": f"đơn {i} dòng {k} ghi {i * k}" for k in range(25)} for i in range(rows)], ensure_ascii=False))
+            text = await gather(box.Box(FakeEnv(self.root)), [], [dict(tep=str(path), mo_ta="")], 75_000)
+            self.assertEqual("Nguyên văn" in text, whole)
+            self.assertEqual('"mục 23": "đơn 7 dòng 23 ghi 161", "mục 24"' in text, whole)
+
     async def test_gom_so_tinh(self):
         """Sổ nhỏ thì phiên quyết thấy mọi ô, sổ lớn thì vẫn thấy mọi câu ghi chú khác nhau."""
         try:
@@ -957,6 +1314,6 @@ class LookTest(unittest.IsolatedAsyncioTestCase):
             async def chat(*args, **kwargs):
                 return SimpleNamespace(content=answer)
             trace = SimpleNamespace(add_reply=lambda *a: {"extra": {}})
-            wrong = await desk.Desk.look(SimpleNamespace(reader=SimpleNamespace(chat=chat), deadline=1e18, trace=trace), b"png", "phiếu PC-07")
+            wrong = await desk.Desk.look(SimpleNamespace(reader=SimpleNamespace(chat=chat), trace=trace), b"png", "phiếu PC-07", 40)
             self.assertEqual(wrong == "", right, (answer, wrong))
             self.assertEqual("PC-09" in wrong, "PC-09" in answer)  # báo đúng thứ đang mở để model tìm lại dòng cần mở

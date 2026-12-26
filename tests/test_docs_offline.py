@@ -215,5 +215,5 @@ class RemoteTest(unittest.IsolatedAsyncioTestCase):
         request = dict(paths=[str(folder)], pages="")
         rows = json.loads(subprocess.check_output(["python3", script], input=json.dumps(request).encode()).split(b"T2:", 1)[1])["trang"]
         self.assertTrue(rows[0]["loi"])
-        self.assertEqual([(r["rong"], r["cao"]) for r in rows[1:]], [(120, 70), (2000, 100)])
-        self.assertEqual(docs._image(Path(rows[1]["anh"]).read_bytes()), ("png", 120, 70))
+        self.assertEqual([(r["rong"], r["cao"]) for r in rows[1:]], [(240, 140), (2000, 100)])  # cắt lề rồi phóng đôi, ảnh to thì thu về 2000
+        self.assertEqual(docs._image(Path(rows[1]["anh"]).read_bytes()), ("png", 240, 140))

@@ -7,6 +7,7 @@ import re
 _VERB = r"""["']?(?:POST|PUT|PATCH|DELETE)\b"""
 _ARGS = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\\n|[^|;&\n"'])*"""  # tham số của chính một lệnh, không lấn sang lệnh sau dấu | ; & hay dòng mới
 _CURL_SENDS = rf"""[\s"'](?:-[a-zA-Z]*[dFT]|--data|--form|--json|--upload-file|-[a-zA-Z]*X[\s"',]*{_VERB}|--request[=\s"',]+{_VERB})"""
+_VALUE = r"""(?<=[\s=(,\[])(["'])(?!-|(?:POST|PUT|PATCH|DELETE)\1)(?:\\.|(?!\1|\bcurl\b).)*\1"""  # chuỗi có nháy không phải cờ hay tên phương thức: cookie, địa chỉ, lệnh con
 _HTTP_CALL = (rf"""\b(?:requests|httpx|session|sess|client|http|s)\.(?:post|put|patch|delete)\s*\(|\.request\s*\(\s*(?:method\s*=\s*)?{_VERB}"""
               rf"""|\burlopen\s*\([^)]*\bdata\s*=|\bRequest\s*\([^)]*\b(?:data\s*=|method\s*=\s*{_VERB})|\bweb\.gui\s*\(|\bweb\.py\s+gui\b""")
 _ONLY_LOOKS = rf"""\b(?:grep|egrep|fgrep|rg)\b{_ARGS}|\.(?:find|find_all|select|select_one)\([^()]*\)"""  # tìm chữ trong mã nguồn hay trong HTML
@@ -35,6 +36,7 @@ def sends_data(name: str, raw: str) -> bool:
     """Lệnh hoặc mã sẽ gửi dữ liệu lên ứng dụng."""
     text = re.sub(_ONLY_LOOKS, "", _parts(name, raw)[1])
     for command in re.findall(rf"\bcurl\b{_ARGS}", text):
+        command = re.sub(_VALUE, "x", command, flags=re.S)
         if re.search(_CURL_SENDS, command) and not re.search(r"""[\s"'](?:-[a-zA-Z]*G\b|--get\b)""", command):
             return True
     if any(re.search(rf"--post-(?:data|file)|--method[=\s]+{_VERB}", command) for command in re.findall(rf"\bwget\b{_ARGS}", text)):

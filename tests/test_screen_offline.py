@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -29,6 +30,11 @@ def png(value, width=320, height=160):
     header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
     rows = (b"\0" + bytes([value]) * width) * height
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def gray(path):
+    """Điểm ảnh xám cỡ gốc của ảnh đã giữ. Tệp .png cạnh đó đã đổi sang cỡ 1000x1000 cho model xem."""
+    return zlib.decompress(Path(path).with_suffix(".gray").read_bytes()[16:])[-320 * 160:]
 
 
 def picture(rows):
@@ -60,7 +66,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/v1/screenshot" or self.headers.get("Authorization") != "Bearer " + SECRET:
             return self.reply(403, b"")
         if self.server.page:
-            return self.reply(200, picture(self.server.page[self.server.top:self.server.top + 160]))
+            rows = self.server.page[self.server.top:self.server.top + 160]
+            if self.server.link and (self.server.actions or [{"x": 0}])[-1]["x"] < 250:  # chuột ở trên liên kết thì trình duyệt hiện địa chỉ ở góc dưới
+                rows = rows[:146] + [b"\x10\xff" * 50 + r[100:] for r in rows[146:158]] + rows[158:]
+            return self.reply(200, picture(rows))
         self.reply(200, png(self.server.color))
 
     def do_POST(self):
@@ -68,12 +77,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, b"")
         action = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.actions.append(action)
-        if action["type"] == "double_click":
+        if self.server.key_pages:
+            self.server.page = self.server.key_pages.get(tuple(action.get("keys", ())), self.server.page)
+        elif action["type"] == "double_click":
             self.server.color = 128
         elif action["type"] == "scroll" and self.server.page:
             height, view = len(self.server.page), 160
             self.server.top = max(0, min(height - view, self.server.top + self.server.notch * action["dy"]))
-        elif action["type"] != "scroll" and not getattr(self.server, "still", False):
+        elif action["type"] != "scroll" and not getattr(self.server, "still", False) and (self.server.sheet or action.get("keys") != ["ctrl", "a"]):
             self.server.color = 255 - self.server.color
         if self.server.fail:
             return self.reply(500, SECRET.encode())
@@ -173,7 +184,9 @@ class RemoteTest(unittest.TestCase):
             self.addCleanup(thread.join)
             self.addCleanup(self.server.shutdown)
         self.server.actions, self.server.color, self.server.fail = [], 0, False
-        self.server.page, self.server.top, self.server.notch = [], 0, 30
+        self.server.page, self.server.top, self.server.notch, self.server.link = [], 0, 30, False
+        self.server.sheet = False  # ctrl+a làm cả màn hình đổi màu, như chọn hết một trang bảng tính
+        self.server.key_pages = {}
         self.goc = "http://127.0.0.1:%d" % self.server.server_port
         self.actions = self.server.actions
         self.box = LocalBox(self.root, self.server)
@@ -214,11 +227,26 @@ class RemoteTest(unittest.TestCase):
         self.assertEqual((self.root / "keys").read_text().splitlines(), [
             "mousemove 160 80 click 1", "key ctrl+End", "key ctrl+shift+Home", "key BackSpace", "key ctrl+v", "key Next"])
 
+    def test_cho(self):
+        """Bước trước đã làm màn hình đổi thì không ngồi chờ lâu, chưa đổi gì thì chờ đủ."""
+        def seconds(*steps):
+            start = time.monotonic()
+            self.assertTrue(self.invoke(*steps)["ok"])
+            return time.monotonic() - start
+        self.assertLess(seconds(step("bam"), step("cho", "5")), 4.5)
+        self.assertGreater(seconds(step("cho", "2")), 2)
+        self.assertNotIn("wait", [a["type"] for a in self.actions])
+
     def test_het_gio(self):
         result = self.invoke(step("bam"), step("bam"), limit=0)
         self.assertIn("1: DỪNG, hết giờ", result["text"])
         self.assertEqual(result["xong"], 0)
         self.assertFalse(self.actions)
+
+    def test_het_gio_van_tra_anh_da_chup(self):
+        result = self.invoke(step("chup"), step("cho", "5"), limit=1.5)
+        self.assertIn("DỪNG, hết giờ", result["text"])
+        self.assertEqual(struct.unpack_from(">II", Path(result["paths"][-1]).read_bytes(), 16), (1000, 1000))
 
     def test_go_va_phim(self):
         result = self.invoke(step("go", "a\u0301\nớ", 250, 1000), step("phim", "Page_Down", 444, 333))
@@ -228,13 +256,81 @@ class RemoteTest(unittest.TestCase):
             dict(type="key", keys=["BackSpace"]), dict(type="type", text="á\nớ"),
             dict(type="key", keys=["PageDown"])])
 
+    def test_go_trong_bang_tinh(self):
+        """Ở bảng tính ctrl+a chọn cả trang, xóa lúc đó là mất hết dữ liệu. Không nêu chỗ bấm thì gõ ngay tại con trỏ."""
+        self.server.sheet = True
+        result = self.invoke(step("go", "12", 250, 500), step("go", "Lan"))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([a.get("keys") or a.get("text") or a["type"] for a in self.actions], ["click", ["ctrl", "a"], "click", "12", "Lan"])
+        self.assertIn("không xóa gì", result["text"])
+        self.assertNotIn("ctrl+a", result["text"])  # không xúi làm đúng việc vừa tránh
+
+    def test_go_o_khong_nhan_dan(self):
+        """Chỉ gõ từng số khi ô ngày giờ bỏ qua chữ dán, kể cả khi đã bấm vào ô ở bước trước."""
+        blank = bytes(320)
+        small = [blank] * 70 + [blank[:110] + b"\xff" * 24 + blank[134:]] * 20 + [blank] * 70
+        click = dict(type="click", x=80, y=80)
+        date, stamp = "2/3/2027", "01/12/2027, 02:05PM"
+        field = {("Left",): [], ("Right",): small}
+        probe = ["Left", "Right"]
+        self.server.key_pages = {**field, ("ctrl", "a"): [b"\xff" * 320] * 160}  # tới Left mới hết bôi đen
+        result = self.invoke(step("go", date, 250, 500))
+        self.assertTrue(result["ok"], result)
+        self.assertIn("đã gõ từng số", result["text"])
+        keys = probe + ["Left"] * 3 + list("02/03/2027")
+        self.assertEqual(self.actions, [click, dict(type="key", keys=["ctrl", "a"]), click, dict(type="type", text=date)]
+                         + [dict(type="key", keys=[k]) for k in keys])
+
+        for text, pages, keys in (
+            (stamp, field, probe + ["Left"] * 5 + list("01/12/2027") + ["Right"] + list("0205P")),
+            ("2027-01-05", field, probe + ["Left"] * 3 + list("2027") + ["Right"] + list("-01-05")),
+            (stamp, {("Left",): [], ("Right",): []}, probe),
+            (stamp, {}, []),  # nhận dán
+        ):
+            with self.subTest(text=text, keys=keys):
+                self.actions.clear()
+                self.server.page, self.server.key_pages = [], pages
+                result = self.invoke(step("bam", x=250, y=500), step("go_tiep", text))
+                self.assertTrue(result["ok"], result)
+                self.assertIn("\n2 go_tiep: ", result["text"])
+                self.assertEqual("đã gõ từng số" in result["text"], pages == field)
+                self.assertEqual(self.actions, [click, dict(type="type", text=text)] + [dict(type="key", keys=[k]) for k in keys])
+
+    def test_go_lai_y_het_trong_bang_tinh(self):
+        """Dán lại cùng ngày rồi bấm trái thấy đổi ngoài ô thì phải quay về, tránh ghi đè ô bên cạnh."""
+        blank = bytes(320)
+        moved = [b"\xff" * 32 + blank[32:]] * 12 + [blank] * 58
+        moved += [blank[:210] + b"\xff" * 30 + blank[240:]] * 20 + [blank] * 70
+        for left, right, keys in ((moved, [], ["Left", "Right"]), ([], moved, ["Left", "Right", "Left"])):
+            with self.subTest(keys=keys):
+                self.actions.clear()
+                self.server.page = []
+                self.server.key_pages = {("Left",): left, ("Right",): right}
+                result = self.invoke(step("bam", x=750, y=500), step("go", "2/3/2027"))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(self.actions, [dict(type="click", x=240, y=80), dict(type="type", text="2/3/2027")]
+                                 + [dict(type="key", keys=[k]) for k in keys])
+
+    def test_go_xoa_chu_cu_khi_trang_ve_lai_net(self):
+        """Phân biệt vẽ lại nét chữ với tô chọn nhạt cả bảng."""
+        redraw = [bytes(320)] * 100 + [bytes(120) + bytes([12, 12, 24, 24]) * 50] * 60  # chỉ nét chữ lệch, không mảng nào phẳng
+        click = dict(type="click", x=32, y=16)
+        for page, action in ((redraw, dict(type="key", keys=["BackSpace"])), ([bytes([13]) * 320] * 160, click)):
+            with self.subTest(action=action):
+                self.actions.clear()
+                self.server.page, self.server.key_pages = [], {("ctrl", "a"): page}
+                result = self.invoke(step("go", "Lan", 100, 100))
+                self.assertTrue(result["ok"], result)
+                self.assertEqual("không phải ô nhập riêng" in result["text"], action == click)
+                self.assertEqual(self.actions, [click, dict(type="key", keys=["ctrl", "a"]), action, dict(type="type", text="Lan")])
+
     def test_dung_truoc_khi_bam(self):
         result = self.invoke(step("bam"), step("bam_dup", x=800), step("go"))
         self.assertFalse(result["ok"])
         self.assertIn("2 bam_dup (800,0): DỪNG, chưa bấm", result["text"])
         self.assertEqual(result["xong"], 1)
         self.assertEqual(self.actions, [dict(type="click", x=0, y=0)])
-        self.assertEqual(Path(result["paths"][-1]).read_bytes(), png(255))
+        self.assertEqual(set(gray(result["paths"][-1])), {255})
 
     def test_lat_cung_nut_va_bo_anh_trung(self):
         click = step("bam", x=750, y=500)
@@ -243,14 +339,36 @@ class RemoteTest(unittest.TestCase):
         self.assertEqual(len(self.actions), 2)
         self.assertIn("3 chup: như ảnh 2", result["text"])
         self.assertIn("ảnh 3, giống hệt ảnh 1 đã xem", result["text"])
-        self.assertEqual([Path(p).read_bytes() for p in result["paths"]], [png(255), png(0)])
+        self.assertEqual([set(gray(p)) for p in result["paths"]], [{255}, {0}])
+
+    def test_lap_ma_khong_ra_anh_moi(self):
+        """Màn hình có đổi giữa chừng nhưng chỉ đem về ảnh đã xem thì vẫn là gọi vô ích: gõ rồi phần mềm tự trả về như cũ, mở nhầm đúng mục cũ."""
+        async def check():
+            screen = await Screen.detect(self.box, f"Mở {self.goc}/app.")
+            screen.look = lambda image, claim, limit: asyncio.sleep(0, "")
+            await screen.first()
+            press, shoot, idle = step("bam", x=750, y=500), step("chup"), []
+            for steps in ([press, step("kiem", "như cũ"), press, shoot],  # đổi rồi về y như cũ
+                          [press, shoot, press],  # về màn hình cũ nhưng giữa chừng có ảnh mới
+                          [press], [shoot]):  # mở lại đúng màn hình đó, rồi chỉ chụp lại
+                screen.seen = screen.count
+                await screen.act({"buoc": steps}, 60)
+                idle.append(screen.idle)
+            self.assertEqual(idle, [1, 0, 1, 2])
+            # Bấm mở nhầm trang khác rồi kiem mới dừng: dấu đỏ và số y của danh sách không được vẽ lên trang đó.
+            screen.look = lambda image, claim, limit: asyncio.sleep(0, "đang là phiếu PC-09")
+            text = (await screen.act({"buoc": [press, step("kiem", "phiếu PC-07"), press]}, 60)).text
+            self.assertIn("2 kiem: DỪNG", text)
+            self.assertNotIn("Hai vạch đỏ", text)
+        with patch.object(box, "OUT_DIR", str(self.root)):
+            asyncio.run(check())
 
     def test_toi_da_tam_anh_van_co_anh_cuoi(self):
         steps = [step("bam"), step("chup")] * 8
         result = self.invoke(*steps, step("bam_dup"))
         self.assertTrue(result["ok"], result)
         self.assertEqual(len(result["paths"]), 8)
-        self.assertEqual(Path(result["paths"][-1]).read_bytes(), png(128))
+        self.assertEqual(set(gray(result["paths"][-1])), {128})
 
     def test_khong_cuon_duoc(self):
         """Cuộn không ăn thì bỏ các bước cuộn cùng chỗ cùng chiều, vẫn làm bước cuộn ở chỗ khác."""
@@ -258,8 +376,45 @@ class RemoteTest(unittest.TestCase):
                              step("cuon_xuong", "3", 900, 900), step("cuon_len", "1"))
         self.assertIn("bỏ bước 2–3 vì không cuộn thêm được", result["text"])
         self.assertEqual([a["dy"] for a in self.actions], [10, 10, 2, 3, -1])
-        self.assertIn("Không cuộn thêm được ở đây: đã tới cuối, hoặc", result["text"])
+        self.assertIn("vùng này đã tới đầu", result["text"])
         self.assertFalse(result["doi"])
+
+    def test_cuoi_trang_co_dia_chi_lien_ket(self):
+        """Hết trang thì công cụ thử thanh cuộn, chuột rời liên kết làm địa chỉ ở góc dưới tắt. Đó không phải là vùng khác trôi, không được quay ngược."""
+        self.long_page(700)
+        self.server.page = [r[:300] + b"\x90" + b"\xc8" * 12 + b"\x90" + r[314:] for r in self.server.page]
+        self.server.link, self.server.top = True, 540
+        result = self.invoke(step("cuon_xuong", "3", 500, 500), step("cho", "1"), step("chup"))
+        self.assertEqual((self.server.top, [a["dy"] for a in self.actions]), (540, [3, 3]), result["text"])
+        self.assertIn("vùng này đã tới cuối", result["text"])
+        self.assertNotIn("nhảy qua", result["text"])
+        # Bấm trượt cạnh một liên kết: chỉ địa chỉ ở góc dưới đổi, phải cho model thấy mình bấm vào đâu.
+        Path(result["paths"][-1]).with_suffix(".gray").replace(self.root / "mh_1.gray")  # model đã xem ảnh cuối
+        result = self.invoke(step("bam", x=500, y=500), step("chup"))
+        self.assertIn("Hai vạch đỏ", result["text"])
+        self.assertIn("chỉ làm đổi dòng chữ ở góc dưới bên trái", result["text"])
+        self.assertFalse(result["doi"])  # không tính là đã làm màn hình đổi, để còn đếm số lần bấm vô ích
+
+    def test_con_tro_che_chu_vua_bam_hut(self):
+        """Kênh HTTP vẽ con trỏ chuột đè lên chữ ngay bên phải chỗ bấm: vị trí từng từ phải lấy từ khung trước khi bấm."""
+        blank, text = b"\xff" * 320, bytearray(b"\xff" * 320)
+        for x in (100, 122, 150):
+            text[x:x + 8] = b"\x00" * 8
+        self.server.page = [bytes(text) if 74 <= r < 84 else blank for r in range(160)]
+        first = self.invoke(step("chup"))
+        Path(first["paths"][-1]).with_suffix(".gray").replace(self.root / "mh_1.gray")  # model đã xem ảnh này
+        result = self.invoke(step("bam", x=363, y=472))  # điểm (116, 75), lọt giữa từ thứ nhất và thứ hai
+        self.assertRegex(result["text"], r"có chữ ở x: \d+, \d+, \d+\.")
+
+    def test_cuon_danh_sach_mot_dong(self):
+        """Vùng cuộn chỉ có một dòng chữ vẫn là cuộn thật, không được báo đã tới cuối."""
+        self.long_page(700)
+        line = self.server.page[4:14]
+        self.server.page = [b"\xff" * 320] * 700
+        self.server.page[90:100] = line
+        result = self.invoke(step("cuon_xuong", "1", 500, 500), step("cuon_xuong", "1", 500, 500), step("chup"))
+        self.assertEqual((self.server.top, len(self.actions)), (60, 2), result["text"])
+        self.assertNotIn("Không cuộn thêm", result["text"])
 
     def long_page(self, height):
         """Trang dài: mỗi 20 điểm một dòng chữ khác nhau."""
@@ -280,23 +435,50 @@ class RemoteTest(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertIn("đã tới cuối", result["text"])
         self.assertEqual(self.server.top, 540)
-        kept = [t for t in range(0, 541, 30) if any(Path(p).read_bytes() == picture(self.server.page[t:t + 160]) for p in result["paths"])]
+        kept = [t for t in range(0, 541, 30) if any(gray(p) == b"".join(self.server.page[t:t + 160]) for p in result["paths"])]
         self.assertEqual((kept[0], kept[-1]), (0, 540))
         again = self.invoke(step("doc_het", x=500, y=500))  # đang ở cuối thì vẫn đọc từ đầu
-        self.assertEqual(Path(again["paths"][0]).read_bytes(), picture(self.server.page[:160]))
+        self.assertEqual(gray(again["paths"][0]), b"".join(self.server.page[:160]))
         self.assertEqual(len(again["paths"]), len(result["paths"]))
         self.assertTrue(all(b - a <= 150 for a, b in zip(kept, kept[1:])), kept)  # hai ảnh liền nhau luôn có phần chung
+
+    def test_doc_het_tu_sat_cuoi(self):
+        self.long_page(700)
         self.server.top = 535  # nấc dò sát cuối chỉ trôi được một phần
         near = self.invoke(step("doc_het", x=500, y=500))
-        kept = [t for t in range(0, 541, 30) if any(Path(p).read_bytes() == picture(self.server.page[t:t + 160]) for p in near["paths"])]
+        kept = [t for t in range(0, 541, 30) if any(gray(p) == b"".join(self.server.page[t:t + 160]) for p in near["paths"])]
         self.assertTrue(kept[0] == 0 and all(b - a <= 150 for a, b in zip(kept, kept[1:])), kept)
-        # Tài liệu chỉ dài hơn khung một chút, rồi còn bước sau: đoạn cuối vẫn phải có ảnh. Hết chỗ chứa ảnh thì dừng ở đoạn kế, không nhảy qua.
+
+    def test_doc_het_tu_khoang_trang_cuoi_trang(self):
+        self.long_page(120)
+        self.server.page += [b"\xff" * 320] * 240
+        self.server.top, self.server.notch = 200, 16
+        self.shown(1, 255)
+        read = step("doc_het", x=500, y=500)
+        result = self.invoke(read)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("không cuộn được", result["text"])
+        self.assertEqual(gray(result["paths"][0]), b"".join(self.server.page[:160]))
+
+        self.long_page(500)  # cuộn hẳn lên mà chữ mới hiện ở phần trên khung, chưa chạm tới chỗ chuột
+        self.server.page += [b"\xff" * 320] * 300
+        self.server.top = 640
+        self.shown(1, 255)
+        self.assertEqual(gray(self.invoke(read)["paths"][0]), b"".join(self.server.page[:160]))
+
+        self.server.page, self.server.top = self.server.page[-160:], 0
+        blank = self.invoke(read)
+        self.assertIn("không cuộn được", blank["text"])
+        self.assertFalse(blank["doi"])
+
+    def test_doc_het_it_cho(self):
+        """Tài liệu chỉ dài hơn khung một chút, rồi còn bước sau: đoạn cuối vẫn phải có ảnh. Hết chỗ chứa ảnh thì dừng ở đoạn kế, không nhảy qua."""
         for height, notch, room, want in ((180, 30, 8, [0, 20]), (700, 90, 2, [0, 90]), (700, 30, 1, [0])):
             self.long_page(height)
             self.server.top, self.server.notch = 5, notch
             steps = [step("doc_het", x=500, y=500)] + [step("cuon_len", "1", 500, 500)] * (room == 8)
             paths = self.invoke(*steps, cho=room)["paths"]
-            self.assertEqual([t for t in range(height - 159) if any(Path(p).read_bytes() == picture(self.server.page[t:t + 160]) for p in paths)], want)
+            self.assertEqual([t for t in range(height - 159) if any(gray(p) == b"".join(self.server.page[t:t + 160]) for p in paths)], want)
 
     def test_cuon_khong_ghi_so_nac(self):
         """Không ghi số nấc thì trôi gần một khung, vẫn còn phần chung với khung trước."""
@@ -314,10 +496,21 @@ class RemoteTest(unittest.TestCase):
         top = self.server.top
         onward = self.invoke(step("doc_het", "tiep", 500, 500))
         self.assertGreater(self.server.top, top)
-        first = [t for t in range(top + 30, top + 160, 30) if Path(onward["paths"][0]).read_bytes() == picture(self.server.page[t:t + 160])]
+        first = [t for t in range(top + 30, top + 160, 30) if gray(onward["paths"][0]) == b"".join(self.server.page[t:t + 160])]
         self.assertTrue(first, "ảnh đầu của lần đọc tiếp phải nối vào ảnh cuối đã xem")
         self.server.top = 0
         self.assertIn("có thể đã nhảy qua một đoạn", self.invoke(step("cuon_xuong", "9", 500, 500))["text"])
+
+    def test_doc_het_chua_xong_thi_dung_chuoi(self):
+        """Hết chỗ giữ ảnh mà tài liệu còn nữa: không chạy bước sau, để đoạn đang hiện vẫn thành ảnh cuối. Đọc tiếp bắt đầu từ dưới đoạn đó."""
+        for more, tam in (((step("cuon_len", "1", 500, 500),), False), ((), True)):
+            self.long_page(700)
+            self.server.top, self.server.notch = 5, 90
+            result = self.invoke(step("doc_het", x=500, y=500), *more, cho=2, tam=tam)
+            self.assertEqual((result["ok"], result["xong"]), (False, 1))
+            self.assertIn("CHƯA tới cuối", result["text"])
+            kept = [t for t in range(541) if any(gray(p) == b"".join(self.server.page[t:t + 160]) for p in result["paths"])]
+            self.assertEqual(kept, [0, 90])
 
     def test_con_tro_chuot_khong_tinh_la_doi(self):
         """Kênh HTTP vẽ con trỏ chuột vào ảnh: bấm trượt chỉ dời con trỏ thì vẫn là không đổi."""
@@ -351,7 +544,7 @@ class RemoteTest(unittest.TestCase):
         self.assertIn("1: đã gửi 1 lệnh, chưa rõ kết quả (HTTP 500)", result["text"])
         self.assertEqual(result["xong"], 1)
         self.assertEqual(self.actions, [dict(type="drag", x=160, y=80, to_x=319, to_y=40)])
-        self.assertEqual(Path(result["paths"][-1]).read_bytes(), png(255))
+        self.assertEqual(set(gray(result["paths"][-1])), {255})
 
     def test_do_va_giu_anh_tham_chieu(self):
         async def check():
@@ -369,19 +562,22 @@ class RemoteTest(unittest.TestCase):
             self.assertIn("Chưa gửi bước 1", result.text)
             # kiem: đúng thì đi tiếp, sai thì dừng trước bước không hoàn tác được. Màn hình model vừa xem thì không hỏi lại.
             screen.seen, asked = screen.count, []
-            async def look(image, claim):
-                asked.append((image, claim))
+            async def look(image, claim, limit):
+                asked.append((*set(gray(self.root / "mh_tam.png")), claim))
                 return "" if len(asked) == 1 else "đang là phiếu PC-09"
             screen.look = look
             steps = [step("kiem", "danh sách"), step("bam"), step("kiem", "phiếu PC-07"), step("bam"), step("chup"), step("kiem", "phiếu PC-08"), step("bam_dup")]
             result = await screen.act({"buoc": steps}, 60)
             self.assertFalse(result.ok)
-            self.assertEqual(asked, [(png(0), "phiếu PC-07"), (png(255), "phiếu PC-08")])
+            self.assertEqual(asked, [(0, "phiếu PC-07"), (255, "phiếu PC-08")])
             self.assertEqual([a["type"] for a in self.actions], ["click", "click"])
-            for text in ("1 kiem: bỏ qua", "3 kiem: đúng", "6 kiem: DỪNG. đang là phiếu PC-09", "Ảnh cuối: như ảnh 3", "Dấu cộng đỏ", "Chưa gửi bước 7"):
+            for text in ("1 kiem: bỏ qua", "3 kiem: đúng", "6 kiem: DỪNG. đang là phiếu PC-09", "Ảnh cuối: như ảnh 3", "Hai vạch đỏ", "Chưa gửi bước 7"):
                 self.assertIn(text, result.text)
+            self.assertEqual(screen.idle, 2)  # bị kiem chặn cũng là một lần gọi vô ích, dù màn hình có đổi
             self.assertEqual(result.labels, ["Ảnh 3:"])
-            self.assertNotEqual(base64.b64decode(result.images[0].split(",")[1]), png(255))  # có dấu ở chỗ vừa bấm
+            seen = base64.b64decode(result.images[0].split(",")[1])
+            self.assertEqual(struct.unpack_from(">II", seen, 16), (1000, 1000))  # điểm ảnh trùng với thang tọa độ
+            self.assertGreater(int(subprocess.run(["convert", "png:-", "-format", "%k", "info:"], input=seen, capture_output=True).stdout), 1)  # có dấu ở chỗ vừa bấm
             # Màn hình tự đổi sau khi model xem thì vẫn phải kiểm. Lần gọi sau trong cùng phản hồi vẫn trả ảnh có dấu của chính nó.
             screen.seen, self.server.color, asked[:] = screen.count, 128, [0]
             result = await screen.act({"buoc": [step("kiem", "phiếu PC-07"), step("phim", "Return")]}, 60)
@@ -390,13 +586,68 @@ class RemoteTest(unittest.TestCase):
             await screen.act({"buoc": [step("chup")]}, 60)
             with patch.object(self.server, "still", True, create=True):
                 result = await screen.act({"buoc": [step("bam"), step("kiem", "phiếu PC-07")]}, 60)
-            self.assertIn("Dấu cộng đỏ", result.text)
+            self.assertIn("Hai vạch đỏ", result.text)
             self.assertEqual(len(result.images), 1, result.text)
             del self.actions[2:]
             screen.look = None  # model chưa thấy ảnh cuối, và không gọi được model kiểm thì không được bấm tiếp
             self.assertIn("không kiểm được ảnh", (await screen.act({"buoc": [step("kiem", "a"), step("bam")]}, 60)).text)
             self.assertEqual(len(self.actions), 2)
             self.assertNotIn(SECRET, "".join(self.box.outputs))
+        with patch.object(box, "OUT_DIR", str(self.root)):
+            asyncio.run(check())
+
+    def test_kiem_khong_duoc(self):
+        """Không gọi được model kiểm: còn giờ thì dừng cho người lái tự nhìn, sắp hết giờ thì làm nốt vì dừng là chắc chắn dở việc."""
+        async def check():
+            screen, given = await Screen.detect(self.box, f"Mở {self.goc}/app."), []
+
+            async def look(image, claim, limit):
+                given.append(limit)
+                raise TimeoutError
+            screen.look = look
+            await screen.first()
+            result = await screen.act({"buoc": [step("bam"), step("kiem", "phiếu PC-07"), step("phim", "Return")]}, 40)
+            self.assertIn("sắp hết giờ nên làm tiếp", result.text)
+            self.assertEqual((len(self.actions), result.ok), (2, True))
+            self.assertLess(given.pop(), 20)
+            for left, limit in ((400, 75), (120, 60)):  # đủ lâu để qua một phút nghẽn hạn mức, nhưng không ăn hết giờ còn lại
+                self.assertIn("không kiểm được ảnh (TimeoutError)", await screen._check("phiếu PC-07", left))
+                self.assertEqual(given.pop(), limit)
+        with patch.object(box, "OUT_DIR", str(self.root)):
+            asyncio.run(check())
+
+    def test_kiem_xong_van_biet_cho_con_tro(self):
+        """Sau bước kiem là một lần chạy mới: con trỏ chuột vẫn ở chỗ vừa bấm, không phải chỗ trên ảnh đã xem."""
+        async def check():
+            screen = await Screen.detect(self.box, f"Mở {self.goc}/app.")
+
+            async def look(image, claim, limit):
+                return ""
+            screen.look = look
+            await screen.first()
+            result = await screen.act({"buoc": [step("bam", x=250, y=500), step("kiem", "phiếu PC-07"), step("phim", "Return"), step("chup")]}, 60)
+            self.assertTrue(result.ok, result.text)
+            self.assertEqual(struct.unpack_from(">IIii", (self.root / f"mh_{screen.count}.gray").read_bytes())[2:], (80, 80))
+        with patch.object(box, "OUT_DIR", str(self.root)):
+            asyncio.run(check())
+
+    def test_buoc_khong_ghi_chu(self):
+        """phim, kiem để trống chu: bỏ qua đúng bước đó, số thứ tự giữ nguyên, không cắt chuỗi, không hỏi model."""
+        async def check():
+            screen, asked = await Screen.detect(self.box, f"Mở {self.goc}/app."), []
+
+            async def look(image, claim, limit):
+                asked.append(claim)
+                return ""
+            screen.look = look
+            await screen.first()
+            screen.seen = screen.count
+            result = await screen.act({"buoc": [step("phim", ""), step("bam", x=250, y=500), step("kiem", " "), step("go", "abc", 250, 500), step("phim", "")]}, 60)
+            self.assertTrue(result.ok, result.text)
+            self.assertEqual([a.get("keys") or a.get("text") or a["type"] for a in self.actions], ["click", "click", ["ctrl", "a"], ["BackSpace"], "abc", ["Return"]])
+            for line in ("1 cho: đổi 0%, bước phim này không ghi chu nên bỏ qua", "2 bam (250,500)", "3 cho: đổi 0%, bước kiem này không ghi chu nên bỏ qua", "5 phim:"):
+                self.assertIn(line, result.text)
+            self.assertEqual(asked, [])
         with patch.object(box, "OUT_DIR", str(self.root)):
             asyncio.run(check())
 
@@ -439,6 +690,33 @@ class FrameTest(unittest.TestCase):
         for code in codes[::4]:  # dòng được tô chọn vẫn là dòng đó, bấm lệch vài điểm cũng vậy
             for off in (-7, 0, 7):
                 self.assertFalse(moved(rows(codes, code), old, (60, 40 + off + 24 * codes.index(code))), (code, off))
+
+    def test_so_y_canh_tung_dong(self):
+        """Bấm trượt thì ảnh ghi y của từng dòng chữ quanh đó. Viền bảng, vạch cột, dòng đang tô chọn và chữ ở xa không làm lệch."""
+        names = ["Người nộp", "Vũ Mỹ Nga", "Đặng Tuấn Nam", "Võ Hữu Dũng"]
+        frame = self.draw(*((20, 30 + 24 * i, name, *(("white", "#4a6984") if i == 2 else ())) for i, name in enumerate(names)),
+                          (20, 310, "Duyệt"), "rectangle 8,16 300,114", "line 50,16 50,114")
+        found = self.mod["rows"](frame, 62, 140)
+        self.assertEqual(len(found), 4, found)
+        self.assertTrue(all(abs(y * 0.32 - 30 - 24 * i) <= 3 for i, y in enumerate(found)), found)
+        marked = self.mod["Frame"](self.mod["mark"](frame, 62, 140, found))
+        changed = {i // marked.stride * 2 for i in marked.spots(frame) if i % marked.stride * 2 > 80}  # bên phải hai vạch đỏ
+        self.assertTrue(all(changed & set(range(24 + 24 * i, 37 + 24 * i)) for i in range(4)) and max(changed) < 114, sorted(changed))
+
+    def test_bam_hut_chu_nho(self):
+        """Bấm lọt giữa hai số trang: báo x của từng số trên dòng đó, vạch đỏ và số y không che chữ nào."""
+        frame = self.draw((180, 100, "Trang:"), (230, 100, "1"), (243, 100, "2"), (282, 100, "3"), (310, 100, "12"), size="1000x320")
+        near = self.mod["rows"](frame, 240, 104)
+        for y in (100, 108):  # lệch vài điểm theo chiều dọc vẫn lấy đúng dòng chữ
+            line, words = self.mod["beside"](frame, 240, y, near)
+            self.assertEqual(line, near[0])
+            self.assertEqual(len(words), 4, words)  # "12" ở xa chỗ bấm nên không kể
+            for x, low in zip(words, (180, 230, 243, 282)):
+                self.assertTrue(low <= x <= low + 30, words)
+        marked = self.mod["Frame"](self.mod["mark"](frame, 240, 100, near))
+        dark = [i for i, v in enumerate(frame.full) if v < 200]
+        self.assertFalse([i for i in dark if abs(marked.full[i] - frame.full[i]) > 40])
+        self.assertGreater(len(marked.spots(frame)), 40)
 
     def test_nut_lap_lai_moi_dong(self):
         """Nút Xem ở dòng nào cũng như nhau, nên phải nhìn chữ bên trái của dòng."""
@@ -520,7 +798,7 @@ class FrameTest(unittest.TestCase):
             return self.draw(*cells)
         old = grid({}, {}, {})
         now = grid({0: "TC", 1: "TC", 2: "DD"}, {0: "HET_PHEP", 2: "TRUNG"}, {0: "Hết phép", 2: "Trùng lịch"})
-        typed = [self.mod["field"](now, x, y(i)) for i in (0, 2) for x in (350, 490)]
+        typed = [self.mod["field"](old, x, y(i)) for i in (0, 2) for x in (350, 490)]
         for x in (350, 490):
             self.assertFalse(moved(now, old, (x, y(1)), "go", typed), x)
 
@@ -541,10 +819,96 @@ class FrameTest(unittest.TestCase):
         boxes = [f"rectangle {x},48 {x + 110},72" for x in (60, 230, 400)]
         labels = [(20, 60, "Đến"), (180, 60, "Tiêu đề"), (350, 60, "Mã thư")]
         old, now = self.draw(*labels, *boxes), self.draw(*labels, *boxes, (66, 60, "an@vnpt.vn"), (236, 60, "Trả lời"))
-        self.assertEqual([round(v, -1) for v in field(now, 100, 60)], [60, 170, 60])
+        self.assertEqual(field(self.draw(), 200, 60), (40, 360, 48, 72, False))
+        self.assertEqual([round(v, -1) for v in field(old, 100, 60)[:4]], [60, 170, 50, 70])
         self.assertFalse(moved(now, old, (450, 60), "go"))
         bare = [self.draw(*boxes, *extra) for extra in ((), ((66, 60, "an@vnpt.vn"), (236, 60, "Trả lời")))]  # nhãn nằm ở hàng trên
-        self.assertFalse(moved(bare[1], bare[0], (450, 60), "go", [field(bare[1], 100, 60), field(bare[1], 280, 60)]))
+        self.assertFalse(moved(bare[1], bare[0], (450, 60), "go", [field(bare[0], 100, 60), field(bare[0], 280, 60)]))
+
+    def test_go_o_nhieu_dong_roi_gui(self):
+        moved, field = self.mod["moved"], self.mod["field"]
+        form = [(8, 100, "Đến"), (240, 100, "Tiêu đề"), (495, 100, "Trả lời thư"), (775, 100, "Nội dung"),
+                *(f"rectangle {x},80 {x + 185},112" for x in (40, 300, 573)), "rectangle 850,40 1140,112"]
+        for y in (100, 140):  # Nút lặp lại buộc moved so cả dòng.
+            form += [(1170, y, "Gửi"), f"rectangle 1160,{y - 12} 1210,{y + 12}"]
+        def enter(x, y, text):
+            form.append(text)
+            cursor = " ".join(f"line {c},{y - 11} {c},{y + 11}" for c in (x - 1, x, x + 1))
+            frame = self.draw(*form, cursor, f"line {x - 4},{y - 11} {x + 4},{y - 11} line {x - 4},{y + 11} {x + 4},{y + 11}", size="1240x180")
+            frame.tip = x, y
+            return frame, field(frame, x, y)
+        old = self.draw(*form, size="1240x180")
+        _, a = enter(132, 100, (50, 86, "an@vnpt.vn"))
+        _, b = enter(392, 100, (310, 86, "Xác nhận"))
+        before, c = enter(666, 100, (583, 86, "MAIL-123"))
+        now, d = enter(995, 76, (860, 100, "Em     đã     gửi     hồ     sơ     đi     từ     đầu     kỳ"))
+        with self.subTest("viền"):
+            self.assertTrue(abs(c[0] - 573) <= 1 and abs(c[1] - 758) <= 1, c)
+        with self.subTest("go"):
+            self.assertFalse(moved(before, old, (995, 76), "go", [a, b, c]))
+        with self.subTest("bam"):
+            self.assertFalse(moved(now, before, (1180, 100), "bam", [d]))
+
+    def test_go_hai_dong_gach_do_roi_gui(self):
+        form = [(510, 569, "Trả lời thư"), "rectangle 580,556 748,582", (758, 569, "Nội dung"),
+                "rectangle 827,550 1008,587", (1030, 569, "Gửi"), (1030, 609, "Gửi")]
+        old = self.draw(*form, size="1100x640")
+        now = self.draw(*form, (830, 561, "Em    gửi"), (830, 575, "Em    đã"),
+                        (891, 561, "Hồ sơ đã nhận"), (891, 575, "Hẹn gặp lại"),
+                        "line 892,556 892,566 line 892,570 892,580 stroke red line 830,568 850,568 line 860,568 880,568 line 890,568 975,568 line 830,582 970,582",
+                        "rectangle 998,552 1005,585 fill gray rectangle 999,553 1004,566", size="1100x640")
+        typed = [self.mod["field"](old, 918, 568)]
+        self.assertFalse(self.mod["moved"](now, old, (1040, 569), "bam", json.loads(json.dumps(typed))), typed)
+
+    def test_loc_roi_bam_dong_ke_duoi(self):
+        def table(names, *text):
+            return self.draw("rectangle 20,28 200,52", *text,
+                             *[cell for i, name in enumerate(names) for cell in ((30, 63 + 24*i, name), (260, 63 + 24*i, "Xem"))])
+        names = ["Trần Thị Bình", "Nguyễn Văn An", "Lê Hoàng Cường"] + ["Lê Hoàng Cường"] * 3
+        old, now = table(names), table(names[1:], (30, 40, "n"))
+        typed = [self.mod["field"](old, 110, 40)]
+        for y in (63, 87):
+            self.assertTrue(self.mod["moved"](now, old, (272, y), "bam", typed), y)
+
+    def test_o_loc_tren_cot_bang(self):
+        """Gõ vào ô lọc nằm sát trên một cột kẻ viền: chỉ bỏ qua ô đó, không bỏ qua cả cột tên ở dưới. Ô không viền của trang trước cũng không che bảng ở trang này."""
+        moved, field = self.mod["moved"], self.mod["field"]
+        names = ["Nguyễn Văn An", "Trần Thị Bình", "Lê Hoàng Cường", "Phạm Mỹ Dung", "Vũ Minh Đức"]
+
+        def table(order, line="#d8dee9", typed=""):
+            rows = [f"stroke {line} " + " ".join(f"line 20,{46 + 28 * i} 410,{46 + 28 * i}" for i in range(6)),
+                    "stroke #555555 line 20,18 20,186 line 200,18 200,186 line 320,18 320,186 line 410,18 410,186 line 20,18 200,18"]
+            cells = [c for i, n in enumerate(order) for c in ((26, 60 + 28 * i, n), (210, 60 + 28 * i, "Chờ duyệt"), (340, 60 + 28 * i, "Xem"))]
+            return self.draw(*rows, *([(26, 32, typed)] if typed else []), *cells)
+        with self.subTest("ô lọc"):
+            old = table(names)
+            self.assertTrue(moved(table(names[1:], typed="An"), old, (355, 60), "bam", [field(old, 110, 32)]))
+        with self.subTest("ô không viền ở trang trước"):
+            before = self.draw("line 40,72 240,72")
+            self.assertTrue(moved(table(names[1:], "#777777"), table(names, "#777777"), (355, 60), "bam", [field(before, 140, 60)]))
+
+    def test_o_vua_go_sat_nut_gui(self):
+        """Ô nội dung nhiều dòng nằm sát nút Gửi, nút ngang dòng cuối của ô: gõ xong thì viền ô đậm lên và có thanh cuộn, nút vẫn là nút đó. Chỗ nút đã thành chữ khác thì vẫn phải dừng."""
+        moved, field = self.mod["moved"], self.mod["field"]
+        form = lambda button, *more: self.draw("stroke #777777 rectangle 100,60 280,92", "stroke #777777 roundrectangle 284,81 324,101 3,3", (292, 91, button), *more)
+        old, typed = form("Gửi"), ((106, 70, "Kết quả: CHẤP NHẬN"), (106, 85, "Mã khách: KH-07"), "rectangle 100,60 280,92 rectangle 101,61 279,91", "line 268,68 276,68 line 270,66 274,66 line 268,84 276,84 line 270,86 274,86")
+        boxes = [field(old, 190, 76)]
+        self.assertFalse(moved(form("Gửi", *typed), old, (304, 91), "bam", boxes))
+        self.assertTrue(moved(self.draw("stroke #777777 rectangle 100,60 280,92", (292, 91, "Đã gửi thư số 7"), *typed), old, (304, 91), "bam", boxes))
+
+    def test_con_tro_i_sat_vien_o(self):
+        """Con trỏ chữ I đứng gần mép phải ô vừa gõ không làm mất viền của ô đó."""
+        moved, field = self.mod["moved"], self.mod["field"]
+        form = [(66, 81, "Cố định"), "stroke #666666 rectangle 60,68 170,94 rectangle 190,68 340,94 rectangle 360,68 480,94"]
+        old = self.draw(*form)
+        now = self.draw(*form, (196, 81, "Một    Hai    Ba"), "line 336,67 336,89 line 332,67 340,67 line 332,89 340,89")
+        now.tip = (336, 78)
+        self.assertFalse(moved(now, old, (420, 81), "go", [field(old, 336, 78)]))
+
+    def test_dong_cao_ma_khac_mot_chu_so(self):
+        """Dòng cao 44 điểm, bấm thẳng vào mã, bảng dồn một dòng: mã chỉ khác một chữ số nên phải nhìn được tới dòng kế."""
+        table = lambda first: self.draw(*((26, 56 + 44 * i, f"PC-2026-{first + i:04d}") for i in range(5)))
+        self.assertTrue(self.mod["moved"](table(12), table(11), (60, 100), "bam"))
 
     def test_so_dem_tren_nut(self):
         moved = self.mod["moved"]
@@ -586,21 +950,31 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, [dict(loai="cuon_len", x=570, y=400, chu="5"), dict(loai="cuon_xuong", x=1, y=1, chu="5"), dict(loai="chup", x=0, y=0, chu="")])
         await screen.act({"buoc": json.dumps([dict(loai="keo", x=500, y=562, x2=500, y2=125, chu=""), dict(loai="keo", x=1, y=2, chu="870, 500")])}, 60)
         self.assertEqual([s["chu"] for s in sent[3:]], ["500,125", "870,500"])
+        await screen.act({"buoc": [dict(loai="keo", x="940,690", chu="1007,54"), dict(loai="bam", chu="81,233"), dict(loai="cuon_xuong", x=600, y=700, chu="800"),
+                                   dict(loai="cuon_xuong", chu="600,700"), dict(loai="bam", x=0, y=0, chu="118,99"), dict(loai="go", x=0, y=0, chu="12,5"),
+                                   dict(loai="keo", x=0, y=0, chu="800,500")]}, 60)
+        self.assertEqual(sent[5:], [dict(loai="keo", x=940, y=690, chu="1000,54"), dict(loai="bam", x=81, y=233, chu=""), dict(loai="cuon_xuong", x=600, y=700, chu="8"),
+                                    dict(loai="cuon_xuong", x=600, y=700, chu=""), dict(loai="bam", x=118, y=99, chu=""), dict(loai="go", x=0, y=0, chu="12,5"),
+                                    dict(loai="keo", x=0, y=0, chu="800,500")])
+        sent[5:] = []
+        await screen.act({"buoc": [dict(loai="go", x=5, y=5, chu="F15"), dict(loai="phim", x=0, y=0, chu=""), dict(loai="go_tiep", x=500, y=500, chu="1\t2"), dict(loai="bam", x=[121], y=[425])]}, 60)
+        self.assertEqual(sent[6:], [dict(loai="phim", x=0, y=0, chu="Return"), dict(loai="go_tiep", x=0, y=0, chu="1\t2"), dict(loai="bam", x=121, y=425, chu="")])  # tọa độ điền cho có thì bỏ
+        sent[5:] = []
         good = dict(loai="bam", x=1, y=1, chu="")
-        for bad, why in ((dict(loai="keo", x=560, y=930, chu=""), "điểm thả"), (dict(loai="keo", x=560, y=930, chu="-5,80"), "điểm thả"), (dict(loai="bam", x="giữa", y=1, chu=""), "0..1000"), (dict(loai="bam", x=1280, y=5), "không phải pixel"),
-                         (dict(loai="bam", x=-5, y=5), "0..1000"), (dict(loai="phim", chu=""), "phím phải nhấn"), (dict(loai="kiem"), "điều phải đúng"), (dict(loai="xoa", x=1, y=1), "loai")):
+        for bad, why in ((dict(loai="keo", x=560, y=930, chu=""), "điểm thả"), (dict(loai="bam", x=5, chu="81,233"), "0..1000"), (dict(loai="bam", x="giữa", y=1, chu=""), "0..1000"), (dict(loai="bam", x=1280, y=5), "ngoài ảnh"),
+                         (dict(loai="bam", x=-5, y=5), "0..1000"), (dict(loai="bam", x=[5, 6], y=5), "0..1000"), (dict(loai="xoa", x=1, y=1), "loai")):
             refused = await screen.act({"buoc": [good, bad]}, 60)
             self.assertFalse(refused.ok)
             self.assertIn(why, refused.text)
             self.assertIn("Chưa gửi bước nào", refused.text)
-        self.assertEqual(len(sent), 5)
+        self.assertEqual((len(sent), screen.idle), (5, 7))  # viết sai mẫu cũng là gọi vô ích
 
     async def test_bam_mai_khong_an(self):
         """Hai lần gọi liền không đổi màn hình thì nhắc bỏ cách đó, có thay đổi thì đếm lại từ đầu."""
         screen, texts = Screen(None, dict(kind="http", goc="http://demo.test:8080", token="/app/.token")), []
         for moved in (False, False, True, False):
             async def invoke(*args, moved=moved):
-                return dict(ok=True, text="", paths=[], doi=moved, xong=2)
+                return dict(ok=True, text="", paths=[], doi=moved, moi=True, xong=2)
 
             with patch.object(screen_mod, "_invoke", invoke):
                 texts.append((await screen._run([step("bam"), step("bam")], 5)).text)
@@ -617,6 +991,9 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("man_hinh", local.blocks("curl http://localhost:8080/v1/action"))
         for cmd in ("psql -h localhost", "curl 127.0.0.1:3000", "tokens = line.split()"):
             self.assertIsNone(local.blocks(cmd))
+        named = Screen(None, dict(kind="http", goc="http://app:8080", token="/app/.token"))
+        self.assertIn("man_hinh", named.blocks("curl http://app:8080/v1/action"))
+        self.assertIsNone(named.blocks("cat /app/output/answer.json") or named.blocks("/app/files/a.pdf"))
         for name, args in (("run", {"command": "xclip"}),
                            ("write_file", {"path": "/tmp/a", "content": "xdotool"}),
                            ("write_file", {"path": "/tmp/a", "content": "", "then_run": "xwd"})):
@@ -632,26 +1009,39 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_image_tokens(url(b"\xff\xd8\xff\xe0\0\x04aa\xff\xc2\0\x11\x08\0\xa0\x01\x40")), 52)
         self.assertEqual(_image_tokens("data:..."), 1000)
         h = History("v-pro", 1000, SCREEN_TOOLS, screen=True)
-        h.add(dict(role="user", content=Outcome("Đề", images=[image]).content()))
+        h.add(dict(role="system", content="s"))
+        h.add(dict(role="user", content=Outcome("Đề", images=[image], labels=["Ảnh 1:"]).content()))
         for i in range(3):
-            h.add(dict(role="tool", content=Outcome("chụp", images=[image, image]).content()))
-            if not i:
-                self.assertIsInstance(h.messages[0]["content"], list)
-            h.add(dict(role="tool", content="không ảnh"))
-        for m in h.messages[:2]:
-            self.assertIn("[đã bỏ ảnh khỏi lịch sử]", m["content"])
-        for m in h.messages[3::2]:
-            self.assertEqual([part["type"] for part in m["content"]], ["text", "image_url", "text", "image_url"])
-        h.add(dict(role="tool", content=Outcome("nhiều ảnh", images=[image] * 9).content()))
-        self.assertIsInstance(h.messages[-3]["content"], str)  # 9 + 2 ảnh là quá nhiều
-        self.assertIsInstance(h.messages[-1]["content"], list)
-        call = dict(id="1", type="function", function=dict(name="man_hinh", arguments=json.dumps(dict(ghi_lai="x" * 3000, buoc=[]))))
-        h = History("v-pro", 1000, SCREEN_TOOLS, screen=True)
-        h.add(dict(role="user", content=Outcome("Đề", images=[image]).content()))
-        h.add(dict(role="assistant", content="", tool_calls=[call]))
-        h.add(dict(role="tool", tool_call_id="1", content=Outcome("chụp", images=[image]).content()))
-        h.add(dict(role="assistant", content="", tool_calls=[call]))
-        self.assertFalse(h.compact(1))  # ghi_lai là chỗ duy nhất giữ thứ đã đọc, ảnh chỉ bỏ khi gateway báo tràn
-        self.assertTrue(h.compact(1, images=True))
-        self.assertEqual([type(m["content"]) for m in h.messages[:3]], [str] * 3)
-        self.assertEqual(h.messages[1]["tool_calls"], [call])
+            buoc = [step("bam", "27,418"), step("go", f"MA-{i}")]
+            h.add(dict(role="assistant", content="", tool_calls=[
+                dict(id=f"m{i}", type="function", function=dict(name="man_hinh", arguments=json.dumps(dict(ghi_lai=f"phiếu {i} " + "x" * 3000, buoc=buoc if i else json.dumps(buoc))))),
+                dict(id=f"r{i}", type="function", function=dict(name="run", arguments=json.dumps(dict(command=f"cat {i}"))))]))
+            h.add(dict(role="tool", tool_call_id=f"m{i}", content=Outcome(f"1 bam (27,418): đổi 0,1% trong khung (1,2)-(3,4), lần {i}", images=[image] * 2, labels=["Ảnh 2:", "Ảnh 3:"]).content()))
+            h.add(dict(role="tool", tool_call_id=f"r{i}", content=f"tệp {i} (27,418)"))
+            h.add(dict(role="user", content=f"nhắc {i}"))
+        # Chỉ lượt cuối còn nguyên lệnh và ảnh, các lượt trước là chữ, không còn tọa độ nào để chép lại.
+        self.assertEqual([m["role"] for m in h.messages], ["system", "user", "assistant", "tool", "tool", "user"])
+        self.assertEqual([p["type"] for p in h.messages[3]["content"]], ["text", "image_url"] * 2)
+        log = h.messages[1]["content"]
+        self.assertTrue(log.startswith("Đề\n"))
+        for i in range(2):
+            for text in (f"phiếu {i} " + "x" * 3000, f"Các bước đã gọi: bam, go «MA-{i}»", f"1 bam: đổi 0,1%, lần {i}", f"cat {i}", f"tệp {i} (27,418)", f"nhắc {i}"):
+                self.assertEqual(log.count(text), 1, text)
+        self.assertNotRegex(log, r"bam \(|khung|Ảnh \d|phiếu 2")  # tọa độ chỉ bỏ trong kết quả của man_hinh, dữ liệu của đề giữ nguyên
+        # Lượt không đem về ảnh mới, như tinh, thì ảnh đang có vẫn phải còn để model bấm tiếp.
+        h.add(dict(role="assistant", content="", tool_calls=[dict(id="t", type="function", function=dict(name="tinh", arguments="{}"))]))
+        h.add(dict(role="tool", tool_call_id="t", content="từ chối MA-1"))
+        h.calibrate(60_000)
+        h.fit()  # sắp đầy ngữ cảnh cũng không được bỏ ảnh đang cần
+        self.assertIsInstance(h.messages[3]["content"], list)
+        # Đọc nhiều tệp dài bằng run rồi gộp thì vẫn phải vừa ngữ cảnh, còn đề và kết luận của tinh giữ đủ.
+        h = History("v-pro", 16_384, SCREEN_TOOLS, screen=True)
+        h.add(dict(role="system", content="s"))
+        h.add(dict(role="user", content=Outcome("Đề", images=[image], labels=["Ảnh 1:"]).content()))
+        for i in range(12):
+            for name, content in ("run", "x" * 15_900), ("tinh", f"kết luận {i} " + "y" * 3_000), ("man_hinh", Outcome("1 chup: ảnh 2", images=[image], labels=["Ảnh 2:"]).content()):
+                h.add(dict(role="assistant", content="", tool_calls=[dict(id=f"{name}{i}", type="function", function=dict(name=name, arguments="{}"))]))
+                h.add(dict(role="tool", tool_call_id=f"{name}{i}", content=content))
+            h.fit()
+        self.assertLess(h.estimate(), h.context - h.max_tokens)
+        self.assertEqual([h.messages[1]["content"].count(f"kết luận {i} " + "y" * 3_000) for i in range(11)], [1] * 11)
