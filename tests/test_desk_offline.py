@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tests.test_t2_offline import Base, FakeEnv, FINISH, call, err, gw, httpx, ok
+from tests.test_t2_offline import Base, FakeEnv, FINISH, call, err, gw, host_path, httpx, ok, shell_path
 from t2_harness import agent as agent_mod, box, decide, desk, docs, guard
 from t2_harness.gather import gather
 from t2_harness.tools import Outcome
@@ -48,14 +48,14 @@ class FakeWeb:
 
     async def dry_run(self, path, seconds=60):
         rows = [dict(ma=j["ma"], khoa=j["ma"], url=j.get("url"), ok=not self.bad, loi=["thiếu mã"] if self.bad else [])
-                for j in json.loads(Path(path).read_text())]
+                for j in json.loads(host_path(path).read_text())]
         self.bad = False
         return rows
 
     async def send(self, path, seconds=180, known=()):
         self.seconds = seconds
         rows = []
-        for j in json.loads(Path(path).read_text()):
+        for j in json.loads(host_path(path).read_text()):
             row = dict(ma=j["ma"], khoa=j["ma"], trang_thai="DA_GUI", url="/gui", moi=self.reply, ngo=self.doubt, luc=time.time())
             rows.append(row)
             if self.stop and len(rows) == 2:
@@ -180,9 +180,9 @@ class DeskTest(Base):
         self.dest = self.root / "dich that"
         self.dest.mkdir()
         self.out = self.dest / "app/output/kq.txt"
-        self.enterContext(patch.multiple(decide, WORK=str(work), ROOT=str(self.dest),
-                                         STAGE=str(work / "ra"), PLAN=str(work / "viec.json"),
-                                         OPS=str(work / "thao_tac.sh"), time=self.clock))
+        self.enterContext(patch.multiple(decide, WORK=work.as_posix(), ROOT=self.dest.as_posix(),
+                                         STAGE=(work / "ra").as_posix(), PLAN=(work / "viec.json").as_posix(),
+                                         OPS=(work / "thao_tac.sh").as_posix(), time=self.clock))
         self.enterContext(patch.object(desk, "time", self.clock))
         self.reader = decide._read_replies
 
@@ -248,7 +248,7 @@ class DeskTest(Base):
 
     async def test_thu_quyet(self):
         data = self.root / "so lieu.txt"
-        first = ok(calls=[call("write_file", dict(path=str(data), content="số liệu gốc", then_run=""), "w"),
+        first = ok(calls=[call("write_file", dict(path="/tmp/t2-fixture/so lieu.txt", content="số liệu gốc", then_run=""), "w"),
                           call("quyet", dict(du_lieu=[dict(tep=str(data), mo_ta="bảng")], ghi_chu=""), "q")])
         await self.check_flow(first, self.run_code(), CHOT)
         self.assertIn("số liệu gốc", self.requests[1][1]["messages"][1]["content"])
@@ -281,7 +281,7 @@ class DeskTest(Base):
         """Mọi dữ liệu nằm trong máy: không tốn lượt thu nào, v-pro nhận luôn nội dung tệp và biết tệp nào trùng nhau."""
         for name in ("a.csv", "b.csv"):
             (self.root / "de bai").mkdir(exist_ok=True)
-            (self.root / "de bai" / name).write_text("ma,tien\n1,5\n")
+            (self.root / "de bai" / name).write_bytes(b"ma,tien\n1,5\n")
         with patch.object(Web, "start", return_value=None), patch.object(desk, "APP", str(self.root / "de bai")):
             await self.check_flow(self.run_code(), CHOT)
         self.assertEqual(self.models, ["v-pro", "v-pro"])
@@ -527,6 +527,8 @@ class DeskTest(Base):
             self.assertEqual([r["ma"] for r in self.web.sent], sent)
 
     async def test_het_gio_sau_nhac_viec_giao_lai(self):
+        self.clock.track_elapsed = False  # Chỉ dùng thời gian mô phỏng, không tính thời gian Git Bash chạy fixture.
+
         def end():
             self.clock.offset += 540
             raise httpx.ReadTimeout("hết giờ")
@@ -1091,12 +1093,14 @@ class DeskTest(Base):
     async def test_ghi_viec_nham_cho(self):
         """Danh sách gửi nằm nhầm trong vùng tệp kết quả vẫn được gửi, và không bị chép ra máy như một tệp kết quả."""
         jobs = json.dumps([dict(ma="A")])
-        for name in ("ra/viec.json", f"ra{decide.PLAN}"):
-            self.web.sent.clear()
-            code = f"import pathlib\np = pathlib.Path({name!r})\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text({jobs!r})"
-            await self.check_flow(QUYET, self.run_code(extra=code), CHOT)
-            self.assertEqual([r["ma"] for r in self.web.sent], ["A"])
-            self.assertFalse([p for p in self.dest.rglob("viec.json")])
+        plan = shell_path(decide.PLAN)
+        with patch.object(decide, "PLAN", plan):
+            for name in ("ra/viec.json", f"ra{plan}"):
+                self.web.sent.clear()
+                code = f"import pathlib\np = pathlib.Path({name!r})\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text({jobs!r})"
+                await self.check_flow(QUYET, self.run_code(extra=code), CHOT)
+                self.assertEqual([r["ma"] for r in self.web.sent], ["A"])
+                self.assertFalse([p for p in self.dest.rglob("viec.json")])
 
     async def test_gui_do(self):
         self.web.stop = True
@@ -1112,11 +1116,55 @@ class DeskTest(Base):
         self.assertEqual(self.results.count(desk.NOT_YET), 1)
         self.assertIn("A: DA_GUI", self.requests[6][1]["messages"][1]["content"])
 
+    def check_v2_route(self, error, *, prior_turns=0, swift=False):
+        """Cùng một lời gọi quyết thử model khác rồi lượt kế tiếp trở lại v-pro."""
+        attempts = [body for _, body in self.requests]
+        first, fallback = 1 + prior_turns, 1 + prior_turns + gw.MAX_SERVER_ERRORS
+        models = ["v-flash", *(["v-pro"] * (prior_turns + gw.MAX_SERVER_ERRORS))]
+        models += ["v-swift", "v-flash", "v-pro"] if swift else ["v-flash", "v-pro"]
+        self.assertEqual([b["model"] for b in attempts], [f"vnptai-hackathon-2026/{m}" for m in models])
+
+        sent = attempts[first]
+        for request in attempts[first:-1]:
+            for key in ("messages", "tools", "tool_choice", "max_tokens", "stream", "stream_options"):
+                self.assertEqual(request[key], sent[key], key)
+        for request in (*attempts[1:fallback], attempts[-1]):
+            self.assertEqual(request["reasoning_effort"], "low")
+            self.assertGreaterEqual(request["thinking_token_budget"], 1000)
+            self.assertNotIn("chat_template_kwargs", request)
+        for request in attempts[fallback:-1]:
+            self.assertEqual(request["chat_template_kwargs"], {"enable_thinking": True})
+            self.assertNotIn("reasoning_effort", request)
+            self.assertNotIn("thinking_token_budget", request)
+        self.assertEqual(attempts[-1]["tools"], sent["tools"])
+        self.assertIn("Tệp đã sinh:", attempts[-1]["messages"][-1]["content"])
+
+        routed = [s["extra"] for s in self.steps if s["extra"].get("fallback_from")]
+        self.assertEqual(len(routed), 1)
+        self.assertEqual((routed[0]["phase"], routed[0]["fallback_from"], routed[0]["thinking"]),
+                         ("quyet", "vnptai-hackathon-2026/v-pro", "on"))
+        self.assertEqual(routed[0]["retries"], [error] * (gw.MAX_SERVER_ERRORS + int(swift)))
+        self.assertEqual(self.out.read_text(), "đúng")
+        return attempts[fallback]
+
+    async def check_new_v_pro_decision(self):
+        self.requests.clear()
+        self.timeouts.clear()
+        await self.check_flow(QUYET, self.run_code(name="moi.txt"), CHOT, instruction="/app/output/moi.txt")
+        requests = [body for _, body in self.requests]
+        self.assertEqual([b["model"] for b in requests],
+                         ["vnptai-hackathon-2026/v-flash", "vnptai-hackathon-2026/v-pro", "vnptai-hackathon-2026/v-pro"])
+        self.assertEqual(requests[1]["reasoning_effort"], "low")
+        self.assertGreaterEqual(requests[1]["thinking_token_budget"], 1000)
+        self.assertNotIn("chat_template_kwargs", requests[1])
+        self.assertNotIn("fallback_from", self.steps[1]["extra"])
+        self.assertEqual((self.out.parent / "moi.txt").read_text(), "đúng")
+
     async def test_loi_5xx(self):
-        await self.check_flow(QUYET, *[err(503)] * gw.MAX_SERVER_ERRORS, self.run_code(), CHOT)
-        self.assertEqual(self.models[1:-2], ["v-pro"] * gw.MAX_SERVER_ERRORS)
-        self.assertEqual(self.models[-2:], ["v-flash"] * 2)
-        self.assertEqual(self.requests[1][1]["tools"], self.requests[-2][1]["tools"])
+        with patch.dict("os.environ", {"VNPTAI_MODELS": "vnptai-hackathon-2026/v-swift"}):
+            await self.check_flow(QUYET, *[err(503)] * (gw.MAX_SERVER_ERRORS + 1), self.run_code(), CHOT)
+            self.check_v2_route("503", swift=True)
+            await self.check_new_v_pro_decision()
 
     async def test_pro_het_gio(self):
         def slow():
@@ -1124,21 +1172,26 @@ class DeskTest(Base):
             raise httpx.ReadTimeout("chậm")
 
         await self.check_flow(QUYET, *[slow] * gw.MAX_SERVER_ERRORS, self.run_code(), CHOT, time_budget=300)
-        self.assertEqual(self.models, ["v-flash", *["v-pro"] * gw.MAX_SERVER_ERRORS, "v-flash", "v-flash"])
-        self.assertTrue(self.out.exists())
+        self.check_v2_route("APITimeoutError")
+        self.assertEqual(self.timeouts[1:1 + gw.MAX_SERVER_ERRORS], [30, 30, 40, 40, 40])
+        await self.check_new_v_pro_decision()
 
     async def test_giao_lai_chuong_trinh_do(self):
-        """v-pro chạy hỏng rồi treo: v-flash nhận chương trình dở kèm lỗi thay vì làm lại từ đầu."""
+        """v-pro chạy hỏng rồi treo: v-flash nhận chương trình dở kèm lỗi ngay trong phiên quyết."""
         def slow():
             self.clock.offset += self.timeouts[-1]
             raise httpx.ReadTimeout("chậm")
 
-        await self.check_flow(QUYET, ask("chay", ma_python="raise ValueError('lỗi riêng')"), *[slow] * gw.MAX_SERVER_ERRORS,
+        code = "raise ValueError('lỗi riêng')"
+        await self.check_flow(QUYET, ask("chay", ma_python=code), *[slow] * gw.MAX_SERVER_ERRORS,
                               self.run_code(), CHOT, time_budget=300)
-        self.assertEqual(self.models[-2:], ["v-flash"] * 2)
-        given = self.requests[-2][1]["messages"][1]["content"]
-        self.assertIn("Phiên trước dừng trước khi chốt", given)
-        self.assertIn("ValueError: lỗi riêng", given)
+        recovered = self.check_v2_route("APITimeoutError", prior_turns=1)
+        previous, result = recovered["messages"][-2:]
+        self.assertEqual(previous["role"], "assistant")
+        self.assertEqual(json.loads(previous["tool_calls"][0]["function"]["arguments"])["ma_python"], code)
+        self.assertEqual(result["tool_call_id"], previous["tool_calls"][0]["id"])
+        self.assertIn("ValueError: lỗi riêng", result["content"])
+        await self.check_new_v_pro_decision()
 
     async def test_it_gio(self):
         await self.check_flow(QUYET, self.run_code(), CHOT, time_budget=110)

@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
+import time
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
@@ -47,10 +51,12 @@ class Trace:
         step = self.add(
             "agent", reply.content, model_name=reply.model, llm_call_count=1,
             metrics={"prompt_tokens": reply.prompt_tokens, "completion_tokens": reply.completion_tokens},
-            extra={"usage": reply.usage, "response_id": reply.response_id, "finish_reason": reply.finish_reason, "thinking": thinking,
+            extra={"usage": reply.usage, "response_id": reply.response_id, "finish_reason": reply.finish_reason, "thinking": reply.thinking or thinking,
                    "seconds": reply.seconds, "waited": reply.waited, "retries": reply.retries})
         if reply.cached_tokens is not None:
             step["metrics"]["cached_tokens"] = reply.cached_tokens
+        if reply.fallback_from is not None:
+            step["extra"]["fallback_from"] = reply.fallback_from
         if reply.tool_calls:
             step["tool_calls"] = [{"tool_call_id": c["id"], "function_name": c["name"],
                                    "arguments": _arguments(c["arguments"])} for c in reply.tool_calls]
@@ -73,14 +79,65 @@ class Trace:
             "extra": {"stopped_reason": self.stopped_reason}}, ensure_ascii=False, indent=1)
         body = self.redact(body)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(body, encoding="utf-8", errors="replace")
-        os.replace(tmp, self.path)
+        tmp = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", errors="replace", dir=self.path.parent,
+                                    prefix=f".{self.path.name}.", suffix=".tmp", delete=False) as output:
+                tmp = Path(output.name)
+                output.write(body)
+            for attempt in range(8):
+                try:
+                    os.replace(tmp, self.path)
+                except PermissionError:
+                    if attempt < 7:
+                        time.sleep(0.03 * (attempt + 1))
+                else:
+                    return
+            # Windows đôi khi giữ tệp đích mở theo cách cho ghi nhưng không cho thay tên.
+            _write_in_place(self.path, body.encode("utf-8", "replace"))
+        except PermissionError:
+            pass  # Không làm hỏng cả lượt khi tệp nhật ký đang bị giữ.
+        finally:
+            if tmp is not None:
+                with suppress(FileNotFoundError, PermissionError):
+                    tmp.unlink()
 
     def redact(self, text: str) -> str:
         for secret in self._secrets:
             text = text.replace(secret, "[redacted]")
         return _CREDENTIAL.sub("[redacted]", _IMAGE.sub("[ảnh]", text))
+
+
+def _write_in_place(path: Path, body: bytes) -> None:
+    """Cập nhật khi đích bị khóa đổi tên, giữ nội dung cũ nếu ghi lỗi."""
+    created = False
+    try:
+        stream = path.open("r+b", buffering=0)
+    except FileNotFoundError:
+        stream = path.open("x+b", buffering=0)
+        created = True
+    try:
+        with stream:
+            previous = stream.read()
+            stream.seek(0)
+            try:
+                if stream.write(body) != len(body):
+                    raise OSError(errno.EIO, "short trajectory write")
+                stream.truncate()
+            except OSError as exc:
+                if not created:
+                    try:
+                        stream.seek(0)
+                        if stream.write(previous) != len(previous):
+                            raise OSError(errno.EIO, "short trajectory restore")
+                        stream.truncate()
+                    except OSError as rollback:
+                        raise OSError(f"Cannot restore {path}: {rollback}") from exc
+                raise
+    except OSError:
+        if created:
+            path.unlink(missing_ok=True)
+        raise
 
 
 def _arguments(raw: str) -> dict[str, Any]:

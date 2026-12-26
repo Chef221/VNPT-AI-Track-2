@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -83,6 +84,36 @@ REAL_SLEEP, LIMIT = asyncio.sleep, asyncio.timeout
 FINISH = ok(calls=[call("finish", {"summary": "xong"}, "f")])
 
 
+def shell_path(path):
+    """Absolute Git Bash path on Windows, native absolute path on POSIX."""
+    path = Path(path).absolute()
+    posix = path.as_posix()
+    if os.name == "nt":
+        return f"/{path.drive[0].lower()}{posix[len(path.drive):]}"
+    return posix
+
+
+def host_path(path):
+    """Resolve a Git Bash drive path for native Python file operations."""
+    path = os.fspath(path)
+    if os.name == "nt" and re.match(r"^/[a-zA-Z]/", path):
+        path = f"{path[1]}:{path[2:]}"
+    return Path(path)
+
+
+def run_fixture_shell(command, **kwargs):
+    """Run fixture shell text without Windows command-line quoting and length limits."""
+    if os.name != "nt":
+        return subprocess.run(["bash", "-c", command], **kwargs)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", suffix=".sh", delete=False) as script:
+        path = Path(script.name)
+        script.write(command)
+    try:
+        return subprocess.run(["bash", shell_path(path)], **kwargs)
+    finally:
+        path.unlink()
+
+
 class FakeEnv:
     """Đủ hai hàm mà harness dùng. Lệnh do chính test viết, chạy trong thư mục tạm."""
 
@@ -90,13 +121,15 @@ class FakeEnv:
         self.root = root
 
     async def exec(self, command, timeout_sec=None, **_):
-        command = command.replace("/app", str(self.root / "app")).replace("/tmp/.X11-unix", str(self.root / "X11"))
-        done = await asyncio.to_thread(subprocess.run, ["bash", "-c", command], capture_output=True,
+        command = re.sub(r"(?<![\w./:-])/app\b", lambda _: (self.root / "app").as_posix(), command)
+        command = command.replace("/tmp/.X11-unix", (self.root / "X11").as_posix())
+        command = command.replace("/tmp/t2-fixture/", self.root.as_posix() + "/")
+        done = await asyncio.to_thread(run_fixture_shell, command, capture_output=True,
                                        timeout=timeout_sec, cwd=self.root)
         return SimpleNamespace(stdout=done.stdout.decode(errors="replace"), stderr="", return_code=done.returncode)
 
     async def download_file(self, source, target):
-        shutil.copy(source, target)
+        shutil.copy(host_path(source), target)
 
 
 class Clock:
@@ -105,13 +138,15 @@ class Clock:
     def __init__(self, start=1_800_000_030.0):  # giây thứ 30 của một phút
         self.offset = 0.0
         self.start, self.real = start, time.monotonic()
+        self.track_elapsed = True
         self.sleeps = []
 
     def time(self):
         return self.start + self.monotonic() - self.real
 
     def monotonic(self):
-        return REAL_MONOTONIC() + self.offset
+        now = REAL_MONOTONIC() if self.track_elapsed else self.real
+        return now + self.offset
 
     async def sleep(self, seconds):
         self.sleeps.append(seconds)
@@ -131,7 +166,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
         fake_asyncio = SimpleNamespace(sleep=self.clock.sleep)
         for target, name, value in ((gw, "time", fake_time), (gw, "asyncio", fake_asyncio),
-                                    (agent_mod, "time", fake_time), (box_mod, "OUT_DIR", str(self.root / "out"))):
+                                    (agent_mod, "time", fake_time), (box_mod, "OUT_DIR", (self.root / "out").as_posix())):
             patch = mock.patch.object(target, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -223,13 +258,30 @@ class GatewayTest(Base):
         self.assertLess(second - first, 10)
 
     async def test_429_chan_ca_luot_khac_va_doi_model_khong_ne(self):
-        await self.chat(self.gateway([err(429), ok("a")]))
-        flash = self.gateway([err(429), ok("a")])
-        pro = self.gateway([ok("b")], model="vnptai-hackathon-2026/v-pro")
-        self.assertIs(flash.pacer, pro.pacer)
-        flash.pacer.block(self.clock.time())
-        reply = await self.chat(pro)
-        self.assertGreater(reply.waited, 0)
+        rejected = self.gateway([err(429, {"retry-after": "7"})])
+        flash = self.gateway([ok("flash")])
+        pro = self.gateway([ok("pro")], model="vnptai-hackathon-2026/v-pro")
+        self.addAsyncCleanup(rejected.close)
+        self.addAsyncCleanup(flash.close)
+        self.addAsyncCleanup(pro.close)
+
+        with self.assertRaises(openai.RateLimitError):
+            await self.chat(rejected, seconds=3)
+        blocked_until = rejected.pacer.blocked_until
+        self.assertIs(flash.pacer, rejected.pacer)
+        self.assertIs(flash.sibling("v-pro").pacer, pro.pacer)
+        self.assertIsNot(flash.pacer, pro.pacer)
+        self.assertEqual(pro.pacer.blocked_until, 0)
+
+        pro_reply = await self.chat(pro)
+        self.assertEqual((pro_reply.content, pro_reply.waited, pro_reply.fallback_from), ("pro", 0, None))
+        flash_reply = await self.chat(flash)
+        self.assertGreater(flash_reply.waited, 0)
+        self.assertEqual((flash_reply.content, flash_reply.fallback_from), ("flash", None))
+        self.assertEqual([b["model"] for _, b in self.requests],
+                         ["vnptai-hackathon-2026/v-flash", "vnptai-hackathon-2026/v-pro", "vnptai-hackathon-2026/v-flash"])
+        self.assertLess(self.requests[1][0], blocked_until)
+        self.assertGreaterEqual(self.requests[2][0], blocked_until)
 
     async def test_429_keo_dai_nem_dung_loai_loi(self):
         with self.assertRaises(openai.RateLimitError):
@@ -422,8 +474,9 @@ class AgentTest(Base):
 
     async def test_tron_luot(self):
         out = self.root / "kq.txt"
+        target = shlex.quote(out.as_posix())
         trace, context = await self.play([
-            ok("Xem trước", [call("run", {"command": f"printf 'Kết quả' > {out}; cat {out}"}, "a"),
+            ok("Xem trước", [call("run", {"command": f"printf 'Kết quả' > {target}; cat {target}"}, "a"),
                              call("run", {"command": "echo hai"}, "b")]), FINISH])
         self.assertEqual(trace["extra"]["stopped_reason"], "finish")
         self.assertEqual(out.read_text(), "Kết quả")
@@ -517,7 +570,7 @@ class AgentTest(Base):
         content = trace["steps"][2]["observation"]["results"][0]["content"]
         self.assertLess(len(content), 17_000)
         self.assertIn("20000", content)
-        saved = re.search(re.escape(str(self.root / "out")) + r"/\d+\.txt", content)[0]
+        saved = re.search(re.escape(box_mod.OUT_DIR) + r"/\d+\.txt", content)[0]
         self.assertEqual(Path(saved).read_text().count("\n"), 20000)
 
     async def test_nhieu_lenh_cung_luc_thi_chia_phan_in_ra(self):
@@ -533,7 +586,7 @@ class AgentTest(Base):
         getent = self.root / "getent"  # không hỏi DNS thật
         getent.write_text('#!/bin/sh\n[ "$2" = noi-bo ] || exit 2\n')
         getent.chmod(0o755)
-        self.enterContext(mock.patch.dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}"))
+        self.enterContext(mock.patch.dict(os.environ, PATH=os.pathsep.join([str(self.root), os.environ["PATH"]])))
 
         async def run(cmd, screen=agent_mod.Screen(box, {"token": "/app/.token"})):
             return (await execute(box, "run", json.dumps({"command": cmd}), 60, screen=screen)).text
@@ -571,8 +624,9 @@ class AgentTest(Base):
     async def test_write_file_ghi_nguyen_van_va_chay_luon(self):
         path, text = self.root / "moi" / "a.py", "print('ổn \\n \"$HOME\" `x`')\n" + "# đệm\n" * 20_000
         trace, _ = await self.play([
-            ok(calls=[call("write_file", {"path": str(path), "content": text, "then_run": f"python3 {path}"}, "a"),
-                      call("write_file", {"path": str(self.root / "rong.txt"), "content": ""}, "b"),
+            ok(calls=[call("write_file", {"path": "/tmp/t2-fixture/moi/a.py", "content": text,
+                                         "then_run": "python3 /tmp/t2-fixture/moi/a.py"}, "a"),
+                      call("write_file", {"path": "/tmp/t2-fixture/rong.txt", "content": ""}, "b"),
                       call("write_file", {"path": "tuong/doi.txt", "content": "x"}, "c")]), FINISH])
         self.assertEqual(path.read_text(encoding="utf-8"), text)
         self.assertEqual((self.root / "rong.txt").read_text(), "")
@@ -614,7 +668,7 @@ class AgentTest(Base):
 class LongOutputTest(unittest.IsolatedAsyncioTestCase):
     async def test_doc_lai_ket_qua_da_luu_thi_duoc_doan_ke(self):
         """In lại tệp giữ kết quả dài thì đi tiếp phần giữa chưa hiện, hết thì quay lại từ đầu. Lệnh khác vẫn cho đầu và cuối."""
-        with tempfile.TemporaryDirectory() as folder, mock.patch.object(box_mod, "OUT_DIR", f"{folder}/.t2"):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(box_mod, "OUT_DIR", (Path(folder) / ".t2").as_posix()):
             box = box_mod.Box(FakeEnv(Path(folder)))
             command, text = "seq 1000 1999", "".join(f"{i}\n" for i in range(1000, 2000))  # 5.000 byte
             first = await box.run(command, 5, 2_000)

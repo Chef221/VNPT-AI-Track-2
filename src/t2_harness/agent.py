@@ -22,7 +22,7 @@ except ImportError:
     import httpx
 
 from .box import MAX_INLINE, MIN_INLINE, Box
-from .gateway import NO_CHOICES, Gateway, Reply
+from .gateway import NO_CHOICES, SAFE_CONTINUATION, Gateway, Reply, bad_request_reason
 from .desk import COLLECT_PROMPT, SCREEN_WEB, WEB_PROMPT, Desk
 from .desk import WRAP_UP as COLLECT_WRAP_UP
 from .history import History, assistant_message
@@ -89,6 +89,14 @@ THINK = 600  # token suy luận mỗi lượt của model xem màn hình: tắt 
 SKIPPED = "Chưa chạy, vì lệnh đứng trước trong cùng phản hồi bị lỗi."
 
 
+def _drop_rejected_turn(history: History, accepted: list[dict[str, Any]], instruction: str) -> None:
+    # _fold có thể đã gộp các lượt, nên dùng bản chụp của lời gọi đã được nhận.
+    history.messages[:] = accepted or [history.messages[0], {"role": "user", "content": instruction}]
+    for i, message in enumerate(history.messages):
+        if isinstance(parts := message.get("content"), list):
+            history.messages[i] = {**message, "content": "\n".join(p["text"] for p in parts if p["type"] == "text")}
+
+
 class T2Agent(BaseAgent):
     MODEL_CONNECTION = Terminus2.MODEL_CONNECTION
     capabilities = AgentCapabilities(base_url=True, atif=True)
@@ -139,37 +147,42 @@ class T2Agent(BaseAgent):
         except Exception:
             screen = None
         gateway, key = self._connect()
-        if screen:
-            gateway = gateway.sibling(self.screen_model)
-            deadline += 20  # không có bước ghi vớt sau hạn như các đề khác, mà đề màn hình hay hết giờ khi chỉ còn vài lần bấm
-            screen.keep_dir = Path(self.logs_dir) / "anh" if self.keep_images else None
-        web = await Web.start(box, instruction, skip={urlsplit(screen.channel.get("goc", "")).netloc} if screen else ())
-        thinking = "low" if screen else self.thinking
-        trace = Trace(Path(self.logs_dir) / "trajectory.json", secret=key, context=context, agent={
-            "name": self.name(), "version": self.version(), "model_name": gateway.model, "tool_definitions": [],
-            "extra": {"thinking": thinking, "max_tokens": self.max_tokens, "time_budget": self.time_budget,
-                      "flow": "man_hinh" if screen else self.flow}})
-        desk = Desk(box, web, gateway, trace, instruction, deadline, decides=not screen and self.flow == "quyet",
-                    reasons=bool(screen), blocks=screen and screen.blocks)
-        desk.machine = "\n".join(line for line in self.machine.splitlines() if line.startswith(("Lệnh có sẵn", "Gói Python")))
-        if screen:
-            screen.look = desk.look
-            desk.shots = screen.shots
-        # Model thu dữ liệu không tự xem ảnh: phiên quyết không thấy được ảnh nó xem, còn doc_tai_lieu thì chép ra chữ cho cả hai.
-        own = [t for t in TOOLS if not (desk.decides and t["function"]["name"] == "view_image")]
-        trace.agent["tool_definitions"] = tools = [*(SCREEN_TOOLS if screen else own), *desk.tools]
+        trace = None
         try:
+            if screen:
+                gateway = gateway.sibling(self.screen_model)
+                deadline += 20  # không có bước ghi vớt sau hạn như các đề khác, mà đề màn hình hay hết giờ khi chỉ còn vài lần bấm
+                screen.keep_dir = Path(self.logs_dir) / "anh" if self.keep_images else None
+            web = await Web.start(box, instruction, skip={urlsplit(screen.channel.get("goc", "")).netloc} if screen else ())
+            thinking = "low" if screen else self.thinking
+            trace = Trace(Path(self.logs_dir) / "trajectory.json", secret=key, context=context, agent={
+                "name": self.name(), "version": self.version(), "model_name": gateway.model, "tool_definitions": [],
+                "extra": {"thinking": thinking, "max_tokens": self.max_tokens, "time_budget": self.time_budget,
+                          "flow": "man_hinh" if screen else self.flow}})
+            desk = Desk(box, web, gateway, trace, instruction, deadline, decides=not screen and self.flow == "quyet",
+                        reasons=bool(screen), blocks=screen and screen.blocks)
+            desk.machine = "\n".join(line for line in self.machine.splitlines() if line.startswith(("Lệnh có sẵn", "Gói Python")))
+            if screen:
+                screen.look = desk.look
+                desk.shots = screen.shots
+            # Model thu dữ liệu không tự xem ảnh: phiên quyết không thấy được ảnh nó xem, còn doc_tai_lieu thì chép ra chữ cho cả hai.
+            own = [t for t in TOOLS if not (desk.decides and t["function"]["name"] == "view_image")]
+            trace.agent["tool_definitions"] = tools = [*(SCREEN_TOOLS if screen else own), *desk.tools]
             trace.stopped_reason = await self._loop(instruction, box, gateway, trace, deadline, screen, desk, tools)
             try:  # bộ chấm cắt ở 600 giây, còn dư 40 giây sau hạn của harness
                 await asyncio.wait_for(desk.salvage(), timeout=max(25, deadline + 25 - time.monotonic()))
             except Exception:
                 pass
         except BaseException as exc:
-            trace.stopped_reason = trace.stopped_reason or f"error:{type(exc).__name__}"
+            if trace is not None:
+                trace.stopped_reason = trace.stopped_reason or f"error:{type(exc).__name__}"
             raise
         finally:
-            trace.save()
-            await gateway.close()
+            try:
+                if trace is not None:
+                    trace.save()
+            finally:
+                await gateway.close()
 
     async def _loop(self, instruction: str, box: Box, gateway: Gateway, trace: Trace, deadline: float,
                     screen: Screen | None, desk: Desk, tools: list[dict[str, Any]]) -> str:
@@ -206,10 +219,12 @@ class T2Agent(BaseAgent):
                 return "finish"
             tell("Harness đã gọi `quyet` với mọi tệp trong /app. Kết quả:\n" + got.text)
 
+        has_initial_data = first != instruction or screen is not None or len(history.messages) > 2
         level, think = "low" if screen else self.thinking, THINK if screen else None
         thinking = level
         # Gateway hỏng mà chưa có kết quả nào thì ném lỗi hạ tầng để đề được chạy lại, có kết quả rồi thì dừng êm.
         warned, answered, tool_choice, turns = False, desk.done, "auto", 0
+        accepted: list[dict[str, Any]] = []
         starts = deque(maxlen=6)  # Sáu mốc đầu vòng cho năm khoảng thời gian.
         for turn in range(self.max_steps):
             available = opening_tools if turn < 2 else tools
@@ -230,11 +245,18 @@ class T2Agent(BaseAgent):
             try:
                 try:
                     reply = await gateway.chat(history.messages, available, max_tokens=history.room(), **options)
-                except BadRequestError:
-                    # Thường là vượt ngữ cảnh vì ước lượng thiếu. Rút gọn mạnh rồi thử đúng một lần.
-                    if not history.squeeze():
-                        raise
-                    compacted = True
+                except BadRequestError as exc:
+                    reason = bad_request_reason(exc)
+                    if reason == "content":
+                        if not accepted and not has_initial_data:
+                            raise  # Không có dữ liệu bổ sung để bỏ mà vẫn giữ được yêu cầu ban đầu.
+                        _drop_rejected_turn(history, accepted, instruction)
+                        tell(SAFE_CONTINUATION)
+                    else:
+                        # Thường là vượt ngữ cảnh vì ước lượng thiếu. Rút gọn mạnh rồi thử đúng một lần.
+                        if reason != "context" or not history.squeeze():
+                            raise
+                        compacted = True
                     reply = await gateway.chat(history.messages, available, max_tokens=history.room(), **options)
             except TimeoutError:
                 return "time_budget"
@@ -251,6 +273,7 @@ class T2Agent(BaseAgent):
                     raise APIConnectionError(message=NO_CHOICES, request=request) from exc
                 raise
             answered = True
+            accepted = [message.copy() for message in history.messages]
             history.calibrate(reply.prompt_tokens)
             step = trace.add_reply(reply, thinking)
             if compacted:

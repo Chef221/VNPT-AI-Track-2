@@ -10,6 +10,7 @@ import os
 import select
 import sys
 from contextlib import redirect_stdout
+from dataclasses import replace
 import subprocess
 import symtable
 import tempfile
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import parse_qs
 
+from tests.test_t2_offline import host_path, run_fixture_shell, shell_path
 from t2_harness import box, decide, docs, gather, screen, web
 
 HTML = """<title>Đơn</title><nav><a href="/list">Danh sách</a>
@@ -593,7 +595,7 @@ class Offline(unittest.TestCase):
                 return SimpleNamespace(ok=True,output='')
 
             async def run(self, command, timeout=60, inline=0):
-                done = subprocess.run(command,shell=True,capture_output=True,text=True,timeout=timeout)
+                done = run_fixture_shell(command,capture_output=True,text=True,timeout=timeout)
                 return SimpleNamespace(ok=not done.returncode,output=done.stdout+done.stderr)
 
         async def flow():
@@ -605,7 +607,7 @@ class Offline(unittest.TestCase):
             await cau.mark([dict(khoa=sent['khoa'],ngo='tủ ngưng')])
             again = (await cau.send(str(plan)))[0]
             return sent, again, await cau.ledger()
-        with patch.object(box,'OUT_DIR',str(self.root/'cau')):
+        with patch.object(box,'OUT_DIR',(self.root/'cau').as_posix()):
             sent, again, ledger = asyncio.run(flow())
         self.assertEqual((sent['trang_thai'],again['trang_thai'],again['ngo']),('DA_GUI','TRUNG','tủ ngưng'))
         self.assertEqual((len(ledger),ledger[0]['ngo'],len(self.http.posts)),(1,'tủ ngưng',1))
@@ -742,18 +744,30 @@ class Offline(unittest.TestCase):
     def test_harness(self):
         class Env:
             async def exec(_,command,**kw):
-                return subprocess.run(['bash','-c',command],capture_output=True,text=True,timeout=8)
+                env = dict(os.environ, MSYS2_ARG_CONV_EXCL="*")
+                if os.name == "nt":
+                    # Python native hiểu danh sách PYTHONPATH với dấu chấm phẩy.
+                    env["MSYS2_ENV_CONV_EXCL"] = "PYTHONPATH"
+                    command = command.replace('${PYTHONPATH:+:$PYTHONPATH}', '${PYTHONPATH:+;$PYTHONPATH}')
+                return run_fixture_shell(command,capture_output=True,text=True,timeout=8,env=env)
         class LocalBox(box.Box):
             async def run(local,command,timeout,inline=box.MAX_INLINE):
-                if self.servers and command.startswith('python3 '+str(self.root)):
-                    argv = shlex.split(command)[1:]
-                    with patch.object(sys,'argv',argv), redirect_stdout(io.StringIO()) as out:
+                argv = shlex.split(command)
+                if self.servers and len(argv) >= 2 and argv[0] == 'python3' and Path(argv[1]) == self.root/'lib'/'web.py':
+                    script_args = argv[1:]
+                    code = 0
+                    with patch.object(sys, 'argv', script_args), redirect_stdout(io.StringIO()) as out:
                         try:
-                            runpy.run_path(argv[0],run_name='__main__')
+                            runpy.run_path(script_args[0], run_name='__main__')
                         except SystemExit as exc:
-                            return box.Result(exc.code,out.getvalue())
-                        return box.Result(0,out.getvalue())
-                return await super().run(command,timeout,inline)
+                            code = exc.code
+                    result = box.Result(code, out.getvalue())
+                else:
+                    result = await super().run(command, timeout, inline)
+                # Đổi đường dẫn được Python native in ra sang đường dẫn do container trả về.
+                output = "\n".join(f"JSON: {shell_path(line[6:])}" if line.startswith("JSON: ") else line
+                                   for line in result.output.split("\n"))
+                return replace(result, output=output)
 
         self.assertEqual(web.find_targets('http://a/v1/screenshot http://a/x (https://b/x). phiên /app/.abc.'),
                          (['https://b/x'],'/app/.abc',{}))
@@ -764,14 +778,19 @@ class Offline(unittest.TestCase):
             self.assertEqual([u for u,_ in self.http.visits],['/','/list'])
             result = await w.view(['/json','/'])
             self.assertTrue(result.ok,result.text)
-            self.assertEqual(len(json.loads(Path(result.saved).read_text())),2)
+            self.assertTrue(result.saved.startswith(shell_path(self.root) + '/'), result.text)
+            saved = host_path(result.saved)
+            self.assertEqual(saved.parent, self.root/'web')
+            pages = json.loads(saved.read_text())
+            self.assertEqual([page['url'] for page in pages], [self.url + '/json', self.url + '/'])
             self.assertNotIn('đính kèm',result.text)  # không có tệp nào thì không nhắc
-            self.assertTrue((await b.run("python3 -B -c 'import web'",5)).ok)
+            imported = await b.run("python3 -B -c 'import web'",5)
+            self.assertTrue(imported.ok, imported.output)
             path = self.root/'jobs.json'
             path.write_text(json.dumps([self.direct]))
             self.assertTrue((await w.dry_run(path))[0]['ok'])
             sent = await w.send(path)
             self.assertEqual(sent[0]['trang_thai'],'DA_GUI')
             self.assertEqual(await w.ledger(),sent)
-        with patch.object(box,'OUT_DIR',str(self.root)):
+        with patch.object(box,'OUT_DIR',self.root.as_posix()):
             asyncio.run(run())

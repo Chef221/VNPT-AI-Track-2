@@ -128,11 +128,11 @@ class TaiLieuTest(Nen):
 
 
 class GomTest(Nen):
-    def gom(self, *paths, tran=60_000, tai_lieu=(), goc=""):
+    def gom(self, *paths, tran=60_000, tai_lieu=(), goc="", cwd=None):
         script, job = self.root / "ma" / "gom.py", self.root / "ma" / "gom.json"
         script.write_text(gather._GATHER)
         job.write_text(json.dumps(dict(tai_lieu=list(tai_lieu), du_lieu=[dict(tep=str(p), mo_ta="") for p in paths], tran=tran, goc=goc)))
-        done = subprocess.run([os.environ.get("PY", "python3"), script, job], capture_output=True, timeout=60)
+        done = subprocess.run([os.environ.get("PY", "python3"), script, job], capture_output=True, timeout=60, cwd=cwd)
         self.assertEqual(done.returncode, 0, done.stderr.decode()[-2000:])
         text = done.stdout.decode()
         self.assertLessEqual(len(text), tran)
@@ -159,10 +159,12 @@ class GomTest(Nen):
         """Nhiều tệp, ít chỗ: quy định được ưu tiên, tệp nào không đủ chỗ phải được nêu tên."""
         rule = self.ghi("quy_dinh.txt", "Điều 1. Nội dung phải theo.\n" * 100)
         paths = [self.ghi(f"t{i:02}.txt", f"tệp {i} " + "chữ dài dòng " * 300) for i in range(40)]
+        # Dùng tên tương đối cố định để trần chữ không phụ thuộc độ dài đường dẫn máy thử.
+        names = [Path(path).name for path in paths]
         for room, want in ((9000, False), (6500, True)):
-            text = self.gom(*paths, tran=room, tai_lieu=[rule])
+            text = self.gom(*names, tran=room, tai_lieu=[Path(rule).name], cwd=self.root / "de")
             self.assertGreaterEqual(text.count("Điều 1."), 90 if room == 9000 else 60)
-            self.assertEqual([p for p in paths if p not in text], [])
+            self.assertEqual([name for name in names if name not in text], [])
             self.assertEqual("HẾT CHỖ, CHƯA GOM" in text, want)
         self.co(self.gom(self.ghi("co.txt", "abc"), str(self.root / "mat.txt")), "KHÔNG CÓ TỆP NÀY", "abc")
 

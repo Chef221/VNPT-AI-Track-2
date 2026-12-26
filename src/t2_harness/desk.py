@@ -141,6 +141,8 @@ class Desk:
         self.fetched: dict[str, str] = {}  # tệp web_tai đã tải và mô tả
         self.attached: set[str] = set()  # địa chỉ tệp đính kèm đã tải
         self.copies: dict[tuple[str, int], str] = {}  # bản chép từng trang ảnh, đọc lại tệp thì không gửi ảnh lần nữa
+        self.gap_pages: dict[str, dict[str, set[int]]] = {}  # tệp -> trang hoãn (off) và trang lỗi (lost)
+        self.done_pages: dict[str, set[int]] = {}  # tệp -> trang đã chép
         self.gaps: dict[str, str] = {}  # nguồn dữ liệu harness biết là chưa lấy đủ, kèm lý do
         self.owed: list[dict[str, Any]] = []  # việc trong kế hoạch đã chốt mà ứng dụng chưa nhận
         self.did: list[str] = []  # lệnh đổi trạng thái máy đã chạy
@@ -179,33 +181,83 @@ class Desk:
             paths = paths[:400]
         if paths:
             # Chờ hạn mức có thể ăn hết hạn đọc: trang đã chép được giữ, lần sau chỉ gửi trang còn thiếu.
-            read = None
+            tries: list[docs.Reading] = []
+            best = None
             for _ in range(3):
                 again = await docs.read(self.box, self.reader, paths, "", min(self.deadline, time.monotonic() + 100), self._log,
                                         max_images=AUTO_IMAGES, seen=self.copies, task=self.instruction)
-                read = again if read is None or again.saved else read  # lần sau hỏng hẳn thì giữ bản đã có
-                if read.saved and not read.missing or self._left() < 330:
+                if again.seen:
+                    self._note_docs(paths, again, keep_text=False)
+                    tries.append(again)
+                if best is None or again.done or again.seen and not best.seen:
+                    best = again
+                if again.seen and not again.missing or self._left() < 330:
                     break
-            if read.saved:
-                self.unread = bool(read.unread or read.missing)
-                self._note_docs(paths, read)
-            parts.append(f"Tài liệu harness đã đọc sẵn, `{'tinh' if self.reasons else 'quyet'}` cũng nhận được, không cần đọc lại: " + read.text)
+            seen = {name for read in tries for name in (*read.done, *read.off, *read.lost)}
+            for path in paths:
+                if path not in seen:
+                    self.gaps.setdefault(path, "harness chưa đọc được trang nào của tệp")
+            self.unread = bool(self.gaps)
+            if best.seen:
+                self.texts.extend(read.saved for read in tries if read is best or any(
+                    set(nums) - set(best.done.get(name, ())) for name, nums in read.done.items()))
+                parts.append(f"Tài liệu harness đã đọc sẵn, `{'tinh' if self.reasons else 'quyet'}` cũng nhận được, không cần đọc lại: " + best.text)
+            else:
+                parts.append("Harness chưa đọc được tài liệu trong /app, tự đọc bằng `doc_tai_lieu`: " + best.text[:300])
         if self.web:
             seen = await self.web.probe()
             parts.append("Trang web harness đã mở sẵn:\n" + seen.text + await self._attachments(seen.links, 12))
         return "\n\n".join(parts)
 
-    def _note_docs(self, paths: list[str], read: docs.Reading, asked: list[str] | None = None) -> None:
-        """Nhận một lần đọc trọn tệp: bản chữ, tệp còn trang chưa đọc, tệp nay đã đủ, tệp đính kèm nằm trong PDF."""
-        self.texts.append(read.saved)
+    def _note_docs(self, paths: list[str], read: docs.Reading, asked: list[str] | None = None,
+                   *, keep_text: bool = True) -> None:
+        """Nhận một lần đọc trọn tệp: bản chữ, các chỗ thiếu và tệp đính kèm."""
+        if keep_text:
+            self.texts.append(read.saved)
         self.fetched.update(dict.fromkeys(read.attached, "Tệp đính kèm nằm trong PDF"))
+        self._reconcile(read)
+        complete = []
         if read.ok and not (read.unread or read.missing):
-            self.known.update(dict.fromkeys([*paths, *(asked or [])], read.saved))
-        for path in list(self.gaps):
-            if path not in read.missing and path not in read.unread and any(path == p or path.startswith(p.rstrip("/") + "/") for p in paths):
-                del self.gaps[path]
-        self.gaps.update(dict.fromkeys(read.missing, "có trang không chép được, xem dòng [THIẾU trong tệp chữ"))
-        self.gaps.update(dict.fromkeys(read.unread, "trang quét hoặc ảnh chưa đọc"))
+            if read.seen:
+                for path in paths:
+                    matching = [name for name in read.done if name == path or name.startswith(path.rstrip("/") + "/")]
+                    if matching and all(name not in self.gaps for name in matching) and path not in self.gaps:
+                        complete.append(path)
+            else:
+                complete = [path for path in paths if path not in self.gaps]
+            self.known.update(dict.fromkeys(complete, read.saved))
+            if len(complete) == len(paths):
+                self.known.update(dict.fromkeys(asked or (), read.saved))
+
+    def _reconcile(self, read: docs.Reading, *, subset: bool = False) -> None:
+        """Cập nhật các trang đã gặp, giữ nguyên trạng thái của các tệp khác."""
+        for name in dict.fromkeys([*read.done, *read.off, *read.lost]):
+            total = read.total.get(name)
+            if total is None:
+                if name not in self.done_pages and (name in read.lost or name in read.off):
+                    self.gaps.setdefault(name, "chưa biết số trang của tệp, coi như cả tệp chưa đọc được")
+                continue
+            have = self.gap_pages.setdefault(name, {"off": set(), "lost": set()})
+            done, lost = set(read.done.get(name, ())), set(read.lost.get(name, ()))
+            finished = self.done_pages.setdefault(name, set())
+            finished.difference_update(lost)
+            finished.update(done)
+            have["lost"].difference_update(done)
+            have["lost"].update(lost)
+            have["off"].update(read.off.get(name, ()))
+            if subset or name in self.gaps:
+                have["off"].update(range(1, total + 1))
+            have["off"].difference_update(finished | have["lost"])
+            if have["off"] or have["lost"]:
+                self.known.pop(name, None)
+                self.gaps[name] = "; ".join(filter(None, (
+                    f"trang quét hoặc ảnh chưa đọc: trang {docs.pages_text(have['off'])}" if have["off"] else "",
+                    f"có trang không chép được, xem dòng [THIẾU trong tệp chữ: trang {docs.pages_text(have['lost'])}" if have["lost"] else "",
+                )))
+            else:
+                del self.gap_pages[name]
+                self.gaps.pop(name, None)
+        self.unread = bool(self.gaps)
 
     def check(self, name: str, raw: str) -> str | None:
         """Lý do từ chối trước khi chạy, hoặc None."""
@@ -322,8 +374,10 @@ class Desk:
             read.text += "\nTệp đính kèm trên web thì đưa thẳng địa chỉ http của nó vào paths."
         if read.saved and not pages and not known:
             self._note_docs(paths, read, asked)
-        elif read.saved and not known:
-            self.texts.append(read.saved)
+        elif read.saved:
+            self._reconcile(read, subset=bool(pages))
+            if not known:
+                self.texts.append(read.saved)
         return Outcome(f"{cannot}\n{read.text}".strip(), ok=read.ok or bool(read.saved), saved=read.saved)
 
     async def _app_files(self) -> list[dict[str, str]]:
@@ -395,9 +449,9 @@ class Desk:
         if self._left() >= PRO_NEEDS:
             # Chừa một phiên v-flash nếu v-pro treo.
             verdict = await self._ask(self.model, self.level, data, 90 if self._left() >= 300 else 70)
-        if verdict is None or verdict.failed and self._left() > 45:
+        if verdict is None or verdict.failed and not verdict.filtered and self._left() > 45:
             verdict = await self._ask("v-flash", "off", data)
-        if verdict.failed and self._left() < 150 and not self.settled:
+        if verdict.failed and not verdict.filtered and self._left() < 150 and not self.settled:
             verdict = await decide_mod.salvage(self.box, self.web, self.last, self.instruction, self.deadline, self.gateway, self.trace) or verdict
         if verdict.did:
             self.did.append(verdict.did)
@@ -502,7 +556,7 @@ class Desk:
             self.draft = ""  # lần gọi sau có dữ kiện khác, không sửa tiếp chương trình này
         else:
             ran = (f"\nChương trình đã chạy được nhưng chưa chốt, chưa ghi gì. Nó in ra:\n{_clip(self.last.shown, 9_000, 'chỉ để đối chiếu')}"
-                   if verdict.failed and self.last.ok and not self.last.fixing else "")
+                   if verdict.failed and not verdict.filtered and self.last.ok and not self.last.fixing else "")
             return Outcome(verdict.text.replace("gọi lại quyet", "gọi lại tinh") + ran, ok=False)
         # Kết luận nằm ở tệp riêng. Phần chương trình in ra chỉ để đối chiếu dữ kiện, và lặp lại chính các tệp vừa sinh.
         found = await self.box.run(f"cat {conclusion}", 5, 16_000)
@@ -524,6 +578,8 @@ class Desk:
             return (await self._read({"paths": paths, "pages": pages}, until, again=True)).text
         verdict = await decide(self.box, self.web, self.gateway.sibling(model), self.trace, self.instruction, data,
                                self.deadline - reserve, level, self.last, self.deadline, read if look else None, self.blocks)
-        if verdict.draft:
+        if verdict.filtered:
+            self.draft = ""
+        elif verdict.draft:
             self.draft, self.kept = verdict.draft, verdict.ok or verdict.sent
         return verdict

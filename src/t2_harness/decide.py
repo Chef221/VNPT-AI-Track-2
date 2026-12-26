@@ -16,8 +16,9 @@ from typing import Any, Awaitable, Callable
 
 from openai import APIError, BadRequestError
 
+from . import box as storage
 from .box import Box
-from .gateway import NO_CHOICES, Gateway
+from .gateway import NO_CHOICES, SAFE_CONTINUATION, Gateway, bad_request_reason
 from .history import History, assistant_message
 from .guard import sends_data, sends_itself, touches_input, writes_output
 from .tools import Outcome, make_tool, unpack_arrays
@@ -138,6 +139,7 @@ class Verdict:
     clear: bool = False      # đã chốt trọn vẹn và trang trả về không có dấu hiệu lỗi
     review: bool = False     # đã chốt nhưng có bước lỗi hoặc câu trả lời đáng ngờ: phải xem lại trạng thái
     broken: str = ""         # bước chép tệp hay chạy lệnh bị lỗi giữa chừng ở lần chốt này
+    filtered: bool = False   # phiên đã bỏ dữ liệu bị chặn, không tự gọi lại với dữ liệu ban đầu
 
 
 @dataclass
@@ -184,9 +186,12 @@ async def decide(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction
     deadline là hạn của phiên, until là hạn của cả đề: bước chép và gửi được dùng tới đó. blocks: phép dò lệnh chạm tới màn hình."""
     last = last if last is not None else _Run()
     verdict = await _session(box, web, gateway, trace, instruction, data, deadline, thinking, last, until or deadline, read, blocks)
-    if verdict.failed and last.settled:  # hỏng giữa lúc xem lại: phần đã chốt vẫn có hiệu lực, chương trình làm nốt đã chạy đạt thì chốt luôn
+    if verdict.failed and last.settled and not verdict.filtered:  # hỏng giữa lúc xem lại: phần đã chốt vẫn có hiệu lực
         verdict = await salvage(box, web, last, instruction, until or deadline, gateway, trace) or last.settled
     verdict.shown = last.shown if verdict.ok else ""
+    if verdict.filtered:
+        verdict.draft = ""
+        return verdict
     if last.code and not verdict.draft:  # cả khi xin thêm dữ liệu hay gửi dở: phiên sau sửa tiếp, không viết lại từ đầu
         verdict.draft = (_draft(last)
                          + ("\nKết quả này còn nguyên ở vùng tạm: đúng rồi thì gọi `chot` ngay, không chạy lại."
@@ -250,11 +255,18 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
     choice = "required" if thinking == "off" else "auto"
     level = thinking
     turn, limit, warned = -1, MAX_CALLS, False
+    accepted: list[dict[str, Any]] = []
+    content_retried = False
+    has_initial_data = bool(data or note)
+
+    def failed(text: str) -> Verdict:
+        return Verdict(text, failed=True, filtered=content_retried)
+
     while (turn := turn + 1) <= limit:
         if turn == limit and not (last.ok or last.settled):  # lượt thêm chỉ để chốt kết quả đã có
             break
         if deadline - time.monotonic() <= 20:
-            return Verdict("Bước quyết hết giờ trước khi chốt. Chưa có gì được ghi hay gửi.", failed=True)
+            return failed("Bước quyết hết giờ trước khi chốt. Chưa có gì được ghi hay gửi.")
         history.fit()
         while history.estimate() > history.context - 8_000 and history.squeeze():
             pass
@@ -263,17 +275,33 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
         think = max(1_000, min(room - 6_000, int(25 * (deadline - time.monotonic()))))
         try:
             reply = await gateway.chat(messages, tools, deadline=deadline, thinking=level, max_tokens=room, tool_choice=choice, think=think)
-        except BadRequestError as exc:  # thường là vượt ngữ cảnh vì ước lượng thiếu
-            if not history.squeeze():
-                return Verdict(f"Bước quyết dừng vì gateway không nhận lời gọi ({str(exc)[:200]}). Chưa có gì được ghi hay gửi.", failed=True)
+        except BadRequestError as exc:
+            reason = bad_request_reason(exc)
+            if reason == "content":
+                if content_retried:
+                    return failed("Bước quyết dừng vì bộ lọc vẫn từ chối lời gọi sau khi bỏ dữ liệu mới.")
+                content_retried = True
+                if not accepted and not has_initial_data:
+                    return failed("Bước quyết dừng vì bộ lọc từ chối yêu cầu ban đầu.")
+                messages[:] = accepted or [messages[0], {"role": "user", "content": instruction}]
+                for i, message in enumerate(messages):
+                    if isinstance(parts := message.get("content"), list):
+                        messages[i] = {**message, "content": "\n".join(p["text"] for p in parts if p["type"] == "text")}
+                messages.append({"role": "user", "content": SAFE_CONTINUATION})
+                trace.add("user", SAFE_CONTINUATION)
+                turn -= 1
+                continue
+            if reason != "context" or not history.squeeze():
+                return failed(f"Bước quyết dừng vì gateway không nhận lời gọi ({str(exc)[:200]}). Chưa có gì được ghi hay gửi.")
             turn -= 1
             continue
         except (APIError, TimeoutError) as exc:
-            return Verdict(f"Bước quyết dừng vì lỗi gọi model ({type(exc).__name__}). Chưa có gì được ghi hay gửi.", failed=True)
+            return failed(f"Bước quyết dừng vì lỗi gọi model ({type(exc).__name__}). Chưa có gì được ghi hay gửi.")
         except RuntimeError as exc:
             if str(exc) != NO_CHOICES:
                 raise
-            return Verdict("Bước quyết dừng vì model không trả lời. Chưa có gì được ghi hay gửi.", failed=True)
+            return failed("Bước quyết dừng vì model không trả lời. Chưa có gì được ghi hay gửi.")
+        accepted = [message.copy() for message in messages]
         history.calibrate(reply.prompt_tokens)
         step = trace.add_reply(reply, level)
         level = "off" if reply.truncated else thinking
@@ -319,6 +347,7 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
                 break
         trace.save()
         if verdict:
+            verdict.filtered = content_retried
             return verdict
         held, left = last.ok or last.settled, int(deadline - time.monotonic())
         if left > 90 and any(c["name"] == "chay" for c in calls):
@@ -329,7 +358,7 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
         if note:
             messages.append({"role": "user", "content": note})
             trace.add("user", note)
-    return Verdict("Bước quyết hết lượt gọi mà chưa chốt. Chưa có gì được ghi hay gửi.", failed=True)
+    return failed("Bước quyết hết lượt gọi mà chưa chốt. Chưa có gì được ghi hay gửi.")
 
 
 async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruction: str, deadline: float,
@@ -457,6 +486,143 @@ def _mark(ops: str) -> str:
     return f"{WORK}/.lenh_{hashlib.sha1(ops.encode()).hexdigest()}"
 
 
+# Chạy trong máy đề, chỉ so mã trong tệp vừa sinh với chuỗi xuất hiện trong tệp nguồn.
+_CODE_LOOKUP = r'''
+import json, os, re, stat, time
+
+code_re = re.compile(r"\b[A-ZĐ][A-ZĐ0-9]*(?:[-_/][A-Z0-9Đ]+)+\b|\b[A-ZĐ]{2,}\d+\b|\b[A-Z]{0,4}[DĐ][A-Z]{1,4}\b")
+fold = lambda code: code.replace("Đ", "D")
+deadline = time.monotonic() + 5
+partial = False
+
+app_output = os.path.normcase(os.path.realpath(os.path.join(ROOT, "app", "output")))
+
+def read(path, limit):
+    global partial
+    try:
+        resolved = os.path.normcase(os.path.realpath(path))
+        if resolved == app_output or resolved.startswith(app_output + os.sep):
+            return b""
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return b""
+        with open(path, "rb") as file:
+            data = file.read(limit)
+            partial = partial or bool(file.read(1))
+            return data
+    except OSError:
+        return b""
+
+def strings(value):
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+    elif isinstance(value, str):
+        yield value
+
+wanted = {}
+budget = 200_000
+for name in OUTPUTS:
+    path = os.path.join(STAGE, "app", "output", name)
+    if len(wanted) >= 80 or budget <= 0 or time.monotonic() >= deadline:
+        break
+    data = read(path, min(200_000, budget))
+    budget -= len(data)
+    text = data.decode("utf-8-sig", "replace")
+    if path.lower().endswith(".json"):
+        try:
+            values = strings(json.loads(text))
+        except (ValueError, RecursionError):
+            continue
+    else:
+        values = (text,)
+    for value in values:
+        if len(wanted) >= 80 or time.monotonic() >= deadline:
+            break
+        if "://" in value:
+            value = re.sub(r"\S*://\S+", "", value)
+        for match in code_re.finditer(value):
+            if len(wanted) >= 80 or time.monotonic() >= deadline:
+                break
+            if len(match[0]) <= 100 and (not match.start() or value[match.start() - 1] != "/"):
+                wanted[match[0]] = None
+if not wanted:
+    raise SystemExit
+
+names = sorted({fold(code) for code in wanted}, key=lambda code: (-len(code), code))
+tokens = re.compile(r"(?<![\w/_-])(?:" + "|".join(re.escape(code).replace("D", "[DĐ]") for code in names) + r")(?![\w/_-])")
+
+def inputs():
+    text_ext = {".txt", ".json", ".csv", ".tsv", ".md", ".html", ".htm", ".xml", ".log", ""}
+    for top in (DATA, TRANS, os.path.join(ROOT, "app")):
+        if not os.path.isdir(top) or os.path.islink(top):
+            continue
+        for root, dirs, files in os.walk(top):
+            if time.monotonic() >= deadline:
+                return
+            dirs[:] = [] if top == TRANS else [d for d in dirs if not d.startswith(".") and d not in {"output", "node_modules", "__pycache__"}]
+            for name in files:
+                if time.monotonic() >= deadline:
+                    return
+                if name.startswith(".") or os.path.splitext(name)[1].lower() not in text_ext:
+                    continue
+                if top == TRANS and not (name.startswith("tai_lieu") and name.endswith(".txt")):
+                    continue
+                yield os.path.join(root, name)
+
+seen, variants, budget = set(), {}, 20_000_000
+for path in inputs():
+    if budget <= 0 or time.monotonic() >= deadline:
+        partial = True
+        break
+    raw = read(path, min(5_000_000, budget))
+    budget -= len(raw)
+    if b"\x00" in raw[:4096]:
+        continue
+    for match in tokens.finditer(raw.decode("utf-8", "ignore")):
+        if time.monotonic() >= deadline:
+            break
+        seen.add(match[0])
+        variants.setdefault(fold(match[0]), match[0])
+    if seen.issuperset(wanted):
+        break
+
+notes = []
+for code in wanted.keys() - seen:
+    if variant := variants.get(fold(code)):
+        notes.append((0, code, f" Có {variant} trong dữ liệu đầu vào, nghi lệch dấu Đ thành D hoặc ngược lại."))
+    elif not code.isalpha():
+        notes.append((1, code, ""))
+for _, code, detail in sorted(notes)[:8]:
+    print(f"- Mã {code} trong kết quả không thấy nguyên văn trong dữ liệu đầu vào.{detail} Chỉ cảnh báo: kiểm lại mã này.")
+if notes and (partial or time.monotonic() >= deadline):
+    print("(Chỉ quét một phần dữ liệu đầu vào vì giới hạn dung lượng hay thời gian, có thể báo nhầm.)")
+'''
+
+
+async def _warn_codes(box: Box, last: _Run, until: float) -> str:
+    seconds = min(8, int(until - time.monotonic()) - 5)
+    if "ma_nguon" in last.told or seconds < 6:
+        return ""
+    prefix = f"{STAGE}/app/output/"
+    files = [path[len(prefix):] for path in last.files if path.startswith(prefix)
+             and path.lower().endswith((".json", ".csv", ".txt", ".tsv"))][:20]
+    if not files:
+        return ""
+    script = (f"OUTPUTS={files!r}\nDATA={WORK + '/du_lieu'!r}\nTRANS={storage.OUT_DIR!r}\n"
+              f"ROOT={ROOT!r}\nSTAGE={STAGE!r}\n") + _CODE_LOOKUP
+    try:
+        found = await box.run(f"python3 -c {shlex.quote(script)}", seconds, 3_000)
+    except Exception:
+        return ""  # việc phụ, lỗi tra mã không ảnh hưởng đến kết quả
+    if found.ok and (warning := found.output.strip()):
+        last.told["ma_nguon"] = True
+        return warning
+    return ""
+
+
 async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, timeout: int, until: float) -> str:
     last.ok, last.files, last.jobs = False, [], 0
     last.ops, last.half, last.nothing, last.fixing, last.plan = "", False, False, False, []
@@ -527,6 +693,8 @@ async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, t
     if last.ok and empty:
         last.ok, last.ran_after, last.looked = False, checked, last.looked or _sees(last, code)  # chỉ in ra để kiểm
         parts.append(f"Chương trình chưa sinh tệp hay việc nào. Kết luận đúng là không phải làm gì thì ghi [] vào {PLAN}.")
+    if last.ok and (warning := await _warn_codes(box, last, until)):
+        parts.append(warning)
     return "\n\n".join(parts)
 
 
