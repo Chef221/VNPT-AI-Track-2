@@ -22,6 +22,7 @@ from .gateway import NO_CHOICES, SAFE_CONTINUATION, Gateway, bad_request_reason
 from .history import History, assistant_message
 from .guard import sends_data, sends_itself, touches_input, writes_output
 from .tools import Outcome, make_tool, unpack_arrays
+from .web import _PLACEHOLDER
 from .trace import Trace
 
 WORK, ROOT = "/tmp/t2", "/"
@@ -180,12 +181,13 @@ def missing_outputs(instruction: str, files: list[str]) -> list[str]:
 
 async def decide(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction: str, data: str, deadline: float,
                  thinking: str, last: _Run | None = None, until: float | None = None, read: Reader | None = None,
-                 blocks: Callable[[str], str | None] | None = None) -> Verdict:
+                 blocks: Callable[[str], str | None] | None = None, *, first_required: bool = False) -> Verdict:
     """last giữ lần chạy gần nhất qua nhiều phiên: vùng tạm vẫn còn trên máy nên phiên sau chốt luôn được.
 
     deadline là hạn của phiên, until là hạn của cả đề: bước chép và gửi được dùng tới đó. blocks: phép dò lệnh chạm tới màn hình."""
     last = last if last is not None else _Run()
-    verdict = await _session(box, web, gateway, trace, instruction, data, deadline, thinking, last, until or deadline, read, blocks)
+    verdict = await _session(box, web, gateway, trace, instruction, data, deadline, thinking, last, until or deadline, read, blocks,
+                             first_required=first_required)
     if verdict.failed and last.settled and not verdict.filtered:  # hỏng giữa lúc xem lại: phần đã chốt vẫn có hiệu lực
         verdict = await salvage(box, web, last, instruction, until or deadline, gateway, trace) or last.settled
     verdict.shown = last.shown if verdict.ok else ""
@@ -215,16 +217,46 @@ def _recent(notes: list[str], limit: int) -> str:
     return "\n".join(kept)
 
 
+def _has_placeholder(value: Any) -> bool:
+    if isinstance(value, dict):
+        return any(_has_placeholder(cell) for cell in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_placeholder(cell) for cell in value)
+    return isinstance(value, str) and bool(re.fullmatch(_PLACEHOLDER, value.strip(), re.I))
+
+
+def _plan_has_placeholder(row: dict[str, Any]) -> bool:
+    if row.get("giu_cho"):
+        return True
+    body = row.get("than")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            pass
+    return _has_placeholder(body)
+
+
 async def salvage(box: Box, web: Any, last: _Run, instruction: str, until: float, gateway: Gateway | None = None,
                   trace: Trace | None = None) -> Verdict | None:
     """Hết giờ mà chưa chốt: nhận kết quả của lần chạy đạt gần nhất, còn hơn không nộp gì."""
     if not last.ok or last.half or last.fixing and (last.jobs or last.ops or last.settled):
         return None  # việc gửi đi không rút lại được: model đang sửa dở, hay lệnh đã chạy một nửa ở lần chốt trước, thì không tự làm
     todo = last.settled.todo if last.settled else []  # chưa ai xác nhận chương trình sau đã làm hết phần còn lại
-    verdict = await _commit(box, web, last, todo, missing_outputs(instruction, last.files + last.saved), until, gateway, trace)
+    missing = missing_outputs(instruction, last.files + last.saved)
+    reasons = []
+    if missing:
+        reasons.append(f"thiếu tệp đề đòi: {', '.join(missing)}")
+    if any(_plan_has_placeholder(row) for row in last.plan):
+        reasons.append("kế hoạch còn giá trị giữ chỗ")
+    accepted = replace(last, plan=[], jobs=0, ops="") if reasons else last
+    verdict = await _commit(box, web, accepted, todo, missing, until, gateway, trace)
     verdict.text = "Phiên quyết dừng trước khi chốt, harness nhận kết quả của lần chạy đạt gần nhất.\n" + verdict.text
+    if reasons:
+        verdict.complete = verdict.clear = False
+        verdict.text += "\nChỉ chép tệp vì " + "; ".join(reasons) + ". Chưa gửi việc hay chạy lệnh đổi trạng thái."
     if last.settled:  # chưa ai xác nhận các việc của lần chốt trước
-        kept = [r for r in last.settled.pending if str(r.get("ma")) not in [p["ma"] for p in last.plan] and not _goes_on(r, last.plan)]
+        kept = [r for r in last.settled.pending if str(r.get("ma")) not in [p["ma"] for p in accepted.plan] and not _goes_on(r, accepted.plan)]
         verdict.pending, verdict.clear = kept + verdict.pending, verdict.clear and not (kept or last.settled.broken)
     return _join(last.settled, verdict)
 
@@ -239,7 +271,7 @@ def _join(before: Verdict | None, verdict: Verdict) -> Verdict:
 
 async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction: str, data: str, deadline: float,
                    thinking: str, last: _Run, until: float, read: Reader | None = None,
-                   blocks: Callable[[str], str | None] | None = None) -> Verdict:
+                   blocks: Callable[[str], str | None] | None = None, *, first_required: bool = False) -> Verdict:
     tools = TOOLS if read else [t for t in TOOLS if t["function"]["name"] not in ("xem", "doc_anh")]  # không có gì để đọc thêm
     history = History(gateway.model, 16_384, tools)
     messages = history.messages
@@ -252,7 +284,7 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
             break
         shots = shots[1:]
     # v-flash hay mở đầu bằng lời giải thích thay vì gọi công cụ, mất trọn một lượt.
-    choice = "required" if thinking == "off" else "auto"
+    choice = "required" if first_required or thinking == "off" else "auto"
     level = thinking
     turn, limit, warned = -1, MAX_CALLS, False
     accepted: list[dict[str, Any]] = []
@@ -265,13 +297,14 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
     while (turn := turn + 1) <= limit:
         if turn == limit and not (last.ok or last.settled):  # lượt thêm chỉ để chốt kết quả đã có
             break
-        if deadline - time.monotonic() <= 20:
+        if deadline - time.monotonic() <= (1 if first_required and turn == 0 else 20):
             return failed("Bước quyết hết giờ trước khi chốt. Chưa có gì được ghi hay gửi.")
         history.fit()
-        while history.estimate() > history.context - 8_000 and history.squeeze():
+        minimum = 8192 if first_required and turn == 0 else 0
+        while history.estimate() > history.context - max(8_000, minimum + 1_000) and history.squeeze():
             pass
         # Chừa chỗ để viết trọn chương trình, và không nghĩ quá khoảng một phần tư thời gian còn lại (v-pro sinh chừng 90 token mỗi giây).
-        room = history.room()
+        room = max(minimum, history.room())
         think = max(1_000, min(room - 6_000, int(25 * (deadline - time.monotonic()))))
         try:
             reply = await gateway.chat(messages, tools, deadline=deadline, thinking=level, max_tokens=room, tool_choice=choice, think=think)
@@ -714,7 +747,11 @@ async def _check_plan(web: Any, raw: str, seconds: float = 60) -> tuple[str, lis
         return f"Không kiểm được danh sách gửi: {checked}", names, False
     if len(checked) != len(jobs):
         return "Chưa kiểm đủ danh sách gửi.", names, False
-    names = [{"ma": str(c.get("ma")), **{k: c[k] for k in ("khoa", "khoa_neu", "url", "than") if c.get(k)}} for c in checked]
+    names = [{"ma": str(c.get("ma")), **{k: c[k] for k in ("khoa", "khoa_neu", "url", "than", "giu_cho") if c.get(k)}} for c in checked]
+    for name, job in zip(names, jobs):
+        body = job.get("json")
+        if _has_placeholder(job.get("truong") if body is None else body):
+            name["giu_cho"] = True  # bản xem trước "than" có thể bị cắt
     lines, faults = [], []
     for c in checked:
         note = f" ({'; '.join(c['doi'])})" if c.get("doi") else ""

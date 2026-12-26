@@ -154,6 +154,8 @@ class T2Agent(BaseAgent):
                 deadline += 20  # không có bước ghi vớt sau hạn như các đề khác, mà đề màn hình hay hết giờ khi chỉ còn vài lần bấm
                 screen.keep_dir = Path(self.logs_dir) / "anh" if self.keep_images else None
             web = await Web.start(box, instruction, skip={urlsplit(screen.channel.get("goc", "")).netloc} if screen else ())
+            if web is not None:
+                web.deadline = deadline
             thinking = "low" if screen else self.thinking
             trace = Trace(Path(self.logs_dir) / "trajectory.json", secret=key, context=context, agent={
                 "name": self.name(), "version": self.version(), "model_name": gateway.model, "tool_definitions": [],
@@ -191,7 +193,12 @@ class T2Agent(BaseAgent):
         if screen and not await desk._app_files():  # có run mà không có tệp nào để đọc thì model hay mở đầu bằng curl gọi thẳng API màn hình
             opening_tools = [t for t in tools if t["function"]["name"] not in ("run", "write_file")]
         first = MACHINE.format(task=instruction, machine=self.machine) if self.machine else instruction
-        if opening := await desk.open():
+        opened = True
+        try:
+            opening = await desk.open()
+        except Exception:
+            opening, opened = "", False
+        if opening:
             first += "\n\n---\n" + opening
         system = SCREEN_PROMPT if screen else SYSTEM_PROMPT
         if desk.decides:
@@ -212,7 +219,7 @@ class T2Agent(BaseAgent):
             history.add({"role": "user", "content": text})
             trace.add("user", text)
 
-        if desk.decides and not desk.web and not desk.unread:
+        if opened and desk.decides and not desk.web and not desk.unread:
             # Mọi dữ liệu đã nằm trong máy: harness đọc và gom được, không cần model thu nữa.
             got = await desk.decide_now("")
             if got.finished:

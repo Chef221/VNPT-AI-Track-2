@@ -136,6 +136,8 @@ class Desk:
         self.notes: list[str] = []  # ghi_lai của các lần xem màn hình
         # v-flash bỏ sót nét gạch ngang ở chữ viết tay, v-pro tắt suy luận thì không (bench/do_doc_anh.py).
         self.reader = gateway.sibling(reader)
+        self.checker = gateway.sibling("v-swift") if any(
+            name.rsplit("/", 1)[-1] == "v-swift" for name in getattr(gateway, "models", ())) else self.reader
         self.texts: list[str] = []       # tệp chữ của các lần đọc tài liệu
         self.known: dict[str, str] = {}  # tài liệu đã đọc trọn và tệp chữ của nó
         self.fetched: dict[str, str] = {}  # tệp web_tai đã tải và mô tả
@@ -449,8 +451,15 @@ class Desk:
         if self._left() >= PRO_NEEDS:
             # Chừa một phiên v-flash nếu v-pro treo.
             verdict = await self._ask(self.model, self.level, data, 90 if self._left() >= 300 else 70)
-        if verdict is None or verdict.failed and not verdict.filtered and self._left() > 45:
+        if verdict is None:
             verdict = await self._ask("v-flash", "off", data)
+        elif verdict.failed and not verdict.filtered:
+            if self.model.rsplit("/", 1)[-1] == "v-pro":
+                if self._left() > 25 and any(
+                        name.rsplit("/", 1)[-1] == "v-flash" for name in getattr(self.gateway, "models", ())):
+                    verdict = await self._ask("v-flash", "on", data, reserve=5, first_required=True)
+            elif self._left() > 45:
+                verdict = await self._ask("v-flash", "off", data)
         if verdict.failed and not verdict.filtered and self._left() < 150 and not self.settled:
             verdict = await decide_mod.salvage(self.box, self.web, self.last, self.instruction, self.deadline, self.gateway, self.trace) or verdict
         if verdict.did:
@@ -521,8 +530,9 @@ class Desk:
     async def look(self, image: bytes, claim: str, limit: float) -> str:
         """Nhìn ảnh màn hình ngay trước thao tác không hoàn tác được. Trả chuỗi rỗng khi điều model nêu đúng, còn lại là chỗ sai."""
         url = "data:image/png;base64," + base64.b64encode(image).decode()
-        reply = await self.reader.chat([{"role": "user", "content": [{"type": "text", "text": CHECK.format(claim=claim[:1000])}, {"type": "image_url", "image_url": {"url": url}}]}],
-                                       None, deadline=time.monotonic() + limit, thinking="off", max_tokens=300)
+        checker = getattr(self, "checker", self.reader)
+        reply = await checker.chat([{"role": "user", "content": [{"type": "text", "text": CHECK.format(claim=claim[:1000])}, {"type": "image_url", "image_url": {"url": url}}]}],
+                                   None, deadline=time.monotonic() + limit, thinking="off", max_tokens=300)
         self.trace.add_reply(reply, "off")["extra"]["phase"] = "kiem_anh"
         *seen, last = reply.content.strip().splitlines() or [""]
         if re.fullmatch(r"\W*(?:dòng 2\W*)?(?:DUNG|ĐÚNG)\W*", last, re.I):  # "Đúng mã phiếu, nhưng số tiền là..." vẫn là sai
@@ -568,7 +578,8 @@ class Desk:
         return Outcome(f"Đồng nghiệp đã tính xong. {'Đã ghi tệp ' + ', '.join(wrote[:20]) if wrote else 'Chưa ghi tệp kết quả nào'}. Thao tác trên màn hình thì chưa làm, bạn làm theo đúng "
                        "kết luận này. Dữ kiện nào ở dưới sai với màn hình thì mở lại đúng chỗ đó cho hiện rõ rồi gọi lại tinh.\n" + text)
 
-    async def _ask(self, model: str, level: str, data: str, reserve: int = 25, look: bool = True) -> Verdict:
+    async def _ask(self, model: str, level: str, data: str, reserve: int = 25, look: bool = True, *,
+                   first_required: bool = False) -> Verdict:
         if self.draft:
             data += ("\n\n### Phiên trước\n"
                      + ("Kết quả này đã được chốt và ghi. Giữ nguyên cách tính, chỉ làm nốt việc còn lại hoặc sửa chỗ có bằng chứng là sai." if self.kept
@@ -577,7 +588,8 @@ class Desk:
         async def read(paths: list[str], pages: str, until: float) -> str:
             return (await self._read({"paths": paths, "pages": pages}, until, again=True)).text
         verdict = await decide(self.box, self.web, self.gateway.sibling(model), self.trace, self.instruction, data,
-                               self.deadline - reserve, level, self.last, self.deadline, read if look else None, self.blocks)
+                               self.deadline - reserve, level, self.last, self.deadline, read if look else None, self.blocks,
+                               first_required=first_required)
         if verdict.filtered:
             self.draft = ""
         elif verdict.draft:

@@ -16,6 +16,7 @@ from .box import Box
 from .tools import MAX_IMAGE_BYTES, NO_POINT, SCREEN_ACTIONS, Outcome
 
 _REMOTE = r'''
+import base64
 import collections
 import http.client
 import io
@@ -33,8 +34,14 @@ import zlib
 from pathlib import Path
 from urllib.parse import urlsplit
 
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
 root = Path(__file__).parent
-req = json.loads(Path(sys.argv[1]).read_text())
+payload = base64.b64decode(sys.argv[2], validate=True) if sys.argv[1] == "--b64" else Path(sys.argv[1]).read_bytes()
+req = json.loads(payload)
 deadline = time.monotonic() + req.get("limit", 60)
 
 
@@ -59,8 +66,22 @@ def run(*cmd, data=b"", capture=False):
         raise
 
 
+conn = None
+
+
+def close_connection():
+    global conn
+    if conn is not None:
+        old, conn = conn, None
+        try:
+            old.close()
+        except OSError:
+            pass
+
+
 def connect(channel):
     global http_mode, origin, headers
+    close_connection()
     http_mode = channel["kind"] == "http"
     if http_mode:
         origin = urlsplit(channel["goc"])
@@ -73,26 +94,43 @@ def connect(channel):
 
 
 def request(action=None):
-    # Kết nối trực tiếp, không theo chuyển hướng hay gửi lại POST.
+    # Giữ kết nối trong cùng chuỗi. Chỉ GET mới được thử lại trên socket đã hỏng.
+    global conn
     cls = http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
-    conn = cls(origin.hostname, origin.port, timeout=timeout(2 if "probe" in req else 7))
-    try:
-        if action is None:
-            conn.request("GET", "/v1/screenshot", headers=headers)
-        else:
-            conn.request("POST", "/v1/action", json.dumps(action).encode(), headers)
-        resp = conn.getresponse()
-        body = resp.read()
-        if not 200 <= resp.status < 300:
-            raise RuntimeError(resp.status)
-        if action is None:
-            return body
-        if body.strip().lower() not in (b"", b"ok"):
-            result = json.loads(body)
-            if not isinstance(result, dict) or result.get("error") or any(result.get(k) is False for k in ("ok", "success")):
-                raise ValueError
-    finally:
-        conn.close()
+    if conn is not None:
+        try:
+            if conn.sock is None:
+                close_connection()
+            else:
+                conn.sock.settimeout(timeout(2 if "probe" in req else 7))
+        except OSError:
+            close_connection()  # chưa gửi yêu cầu
+    reused = conn is not None
+    for attempt in range(2):
+        if conn is None:
+            conn = cls(origin.hostname, origin.port, timeout=timeout(2 if "probe" in req else 7))
+        try:
+            if action is None:
+                conn.request("GET", "/v1/screenshot", headers=headers)
+            else:
+                conn.request("POST", "/v1/action", json.dumps(action).encode(), headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.will_close:
+                close_connection()
+            break
+        except (OSError, http.client.HTTPException):
+            close_connection()
+            if action is not None or not reused or attempt:
+                raise
+    if not 200 <= resp.status < 300:
+        raise RuntimeError(resp.status)
+    if action is None:
+        return body
+    if body.strip().lower() not in (b"", b"ok"):
+        result = json.loads(body)
+        if not isinstance(result, dict) or result.get("error") or any(result.get(k) is False for k in ("ok", "success")):
+            raise ValueError
 
 
 class Stop(Exception):
@@ -100,33 +138,52 @@ class Stop(Exception):
 
 
 def grays(png):
-    """Điểm ảnh xám ở cỡ gốc và cỡ nửa. Máy không có ImageMagick thì dùng Pillow."""
+    """Điểm ảnh xám ở cỡ gốc và cỡ nửa."""
+    if Image is not None:
+        try:
+            with Image.open(io.BytesIO(png)) as img:
+                picture = img.convert("L")
+                half = picture.resize(((picture.width + 1) // 2, (picture.height + 1) // 2), Image.BOX)
+                return picture.tobytes(), half.tobytes()
+        except (OSError, ValueError):
+            if not shutil.which("convert"):
+                raise
     if shutil.which("convert"):
         full = root / "mh_xam"
-        half = run("convert", "png:-", "-colorspace", "Gray", "-depth", "8", "-write", f"gray:{full}", "-scale", "50%", "gray:-", data=png, capture=True)
+        w, h = struct.unpack_from(">II", png, 16)
+        half_size = f"{(w + 1) // 2}x{(h + 1) // 2}!"
+        half = run("convert", "png:-", "-colorspace", "Gray", "-depth", "8", "-write", f"gray:{full}", "-scale", half_size, "gray:-",
+                   data=png, capture=True)
         return full.read_bytes(), half
-    from PIL import Image
-    picture = Image.open(io.BytesIO(png)).convert("L")
-    return picture.tobytes(), picture.resize(((picture.width + 1) // 2, (picture.height + 1) // 2), Image.BOX).tobytes()
+    raise ImportError("Cần Pillow hoặc ImageMagick để đọc điểm ảnh")
 
 
 def square(png):
     """Ảnh cho model xem luôn cỡ 1000x1000: điểm ảnh trùng với thang tọa độ 0..1000, vì model hay lẫn hai thang đó ở một trong hai trục."""
-    try:  # không dùng run(): hết giờ vẫn phải trả được ảnh đã chụp. 256 màu cho nhẹ, chữ vẫn rõ
-        return subprocess.run(["convert", "png:-", "-resize", "1000x1000!", "+dither", "-colors", "256", "png:-"], input=png, capture_output=True,
-                              check=True, timeout=5).stdout
+    if Image is not None:
+        try:
+            with Image.open(io.BytesIO(png)) as img:
+                out = io.BytesIO()
+                img.convert("RGB").resize((1000, 1000), Image.LANCZOS).quantize(colors=256).save(out, "PNG")
+                return out.getvalue()
+        except (OSError, ValueError):
+            pass
+    try:  # không dùng run(): hết giờ vẫn phải trả được ảnh đã chụp
+        resized = subprocess.run(["convert", "png:-", "-resize", "1000x1000!", "+dither", "-colors", "256", "png:-"], input=png,
+                                 capture_output=True, check=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
-        pass
-    try:
-        from PIL import Image
-    except ImportError:
+        resized = b""
+    expected = struct.pack(">II", 1000, 1000)
+    if resized[:8] == b"\x89PNG\r\n\x1a\n" and resized[12:24] == b"IHDR" + expected:
+        return resized
+    if png[12:24] == b"IHDR" + expected:
         return png
-    out = io.BytesIO()
-    Image.open(io.BytesIO(png)).convert("RGB").resize((1000, 1000), Image.LANCZOS).save(out, "PNG")
-    return out.getvalue()
+    raise ValueError("Không đổi được ảnh sang cỡ 1000x1000")
 
 
 class Frame:
+    settled = False
+
     def __init__(self, png, tip=None, gray=None):
         if not png.startswith(b"\x89PNG\r\n\x1a\n") or png[12:16] != b"IHDR":
             raise ValueError
@@ -477,14 +534,39 @@ def shot():
     return Frame(out.getvalue())
 
 
-def stable():
+_FAST_KEYS = {"tab", "down", "up", "left", "right", "home", "end", "pagedown", "pageup", "prior", "next",
+              "space", "backspace", "delete", "escape", "insert"}
+_FAST_COMBOS = {("ctrl", key) for key in ("a", "c", "v", "x", "z", "f", "w")}
+
+
+def fast_step(kind, text):
+    if kind == "phim":
+        keys = tuple(k.lower() for k in key_names(text))
+        return (len(keys) == 1 and keys[0] in _FAST_KEYS) or keys in _FAST_COMBOS
+    return kind in ("go", "cuon_xuong", "cuon_len")
+
+
+def stable(fast=False, before=None, wait_for_change=False):
     end = min(deadline, time.monotonic() + 3)
+    if fast and before is not None:
+        time.sleep(timeout(0.12))
+        early = shot()
+        if not early.still(before) and timeout() > 0.25:
+            time.sleep(0.12)
+            now = shot()
+            if len(now.spots(early)) < 0.001 * len(now.gray):
+                now.settled = True
+                return now
     time.sleep(timeout(0.3))
     last = shot()
     while time.monotonic() + 0.25 < end:
         time.sleep(0.25)
         current = shot()
+        if wait_for_change and current.still(before):
+            last = current
+            continue  # hai khung cũ giống nhau chưa chứng minh trang hay hộp thoại đã mở
         if len(current.spots(last)) < 0.001 * len(current.gray):  # đồng hồ trên màn hình chạy thì không chờ
+            current.settled = True
             return current
         last = current
     return last
@@ -626,19 +708,19 @@ def scroll(kind, n, point, before):
     """Cuộn rồi trả khung mới. Vùng không nhận con lăn thì quay con lăn ngay trên thanh cuộn của nó, không bấm gì."""
     across = kind in ("cuon_phai", "cuon_trai")
     wheel(kind, n, *bars.get((point, across), point))
-    now = stable()
+    now = stable(fast=not across, before=before)
     if rolled(before, now) or (point, across) in bars:
         bars.setdefault((point, across), point)  # chỗ này ăn con lăn, lần sau không trôi nữa tức là đã hết
         return now
     for spot in bar(before, *point, across):  # dải đầu có khi chỉ là lề trống giữa mép tài liệu và thanh cuộn
         wheel(kind, n, *spot)
-        now = stable()
+        now = stable(fast=not across, before=now)
         if holds(before, now, point):
             bars[point, across] = spot
             break
         if holds(before, now, spot):  # thanh cuộn của vùng khác, trả lại chỗ cũ. Đổi ở nơi khác là do chuột vừa dời đi, trả lại là làm trôi chính vùng này
             wheel(BACK[kind], n, *spot)
-            now = stable()
+            now = stable(fast=not across, before=now)
     return now
 
 
@@ -723,7 +805,7 @@ def perform(kind, point, text, frame):
 def sequence():
     global sent, tip
     steps, base, room, shown = req["buoc"], req.get("tu", 0), req.get("cho", 8), req.get("thay", 0)
-    lines, kept, points = [], [], [tuple(p) for p in req.get("diem", [])]
+    lines, kept, refreshed, points = [], [], [], [tuple(p) for p in req.get("diem", [])]
     acted, moving, fresh, typed = bool(req.get("da_lam")), False, False, req.get("o_nhap", [])
     current = previous = ref = None
     sent = i = 0
@@ -750,7 +832,10 @@ def sequence():
         if previous and frame.still(previous):
             lines.append(f"{label}: như ảnh {req['start'] + len(kept) - 1}")
             if final:
-                frame.save(newest())
+                path = newest()
+                if str(path) not in kept:
+                    refreshed.append(str(path))  # ảnh đã tính ở đoạn trước bước kiem
+                frame.save(path)
             return
         if len(kept) >= room - 1 and not final:  # chừa chỗ cuối cho ảnh mới nhất
             lines.append(label + ": bỏ, đã đủ ảnh cho một lần gọi")
@@ -883,6 +968,7 @@ def sequence():
                     stopped = True
                     break
                 continue
+            fast = fast_step(kind, text)
             if kind in SCROLL:
                 current = scroll(kind, max(1, min(200, int(text))), point, before) if text else glide(kind, point, before, blind=3)[0]
             elif kind == "cho":  # bước trước đã làm màn hình đổi và đứng yên rồi thì chờ thêm chỉ để chắc
@@ -890,7 +976,7 @@ def sequence():
                 current, more = stable(), step.get("nhac", "")
             else:
                 more = perform(kind, target and point, text, current)
-                current = stable()
+                current = stable(fast=fast, before=before, wait_for_change=kind in ("bam", "bam_dup"))
             spots = current.spots(before)
             changed = not current.still(before)
             missed = None if changed else point if target else missed
@@ -909,7 +995,7 @@ def sequence():
             lines.append(f"{label}: đổi {percent(len(spots) if changed else 0)}%" + note)
             i += 1
             sent = 0
-            if i == len(steps):
+            if i == len(steps) and not (fast and changed and current.settled):
                 settle()
             if stuck and kind in SCROLL:
                 j, last = i, None
@@ -937,9 +1023,11 @@ def sequence():
             lines.append(f"{base+i+1}: DỪNG, {reason}")
     result = dict(ok=not stopped, xong=base + i, diem=points, da_lam=acted, o_nhap=typed, chuot=tip, doi=moving)
     if current and req.get("tam") and not stopped:  # còn bước kiem ở sau, ảnh này chỉ để kiểm
-        current.save(root / "mh_tam.png")
+        checkpoint = root / "mh_tam.png"
+        current.save(checkpoint)
         same = ref and not acted and req["start"] - 1 == shown and current.still(ref)
-        return dict(result, text="\n".join(lines), paths=kept, moi=fresh, vua_xem=bool(same))
+        return with_images(dict(result, text="\n".join(lines), paths=kept, moi=fresh, vua_xem=bool(same)),
+                           [*kept, str(checkpoint)] if not same else kept)
     if current:
         keep(current, "Ảnh cuối", final=True)
     stay = req.get("dau") and points and current and ref and len(current.spots(ref)) < 0.1 * len(current.gray)  # sang trang khác rồi thì dấu và số y vô nghĩa
@@ -959,7 +1047,28 @@ def sequence():
     elif stuck in SCROLL:
         lines.append(f"Không cuộn thêm được ở đây, gần như chắc là vùng này đã tới {'đầu' if stuck in ('cuon_len', 'cuon_trai') else 'cuối'}. "
                      "Chỉ kéo thanh cuộn bằng keo khi ảnh cho thấy nó còn khoảng trống ở phía đó")
-    return dict(result, text="\n".join(lines), paths=kept, moi=fresh)
+    if refreshed:
+        result["cap_nhat"] = refreshed
+    return with_images(dict(result, text="\n".join(lines), paths=kept, moi=fresh), [*kept, *refreshed])
+
+
+def with_images(result, paths):
+    if req.get("inline_imgs") and paths:
+        # 2.5 MB ảnh thô thành khoảng 3.34 MB base64, chừa chỗ cho phần JSON trong 4 MB stdout.
+        remaining, blobs = 2_500_000, {}
+        for name in paths:
+            path = Path(name)
+            try:
+                if path.stat().st_size <= remaining:
+                    raw = path.read_bytes()
+                    if len(raw) <= remaining:
+                        blobs[name] = base64.b64encode(raw).decode("ascii")
+                        remaining -= len(raw)
+            except OSError:
+                pass  # vẫn trả đường dẫn để bên gọi thử tải tệp đã chụp
+        if blobs:
+            result["blobs"] = blobs
+    return result
 
 
 def drawn(frame, seconds=9):
@@ -999,6 +1108,8 @@ try:
     print(json.dumps(main(), ensure_ascii=False))
 except Exception:
     print('{"ok":false,"text":"Không rõ kết quả, không gửi lại","paths":[]}')
+finally:
+    close_connection()
 '''
 
 _ORIGIN = re.compile(r"https?://(?:\[[\da-f:]+\]|[\w.-]+)(?::\d+)?", re.I)
@@ -1013,6 +1124,8 @@ done"""
 # Đặt ngay sau ảnh: thử trên cùng một lượt mở đầu, có câu này v-pro bấm trúng 3/3, không có thì lệch cả 4/4.
 COORDINATES = "Ảnh ngay trên là toàn màn hình hiện tại, cỡ 1000x1000. Tọa độ x, y của man_hinh là điểm ảnh trên ảnh này."
 MAX_SHOTS = 8  # số ảnh mỗi lần gọi
+_INLINE_ARG_LIMIT = 8_000  # chừa chỗ cho lớp bọc lệnh và giới hạn dòng lệnh trên Windows
+_INLINE_OUTPUT_LIMIT = 4_000_000
 
 Look = Callable[[bytes, str, float], Awaitable[str]]  # ảnh, điều cần kiểm -> chỗ sai, chuỗi rỗng khi đúng
 
@@ -1085,6 +1198,7 @@ class Screen:
         deadline, total = time.monotonic() + limit, len(steps)
         lines, paths, ok, moved, fresh, start, wrong = [], [], True, False, False, 0, ""
         state: dict[str, Any] = {}
+        blobs: dict[str, bytes] = {}
         while True:
             stop = next((i for i in range(start, len(steps)) if steps[i]["loai"] == "kiem"), len(steps))
             left = min(150, deadline - time.monotonic())
@@ -1099,6 +1213,17 @@ class Screen:
                 lines += [result["text"]] if result["text"] else []
                 paths += result["paths"]
                 self.count += len(result["paths"])
+                for path in result.get("cap_nhat", ()):
+                    blobs.pop(path, None)
+                if isinstance(inline := result.get("blobs"), dict):
+                    for path, encoded in inline.items():
+                        try:
+                            data = base64.b64decode(encoded, validate=True)
+                        except (ValueError, TypeError):
+                            continue
+                        if (data.startswith(b"\x89PNG\r\n\x1a\n") and data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+                                and len(data) <= MAX_IMAGE_BYTES):
+                            blobs[path] = data
             except Exception:
                 return Outcome("\n".join(lines + [f"Không rõ chuỗi đã chạy tới đâu từ bước {start + 1}. Chụp lại màn hình xem, không gửi lại."]), ok=False)
             ok, moved, fresh = result["ok"], moved or result.get("doi", False), fresh or result.get("moi", False)
@@ -1108,7 +1233,8 @@ class Screen:
                 break
             if result.get("vua_xem"):
                 lines.append(f"{stop + 1} kiem: bỏ qua, bạn vừa xem màn hình này")
-            elif wrong := await self._check(steps[stop]["chu"], deadline - time.monotonic()):
+            elif wrong := await self._check(steps[stop]["chu"], deadline - time.monotonic(),
+                                            blobs.pop(f"{box_mod.OUT_DIR}/mh_tam.png", None)):
                 lines.append(f"{stop + 1} kiem: DỪNG. {wrong}")
                 steps = steps[:stop + 1]  # vòng sau chỉ còn chụp ảnh cuối
             else:
@@ -1118,13 +1244,15 @@ class Screen:
             lines.append(f"Chưa gửi bước {start + 1}" + (f"–{total}" if total > start + 1 else ""))
         acted = any(s["loai"] not in ("chup", "cho", "kiem") for s in steps)
         text = "\n".join(lines + self._advice(fresh and (moved or not acted) and not wrong))
-        return await self._show(text, paths, ok and not wrong)
+        return await self._show(text, paths, ok and not wrong, blobs)
 
-    async def _check(self, claim: str, left: float) -> str | None:
+    async def _check(self, claim: str, left: float, image: bytes | None = None) -> str | None:
         """Chuỗi rỗng khi màn hình đúng như model nghĩ, còn lại là lý do phải dừng. None khi không kiểm được mà sắp hết giờ: dừng lúc này chắc chắn dở việc."""
         started = time.monotonic()
         try:
-            return await self.look(await self.box.fetch(f"{box_mod.OUT_DIR}/mh_tam.png", MAX_IMAGE_BYTES), claim, min(75, left / 2))  # nghẽn hạn mức thì người lái gọi model cũng phải chờ y như vậy
+            if image is None:
+                image = await self.box.fetch(f"{box_mod.OUT_DIR}/mh_tam.png", MAX_IMAGE_BYTES)
+            return await self.look(image, claim, min(75, left / 2))  # nghẽn hạn mức thì người lái gọi model cũng phải chờ y như vậy
         except Exception as exc:
             return None if left - (time.monotonic() - started) < 45 else f"không kiểm được ảnh ({type(exc).__name__}), tự xem ảnh cuối"
 
@@ -1135,10 +1263,12 @@ class Screen:
         return [f"Đã {self.idle} lần gọi liền không được như ý, hoặc chỉ gặp lại màn hình đã xem. Đừng thử lại đúng các bước và tọa độ vừa rồi. "
                 "Nếu chỉ để kiểm lại việc phần mềm đã báo ghi nhận thì thôi, làm việc tiếp theo hoặc gọi finish."]
 
-    async def _show(self, text: str, paths: list[str], ok: bool) -> Outcome:
+    async def _show(self, text: str, paths: list[str], ok: bool, blobs: dict[str, bytes] | None = None) -> Outcome:
         outcome = Outcome(text, ok=ok)
 
         async def fetch(path: str) -> bytes | None:
+            if blobs and path in blobs:
+                return blobs[path]
             try:
                 return await self.box.fetch(path, MAX_IMAGE_BYTES)
             except Exception:
@@ -1189,14 +1319,14 @@ def _read_steps(steps: Any) -> tuple[list[dict], str]:
             value = value[0] if isinstance(value, list) and len(value) == 1 else value
             if not re.fullmatch(r"\d+(\.\d+)?", str(value)):  # "570" hay 570.0 vẫn là tọa độ
                 return [], f"Bước {i} {kind} cần x, y là số nguyên 0..1000."
+            if float(value) > 1000:
+                return [], f"Bước {i} có {k}={value}, ngoài ảnh. Ảnh cỡ 1000x1000, x và y chỉ từ 0 tới 1000."
             spot[k] = round(float(value))
-            if spot[k] > 1000:
-                return [], f"Bước {i} có {k}={spot[k]}, ngoài ảnh. Ảnh cỡ 1000x1000, x và y chỉ từ 0 tới 1000."
         if kind == "keo":  # điểm thả nằm ở chu, model đôi khi viết thành x2, y2
             end = re.findall(r"-?\d+(?:\.\d+)?", text or f"{step.get('x2', '')},{step.get('y2', '')}")
             if len(end) != 2:
                 return [], f'Bước {i} keo cần chu là tọa độ điểm thả dạng "x,y" theo 0..1000, ví dụ "500,125".'
-            text = ",".join(str(max(0, min(1000, round(float(n))))) for n in end)  # thả quá mép là thả ở mép
+            text = ",".join(str(round(max(0, min(1000, float(n))))) for n in end)  # thả quá mép là thả ở mép
         elif kind.startswith("cuon"):
             number = re.match(r"\s*[-+]?(\d+(?:\.\d+)?)", text)
             count = float(number[1]) if number else 0
@@ -1216,12 +1346,25 @@ def _read_steps(steps: Any) -> tuple[list[dict], str]:
 
 async def _invoke(box: Box, request: dict, limit: float):
     folder = box_mod.OUT_DIR
-    path = f"{folder}/man_hinh.json"
-    written = await box.write(path, json.dumps(dict(request, limit=limit), ensure_ascii=False))
-    if not written.ok:
-        return dict(ok=False, text="Không ghi được yêu cầu.", paths=[], xong=request.get("tu", 0))
-    cmd = f"python3 {shlex.quote(folder + '/man_hinh.py')} {shlex.quote(path)}"
-    result = await box.run(cmd, int(limit) + 3, inline=100_000)
+    inline = isinstance(box, Box)
+    payload = json.dumps(dict(request, limit=limit, inline_imgs=inline), ensure_ascii=False)
+    encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii") if inline else ""
+    cmd = f"python3 {shlex.quote(folder + '/man_hinh.py')}"
+    if encoded and len(encoded) <= _INLINE_ARG_LIMIT:
+        cmd += f" --b64 {encoded}"
+    else:
+        path = f"{folder}/man_hinh.json"
+        written = await box.write(path, payload)
+        if not written.ok:
+            return dict(ok=False, text="Không ghi được yêu cầu.", paths=[], xong=request.get("tu", 0))
+        cmd += f" {shlex.quote(path)}"
+    result = await box.run(cmd, int(limit) + 3, inline=_INLINE_OUTPUT_LIMIT if inline else 100_000)
     if not result.ok:
         raise ValueError
-    return json.loads(result.output)
+    try:
+        return json.loads(result.output)
+    except ValueError:
+        if not inline or not result.saved:
+            raise
+        # Nếu stdout bị cắt ở lớp vận chuyển, chỉ lấy lại kết quả đã ghi, không chạy lại chuỗi.
+        return json.loads(await box.fetch(result.saved, _INLINE_OUTPUT_LIMIT))

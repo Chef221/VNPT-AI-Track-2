@@ -1,19 +1,29 @@
 """Offline regressions for the selective KN-Goi 5 port."""
+import base64
 import errno
+import http.client
+import io
 import json
 import math
 import os
+import shlex
 import struct
+import sys
+import threading
 import time
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import openai
 from harbor.models.agent.context import AgentContext
+from PIL import Image, ImageDraw
 
+from tests import test_screen_offline as screen_fixtures
 from tests import test_t2_offline as fixtures
 from t2_harness import agent, box, decide, desk, docs, gateway, trace
+from t2_harness import screen, web
 from t2_harness.tools import Outcome
 
 
@@ -495,3 +505,633 @@ class PortTest(fixtures.Base):
             self.assertTrue(verdict.ok)
             self.assertEqual(verdict.todo, todo)
             self.assertIn("Kiểm phần sau", verdict.text)
+
+
+class KeepAliveHandler(screen_fixtures.Handler):
+    protocol_version = "HTTP/1.1"
+
+    def reply(self, code, body):
+        if self.command == "POST" and self.server.lose_post:
+            self.close_connection = True
+            return
+        count = len(self.server.requests)
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(body)))
+        if count in self.server.close_after:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        if count in self.server.drop_after:
+            self.close_connection = True
+
+    def do_GET(self):
+        self.server.requests.append(("GET", self.client_address))
+        super().do_GET()
+
+    def do_POST(self):
+        self.server.requests.append(("POST", self.client_address))
+        super().do_POST()
+
+
+class ScreenV2Test(fixtures.Base):
+    def channel(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        server.requests, server.actions, server.page, server.key_pages = [], [], [], {}
+        server.close_after, server.drop_after = set(), set()
+        server.color, server.fail, server.sheet, server.lose_post = 0, False, False, False
+        serving = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        serving.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(serving.join)
+        self.addCleanup(server.shutdown)
+        token = self.root / "fixture.token"
+        token.write_text(screen_fixtures.SECRET, encoding="utf-8")
+        return server, dict(kind="http", goc=f"http://127.0.0.1:{server.server_port}", token=token.as_posix())
+
+    def remote(self, payload):
+        path = Path(box.OUT_DIR) / "man_hinh.py"
+        path.parent.mkdir(exist_ok=True)
+        encoded = base64.b64encode(json.dumps(payload).encode()).decode()
+        namespace = {"__file__": path.as_posix()}
+        source = screen._REMOTE.rsplit("\ntry:\n    print(json.dumps(main()", 1)[0]
+        with patch.object(sys, "argv", [path.as_posix(), "--b64", encoded]):
+            exec(source, namespace)
+        self.addCleanup(namespace["close_connection"])
+        return namespace
+
+    async def test_man_hinh_inline_uses_exactly_one_run_and_no_download(self):
+        server, channel = self.channel()
+        script = Path(box.OUT_DIR) / "man_hinh.py"
+        script.parent.mkdir()
+        script.write_text(screen._REMOTE, encoding="utf-8")
+        env = fixtures.FakeEnv(self.root)
+        worker = box.Box(env)
+        gui = screen.Screen(worker, channel)
+        with (patch.object(worker, "run", wraps=worker.run) as run,
+              patch.object(worker, "write", wraps=worker.write) as write,
+              patch.object(worker, "fetch", wraps=worker.fetch) as fetch,
+              patch.object(env, "exec", wraps=env.exec) as execute,
+              patch.object(env, "download_file", wraps=env.download_file) as download):
+            outcome = await gui.act({"buoc": [screen_fixtures.step("go", "chữ thử")]}, 15)
+
+        self.assertTrue(outcome.ok, outcome.text)
+        run.assert_awaited_once()
+        execute.assert_awaited_once()
+        write.assert_not_called()
+        fetch.assert_not_called()
+        download.assert_not_called()
+        _, _, mode, request = shlex.split(run.await_args.args[0])
+        self.assertEqual(mode, "--b64")
+        self.assertEqual(json.loads(base64.b64decode(request))["buoc"][0]["chu"], "chữ thử")
+        self.assertEqual(server.actions, [dict(type="type", text="chữ thử")])
+        self.assertEqual(len({addr for _, addr in server.requests}), 1)
+        self.assertEqual(outcome.after, screen.COORDINATES)
+        self.assertEqual(gui.idle, 0)
+        self.assertEqual(gui.shots, list(zip(outcome.labels, outcome.images)))
+        recorded = json.loads((script.parent / "1.txt").read_bytes())
+        inline = base64.b64decode(recorded["blobs"][recorded["paths"][0]])
+        self.assertEqual(outcome.images, ["data:image/png;base64," + base64.b64encode(inline).decode()])
+        self.assertEqual(inline, Path(recorded["paths"][0]).read_bytes())
+        with Image.open(io.BytesIO(inline)) as picture:
+            self.assertEqual(picture.size, (1000, 1000))
+
+    async def test_oversize_request_and_image_use_existing_files_without_replay(self):
+        worker = box.Box(None)
+        gui = screen.Screen(worker, dict(kind="http", goc="http://127.0.0.1", token="fixture"))
+        actions, replies = [], []
+        blank = screen_fixtures.png(0)
+        bright = screen_fixtures.png(255)
+
+        def request(action=None):
+            if action is not None:
+                actions.append(action)
+            else:
+                return bright if actions else blank
+
+        async def write(path, payload):
+            target = Path(path)
+            target.parent.mkdir(exist_ok=True)
+            target.write_text(payload, encoding="utf-8")
+            return box.Result(0, "")
+
+        async def run(command, timeout, inline):
+            _, _, path = shlex.split(command)
+            remote = self.remote(json.loads(Path(path).read_bytes()))
+            square = remote["square"]
+            remote.update(connect=lambda _: None, http_mode=True, request=request,
+                          square=lambda raw: square(raw) + b"\0" * 2_500_000)
+            replies.append(remote["main"]())
+            return box.Result(0, json.dumps(replies[-1]))
+
+        async def read(path, max_bytes):
+            data = Path(path).read_bytes()
+            self.assertLessEqual(len(data), max_bytes)
+            return data
+
+        typed = "a" * 8_000
+        with (patch.object(worker, "write", side_effect=write) as store,
+              patch.object(worker, "run", side_effect=run) as execute,
+              patch.object(worker, "fetch", side_effect=read) as fetch):
+            outcome = await gui.act({"buoc": [screen_fixtures.step("go", typed)]}, 15)
+        self.assertTrue(outcome.ok, outcome.text)
+        execute.assert_awaited_once()
+        store.assert_awaited_once()
+        self.assertEqual(actions, [dict(type="type", text=typed)])
+        self.assertNotIn("blobs", replies[0])
+        path, = replies[0]["paths"]
+        fetch.assert_awaited_once_with(path, screen.MAX_IMAGE_BYTES)
+        self.assertEqual(base64.b64decode(outcome.images[0].split(",", 1)[1]), Path(path).read_bytes())
+
+    async def test_legacy_response_and_truncated_stdout_recover_without_replay(self):
+        worker = box.Box(None)
+        gui = screen.Screen(worker, {})
+        path = f"{box.OUT_DIR}/mh_1.png"
+        receipt = json.dumps(dict(ok=True, text="", paths=[path], doi=True, moi=True, xong=1))
+        png = screen_fixtures.png(0, width=1000, height=1000)
+        for truncated in (False, True):
+            with self.subTest(truncated=truncated):
+                output = receipt[:20] if truncated else receipt
+                with (patch.object(worker, "run", return_value=box.Result(0, output, "saved.json")) as run,
+                      patch.object(worker, "fetch", side_effect=[receipt.encode(), png] if truncated else [png]) as fetch):
+                    result = await gui.act({"buoc": [screen_fixtures.step("phim", "Down")]}, 15)
+                self.assertTrue(result.ok, result.text)
+                run.assert_awaited_once()
+                self.assertEqual([call.args[0] for call in fetch.await_args_list],
+                                 ["saved.json", path] if truncated else [path])
+
+    async def test_refresh_after_check_replaces_inline_image_or_fetches_it(self):
+        worker = box.Box(None)
+        path, checkpoint = (f"{box.OUT_DIR}/{name}" for name in ("mh_1.png", "mh_tam.png"))
+        old, updated = (screen_fixtures.png(value, width=1000, height=1000) for value in (40, 80))
+        encode = lambda png: base64.b64encode(png).decode()
+        steps = [screen_fixtures.step("chup"), screen_fixtures.step("kiem", "đúng"), screen_fixtures.step("go", "abc")]
+        first = dict(ok=True, text="", paths=[path], moi=True, xong=1,
+                     blobs={path: encode(old), checkpoint: encode(old)})
+        for data in (updated, updated[:-12], None):
+            with self.subTest(inline=data is updated, cut=data is not None and data is not updated):
+                gui = screen.Screen(worker, {})
+                gui.look = AsyncMock(return_value="")
+                last = dict(ok=True, text="", paths=[], doi=True, xong=3, cap_nhat=[path],
+                            blobs={path: encode(data)} if data else {})
+                with (patch.object(worker, "run", side_effect=[box.Result(0, json.dumps(first)),
+                                                               box.Result(0, json.dumps(last))]) as run,
+                      patch.object(worker, "fetch", return_value=updated) as fetch):
+                    result = await gui.act({"buoc": steps}, 15)
+                self.assertTrue(result.ok, result.text)
+                self.assertEqual(run.await_count, 2)
+                batches = [json.loads(base64.b64decode(shlex.split(c.args[0])[-1])) for c in run.await_args_list]
+                self.assertEqual([[s["loai"] for s in b["buoc"]] for b in batches], [["chup"], ["go"]])
+                gui.look.assert_awaited_once()
+                self.assertEqual(gui.look.await_args.args[:2], (old, "đúng"))
+                self.assertEqual(gui.count, 1)
+                self.assertEqual(result.images, ["data:image/png;base64," + encode(updated)])
+                self.assertEqual(gui.shots, list(zip(["Ảnh 1:"], result.images)))
+                if data is updated:
+                    fetch.assert_not_called()
+                else:
+                    fetch.assert_awaited_once_with(path, screen.MAX_IMAGE_BYTES)
+
+    def test_inline_image_budget_includes_exact_boundary(self):
+        remote = self.remote({"inline_imgs": True})
+        paths = [Path(box.OUT_DIR) / name for name in ("first.png", "over.png", "last.png")]
+        for path, size in zip(paths, (2_499_999, 2, 1)):
+            path.write_bytes(b"x" * size)
+        result = remote["with_images"]({}, list(map(str, paths)))
+        blobs = {path: len(base64.b64decode(data)) for path, data in result["blobs"].items()}
+        self.assertEqual(blobs, {str(paths[0]): 2_499_999, str(paths[2]): 1})
+
+    async def test_inline_command_budget_includes_exact_boundary(self):
+        worker = box.Box(None)
+        request = {"channel": {}, "buoc": [screen_fixtures.step("go", "chữ")]}
+        payload = json.dumps(dict(request, limit=12, inline_imgs=True), ensure_ascii=False).encode()
+        encoded = base64.b64encode(payload).decode()
+        for cap in (len(encoded), len(encoded) - 1):
+            with (patch.object(screen, "_INLINE_ARG_LIMIT", cap),
+                  patch.object(worker, "write", return_value=box.Result(0, "")) as write,
+                  patch.object(worker, "run", return_value=box.Result(0, "{}")) as run):
+                await screen._invoke(worker, request, 12)
+            run.assert_awaited_once()
+            args = shlex.split(run.await_args.args[0])[2:]
+            if cap == len(encoded):
+                self.assertEqual(args, ["--b64", encoded])
+                write.assert_not_called()
+            else:
+                self.assertEqual(args, [f"{box.OUT_DIR}/man_hinh.json"])
+                write.assert_awaited_once_with(args[0], payload.decode())
+
+    def test_http_reuses_drained_connection_reopens_and_never_retries_post(self):
+        server, channel = self.channel()
+        remote = self.remote({})
+        remote["connect"](channel)
+        request = remote["request"]
+        server.close_after = {2}
+        server.drop_after = {3}
+        for _ in range(4):
+            self.assertTrue(request().startswith(b"\x89PNG"))
+        first, second, third, fourth = [addr for method, addr in server.requests if method == "GET"]
+        self.assertEqual(first, second)
+        self.assertEqual(len({second, third, fourth}), 3)
+
+        server.lose_post = True
+        action = dict(type="key", keys=["Return"])
+        with self.assertRaises((OSError, http.client.HTTPException)):
+            request(action)
+        self.assertEqual(server.actions, [action])
+        self.assertIsNone(remote["conn"])
+        self.assertTrue(request().startswith(b"\x89PNG"))
+        post, next_get = server.requests[-2:]
+        self.assertEqual(post, ("POST", fourth))
+        self.assertEqual(next_get[0], "GET")
+        self.assertNotEqual(next_get[1], fourth)
+
+    def test_pillow_geometry_and_legacy_resize(self):
+        remote = self.remote({})
+        source = Image.new("L", (321, 161))
+        source.paste(255, (161, 0, 321, 161))
+        raw = io.BytesIO()
+        source.save(raw, "PNG")
+        raw = raw.getvalue()
+        with patch.object(remote["subprocess"], "run", side_effect=AssertionError("Pillow should stay in process")):
+            frame = remote["Frame"](raw)
+            squared = remote["square"](raw)
+        self.assertEqual((frame.w, frame.h, frame.stride), (321, 161, 161))
+        self.assertEqual((len(frame.full), len(frame.gray)), (321 * 161, 161 * 81))
+        self.assertEqual(frame.point(500, 500), (160, 80))
+        self.assertEqual(frame.point(1000, 1000), (320, 160))
+        with Image.open(io.BytesIO(squared)) as picture:
+            self.assertEqual(picture.size, (1000, 1000))
+            self.assertEqual(picture.convert("L").getpixel((100, 500)), 0)
+            self.assertEqual(picture.convert("L").getpixel((900, 500)), 255)
+
+        remote["Image"] = None
+        with patch.object(remote["subprocess"], "run", return_value=SimpleNamespace(stdout=squared)) as convert:
+            self.assertEqual(remote["square"](raw), squared)
+            self.assertIn("1000x1000!", convert.call_args.args[0])
+        with patch.object(remote["subprocess"], "run", side_effect=FileNotFoundError):
+            self.assertEqual(remote["square"](squared), squared)
+            with self.assertRaisesRegex(ValueError, "1000x1000"):
+                remote["square"](raw)
+
+        with (patch.object(remote["shutil"], "which", return_value="convert"),
+              patch.dict(remote, {"run": Mock(return_value=frame.gray)})):
+            full = Path(box.OUT_DIR) / "mh_xam"
+            full.write_bytes(frame.full)
+            self.assertEqual(remote["grays"](raw), (frame.full, frame.gray))
+            self.assertIn("161x81!", remote["run"].call_args.args)
+        edge, error = screen._read_steps([screen_fixtures.step("bam", x=1000, y=0)])
+        self.assertEqual((edge[0]["x"], edge[0]["y"], error), (1000, 0, ""))
+        for x in (1000.1, "9" * 350):
+            with self.subTest(x=x):
+                self.assertIn("ngoài ảnh", screen._read_steps([screen_fixtures.step("bam", x=x)])[1])
+
+    def test_fast_settle_needs_two_matching_frames_and_falls_back_on_motion(self):
+        remote = self.remote({})
+        frame = remote["Frame"]
+        before, changed, later = [frame(screen_fixtures.png(value)) for value in (0, 100, 255)]
+        remote["http_mode"] = True
+        for step in (("go", "chữ"), ("phim", "Down"), ("cuon_xuong", "3"), ("cuon_len", "3")):
+            self.assertTrue(remote["fast_step"](*step))
+        self.assertFalse(remote["fast_step"]("phim", "Return"))
+
+        now, sleeps = 0.0, []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+            sleeps.append(seconds)
+
+        remote.update(time=SimpleNamespace(monotonic=lambda: now, sleep=sleep), deadline=10)
+        remote["shot"] = Mock(side_effect=[changed, frame(changed.png)])
+        result = remote["stable"](fast=True, before=before)
+        self.assertEqual((result.png, result.settled), (changed.png, True))
+        self.assertEqual(sleeps, [0.12, 0.12])
+
+        sleeps.clear()
+        remote["shot"] = Mock(side_effect=[changed, later, frame(later.png), frame(later.png)])
+        result = remote["stable"](fast=True, before=before)
+        self.assertEqual((result.png, result.settled), (later.png, True))
+        self.assertEqual(sleeps, [0.12, 0.12, 0.3, 0.25])
+
+    def test_pillow_geometry_for_fields_and_row_identity_survives_saved_preview(self):
+        remote = self.remote({})
+
+        def draw(shift):
+            image = Image.new("L", (641, 321), 255)
+            pen = ImageDraw.Draw(image)
+            pen.rectangle((360, 47, 560, 80), outline=0)
+            for x in (70, 180):
+                pen.rectangle((x + shift, 60, x + shift + 4, 70), fill=0)
+            out = io.BytesIO()
+            image.save(out, "PNG")
+            return remote["Frame"](out.getvalue())
+
+        old, shifted = draw(0), draw(8)
+        x, y = old.point(700, 206)
+        self.assertEqual((x, y), (449, 66))
+        self.assertEqual(remote["field"](old, x, y), (360, 560, 48, 79, True))
+        path = Path(box.OUT_DIR) / "mh_1.png"
+        old.save(path)
+        with Image.open(path) as preview:
+            self.assertEqual(preview.size, (1000, 1000))
+        old = remote["Frame"].load(path.with_suffix(".gray"))
+        self.assertEqual(remote["field"](old, x, y), remote["field"](shifted, x, y))
+        self.assertFalse(remote["other_row"](old, old, 360, 58, 74))
+        self.assertTrue(remote["other_row"](shifted, old, 360, 58, 74))
+        raw, ink = old.rough(0, 360, 58, 74)
+        self.assertEqual(remote["groups"](ink, raw), [[70, 74], [180, 184]])
+
+    def test_clicks_wait_for_delayed_page_or_dialog_even_at_check_boundary(self):
+        for kind in ("bam", "bam_dup"):
+            with self.subTest(kind=kind):
+                remote = self.remote(dict(channel={}, start=1, tam=(kind == "bam_dup"),
+                                          buoc=[screen_fixtures.step(kind)]))
+                frame = remote["Frame"]
+                old, new = [frame(screen_fixtures.png(value)) for value in (0, 255)]
+                now = 0.0
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def shot():
+                    return old if now < 1.2 else new
+
+                remote.update(time=SimpleNamespace(monotonic=lambda: now, sleep=sleep), deadline=10,
+                              connect=lambda _: None, shot=shot, perform=Mock(return_value=""))
+                result = remote["sequence"]()
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(result["xong"], 1)
+                remote["perform"].assert_called_once()
+                path = Path(box.OUT_DIR) / "mh_tam.png" if kind == "bam_dup" else result["paths"][0]
+                with Image.open(path) as picture:
+                    self.assertEqual(picture.size, (1000, 1000))
+                    self.assertEqual(picture.convert("L").getpixel((20, 20)), 255)
+                self.assertGreaterEqual(now, 1.45)
+
+
+class SafeguardsV2Test(fixtures.Base):
+    async def test_screen_checker_is_swift_but_ocr_keeps_the_reader_and_settings(self):
+        image = screen_fixtures.png(255)
+        responses = [fixtures.ok("ĐÚNG"), fixtures.ok('{"trang":[{"so":1,"noi_dung":"bản chép"}]}')]
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "fixture/v-pro,fixture/v-swift"}):
+            client = self.gateway(responses, model="fixture/v-pro")
+        self.addAsyncCleanup(client.close)
+        log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
+        session = desk.Desk(None, None, client, log, "Đề", time.monotonic() + 100)
+        self.assertIs(session.checker.pacer, client.sibling("v-swift").pacer)
+        self.assertIs(session.reader.pacer, client.pacer)
+        self.assertIsNot(session.checker.pacer, session.reader.pacer)
+        self.assertEqual(await session.look(image, "đúng mục", 40), "")
+
+        source = "/app/report.pdf"
+        saved = "/tmp/report.txt"
+
+        async def ocr(_box, reader, paths, pages, deadline, on_reply, **options):
+            self.assertIs(reader, session.reader)
+            self.assertEqual((paths, pages, deadline), ([source], "", session.deadline - 30))
+            self.assertEqual(options, dict(max_images=None, seen=session.copies, force=False, task="Đề"))
+            got = await docs.transcribe(reader, [(1, image)], deadline, on_reply=on_reply)
+            return docs.Reading(got[1], True, saved=saved, done={source: [1]}, off={source: [2]}, total={source: 2})
+
+        with patch.object(docs, "read", side_effect=ocr):
+            outcome = await session._read({"paths": [source]})
+        self.assertEqual((outcome.text, outcome.saved), ("bản chép", saved))
+        self.assertIn("trang 2", session.gaps[source])
+        self.assertTrue(session.unread)
+        verifier, reader = [body for _, body in self.requests]
+        self.assertEqual((verifier["model"], reader["model"]), ("fixture/v-swift", "fixture/v-pro"))
+        self.assertEqual((verifier["max_tokens"], reader["max_tokens"]), (300, 16384))
+        self.assertEqual(reader["response_format"], docs._FORMAT)
+        for body in (verifier, reader):
+            self.assertNotIn("reasoning_effort", body)
+            self.assertNotIn("chat_template_kwargs", body)
+
+        with patch.dict(os.environ, {"VNPTAI_MODELS": ""}):
+            pro_only = self.gateway([fixtures.ok("ĐÚNG")], model="fixture/v-pro")
+        self.addAsyncCleanup(pro_only.close)
+        alone = desk.Desk(None, None, pro_only, log, "Đề", time.monotonic() + 100)
+        self.assertIs(alone.checker, alone.reader)
+        self.assertEqual(await alone.look(image, "đúng mục", 40), "")
+        self.assertEqual(self.requests[-1][1]["model"], "fixture/v-pro")
+
+    async def test_web_deadline_caps_only_the_read_commands(self):
+        worker = SimpleNamespace(run=AsyncMock(return_value=box.Result(0, "[]")),
+                                 write=AsyncMock(return_value=box.Result(0, "")))
+        session = web.Web(worker)
+        self.assertIsNone(session.deadline)
+        await session.collect("rows.json", "", [])
+        self.assertEqual(worker.run.await_args.args[1], 120)
+        session.deadline = 118.9
+        with patch.object(web, "time", SimpleNamespace(monotonic=lambda: 100)):
+            for kind in ("do", "xem", "bo", "tai", "form", "thu", "so"):
+                await session._run(kind)
+                self.assertEqual(worker.run.await_args.args[1], 13, kind)
+            await session.probe(8)
+            self.assertEqual(worker.run.await_args.args[1], 8)
+            await session.send("plan.json", 40)
+            self.assertEqual(worker.run.await_args.args[1], 53)
+            await session.mark([])
+            self.assertEqual(worker.run.await_args.args[1], 10)
+            await session._run("song", limit=15)
+            self.assertEqual(worker.run.await_args.args[1], 15)
+            session.deadline = 101
+            await session.ledger()
+            self.assertEqual(worker.run.await_args.args[1], 1)
+            session.deadline = 100.1
+            for kind in ("do", "xem", "bo", "tai", "form", "thu", "so"):
+                await session._run(kind)
+                self.assertAlmostEqual(worker.run.await_args.args[1], 0.1)
+            worker.run.reset_mock()
+            for deadline in (100, 99):
+                session.deadline = deadline
+                for kind in ("do", "xem", "bo", "tai", "form", "thu", "so"):
+                    expired = await session._run(kind)
+                    self.assertFalse(expired.ok)
+                    self.assertIn("Hết giờ", expired.text)
+            worker.run.assert_not_called()
+            await session.send("plan.json", 40)
+            self.assertEqual(worker.run.await_args.args[1], 53)
+
+    async def test_agent_continues_after_open_failure_with_original_screen_deadline(self):
+        connected = screen.Screen(None, {})
+        connected.first = AsyncMock(return_value=Outcome("màn hình"))
+        browser = web.Web(None)
+        start = self.clock.monotonic()
+        with (patch.object(agent.Screen, "detect", return_value=connected),
+              patch.object(agent.Web, "start", return_value=browser),
+              patch.object(desk.Desk, "_app_files", return_value=[]),
+              patch.object(desk.Desk, "open", side_effect=OSError("OCR failed")) as opened,
+              patch.object(desk.Desk, "salvage") as saved):
+            trajectory, _ = await self.play([fixtures.FINISH], time_budget=100, flow="quyet")
+        opened.assert_awaited_once()
+        saved.assert_awaited_once()
+        self.assertAlmostEqual(browser.deadline, start + 120, delta=1)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual((self.requests[0][1]["reasoning_effort"], self.requests[0][1]["thinking_token_budget"]), ("low", 600))
+        self.assertTrue(any("xong" in s["message"] for s in trajectory["steps"] if s.get("message")))
+
+        self.requests.clear()
+        with (patch.object(agent.Screen, "detect", return_value=None),
+              patch.object(agent.Web, "start", return_value=None),
+              patch.object(desk.Desk, "open", side_effect=OSError("OCR failed")),
+              patch.object(desk.Desk, "decide_now") as eager):
+            await self.play([fixtures.FINISH], time_budget=100, flow="quyet")
+        eager.assert_not_called()
+        self.assertIn("Đề thử", self.requests[0][1]["messages"][1]["content"])
+
+    async def test_salvage_missing_outputs_only_copies_available_files(self):
+        worker = SimpleNamespace(run=AsyncMock(return_value=box.Result(0, "/app/output/partial.txt")))
+        browser = SimpleNamespace(send=AsyncMock())
+        saved = decide.STAGE + "/app/output/saved.txt"
+        partial = decide.STAGE + "/app/output/partial.txt"
+        plan = [dict(ma="job", than='{"amount":0}')]
+        last = decide._Run(ok=True, plan=plan, jobs=1, ops="sqlite3 records.db", files=[partial], saved=[saved])
+        verdict = await decide.salvage(worker, browser, last, "Ghi /app/output/saved.txt và /app/output/required.txt.",
+                                       time.monotonic() + 100)
+        self.assertTrue(verdict.ok)
+        self.assertFalse(verdict.complete or verdict.clear or verdict.sent)
+        self.assertIn("thiếu tệp đề đòi: /app/output/required.txt", verdict.text)
+        self.assertNotIn("thiếu tệp đề đòi: /app/output/saved.txt", verdict.text)
+        self.assertEqual((last.plan, last.jobs, last.ops, last.saved), (plan, 1, "sqlite3 records.db", [saved, partial]))
+        worker.run.assert_awaited_once()
+        self.assertIn("cp -r", worker.run.await_args.args[0])
+        self.assertNotIn(decide.OPS, worker.run.await_args.args[0])
+        browser.send.assert_not_called()
+
+    async def test_salvage_blocks_only_whole_placeholders_even_past_preview_limit(self):
+        browser = SimpleNamespace(send=AsyncMock(return_value=[dict(ma="job", trang_thai="DA_GUI")]),
+                                  dry_run=AsyncMock(return_value=[dict(ma="job", ok=True, than='{"truncated":"')]))
+        worker = SimpleNamespace(run=AsyncMock(return_value=box.Result(0, "")))
+        until = time.monotonic() + 100
+        for value in ("TODO", " PLACEHOLDER ", "XXX", "<...>", "<mã cần điền>", "...", "…", "todo"):
+            with self.subTest(value=value):
+                plan = [dict(ma="job", than=json.dumps({"rows": [{"cell": value}]}))]
+                verdict = await decide.salvage(worker, browser, decide._Run(ok=True, plan=plan, jobs=1, ops="change"), "Đề", until)
+                self.assertFalse(verdict.complete or verdict.clear or verdict.sent)
+                self.assertIn("kế hoạch còn giá trị giữ chỗ", verdict.text)
+                browser.send.assert_not_called()
+                worker.run.assert_not_called()
+
+        raw = json.dumps([dict(ma="job", json={"note": "x" * 650, "rows": [dict(cell="TODO")]})])
+        _, plan, ok = await decide._check_plan(browser, raw)
+        self.assertTrue(ok)
+        verdict = await decide.salvage(worker, browser, decide._Run(ok=True, plan=plan, jobs=1), "Đề", until)
+        self.assertIn("kế hoạch còn giá trị giữ chỗ", verdict.text)
+        browser.send.assert_not_called()
+
+        body = {"TODO": 0, "cells": [0, "0", "TODO item", "ID-XXX", "note ... more", "<tag>content</tag>", "đang … sửa"]}
+        plan = [dict(ma="job", than=json.dumps(body))]
+        verdict = await decide.salvage(worker, browser, decide._Run(ok=True, plan=plan, jobs=1, ops="change"), "Đề", until)
+        self.assertTrue(verdict.complete and verdict.clear and verdict.sent)
+        browser.send.assert_awaited_once()
+        worker.run.assert_awaited_once()
+        self.assertIn(decide.OPS, worker.run.await_args.args[0])
+
+    async def test_salvage_rejects_placeholder_from_normalized_form_body(self):
+        remote = {"__file__": str(self.root / "web.py"), "__name__": "fixture"}
+        exec(web._LIB, remote)
+        raw_body = dict(note="x" * 800)
+        prepared = dict(truong=dict(raw_body, z_default=["TODO"]), doi=[], tep={}, danh={})
+        remote.update(chuan_bi=lambda job: (prepared, []), so=lambda: [],
+                      encode=lambda r, job: ("key",), khoa_neu=lambda job, r: "next",
+                      khoa_khai=lambda job, r: "check", hide=lambda s: s,
+                      KIEM=self.root / "checked.json")
+        job = dict(ma="job", truong=raw_body)
+        checks = remote["thu"]([job])
+        self.assertTrue(checks[0]["ok"], checks)
+        self.assertNotIn("TODO", checks[0]["than"])
+        browser = SimpleNamespace(dry_run=AsyncMock(return_value=checks), send=AsyncMock())
+        worker = SimpleNamespace(run=AsyncMock())
+        _, plan, ok = await decide._check_plan(browser, json.dumps([job]))
+        self.assertTrue(ok)
+        result = await decide.salvage(worker, browser, decide._Run(ok=True, plan=plan, jobs=1), "Đề", time.monotonic() + 100)
+        self.assertIn("kế hoạch còn giá trị giữ chỗ", result.text)
+        browser.send.assert_not_called()
+
+    async def test_failed_v_pro_thinking_recovery_is_bounded_and_requires_first_tools(self):
+        self.clock.track_elapsed = False
+        until = self.clock.monotonic() + 400
+        fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
+        note = "Đối chiếu phần tiếp"
+        chot = fixtures.ok(calls=[fixtures.call("chot", {"viec_con_lai": [note]})])
+        view = fixtures.ok(calls=[fixtures.call("xem", {"command": "echo evidence"})])
+
+        def fail_pro():
+            self.clock.offset = 365
+            return rejected("invalid parameter", "invalid_parameter")
+
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "fixture/v-flash"}):
+            client = self.gateway([fail_pro, view, chot], model="fixture/v-pro")
+        self.addAsyncCleanup(client.close)
+        worker = SimpleNamespace(run=AsyncMock(return_value=box.Result(0, "evidence")))
+        log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
+        session = desk.Desk(worker, None, client, log, "Đề", until)
+        session.last.ok = True
+        with (patch.object(desk, "time", fake_time), patch.object(decide, "time", fake_time),
+              patch.object(session, "_gather", return_value="data"),
+              patch.object(decide.History, "room", return_value=4096)):
+            outcome = await session._decide({})
+        self.assertTrue(outcome.ok, outcome.text)
+        self.assertEqual(session.todo, [note])
+        self.assertIn(note, outcome.text)
+        pro, first, second = [body for _, body in self.requests]
+        self.assertEqual([p["model"] for p in (pro, first, second)], ["fixture/v-pro", "fixture/v-flash", "fixture/v-flash"])
+        self.assertEqual(pro["reasoning_effort"], "low")
+        self.assertEqual(first["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual((first["tool_choice"], first["max_tokens"]), ("required", 8192))
+        self.assertEqual((second["tool_choice"], second["max_tokens"]), ("auto", 4096))
+        self.assertTrue(first["tools"])
+        self.assertLessEqual(max(self.timeouts[1:]), 30)
+
+    async def test_recovery_respects_clean_v_pro_missing_flash_and_short_time(self):
+        self.clock.track_elapsed = False
+        until = self.clock.monotonic() + 400
+        fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
+        for models, good, left in (("fixture/v-flash", True, 400), ("", False, 80),
+                                   ("fixture/v-flash", False, 24), ("fixture/v-flash", False, 25)):
+            with self.subTest(models=models, success=good, left=left):
+                self.clock.offset = 0
+                self.requests.clear()
+
+                def respond():
+                    self.clock.offset = 400 - left
+                    return fixtures.ok(calls=[fixtures.call("chot", {})]) if good else rejected("invalid parameter", "invalid_parameter")
+
+                with patch.dict(os.environ, {"VNPTAI_MODELS": models}):
+                    client = self.gateway([respond], model="fixture/v-pro")
+                self.addAsyncCleanup(client.close)
+                log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
+                session = desk.Desk(None, None, client, log, "Đề", until)
+                session.last.ok = good
+                with (patch.object(desk, "time", fake_time), patch.object(decide, "time", fake_time),
+                      patch.object(session, "_gather", return_value="data")):
+                    outcome = await session._decide({})
+                self.assertEqual((outcome.ok, outcome.finished), (good, good))
+                self.assertEqual([body["model"] for _, body in self.requests], ["fixture/v-pro"])
+
+    async def test_expired_v_pro_session_enters_r9_just_above_25_seconds(self):
+        self.clock.track_elapsed = False
+        until = self.clock.monotonic() + 400
+        fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
+        def last_error():
+            self.clock.offset = 374.99
+            return fixtures.err(500)
+
+        chot = fixtures.ok(calls=[fixtures.call("chot", {})])
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "fixture/v-swift,fixture/v-flash"}):
+            client = self.gateway([last_error, chot], model="fixture/v-pro")
+        self.addAsyncCleanup(client.close)
+        log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
+        session = desk.Desk(None, None, client, log, "Đề", until)
+        session.last.ok = True
+        with (patch.object(desk, "time", fake_time), patch.object(decide, "time", fake_time),
+              patch.object(session, "_gather", return_value="data")):
+            result = await session._decide({})
+        self.assertTrue(result.finished, result.text)
+        primary, rescue = [body for _, body in self.requests]
+        self.assertEqual((primary["model"], primary["tool_choice"], primary["reasoning_effort"]),
+                         ("fixture/v-pro", "auto", "low"))
+        self.assertEqual((rescue["model"], rescue["tool_choice"]), ("fixture/v-flash", "required"))
+        self.assertEqual(rescue["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertGreaterEqual(rescue["max_tokens"], 8192)
+        self.assertEqual(client.models, ["fixture/v-pro", "fixture/v-swift", "fixture/v-flash"])
