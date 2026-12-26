@@ -14,7 +14,7 @@ import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, call, patch
 
 import openai
 from harbor.models.agent.context import AgentContext
@@ -1054,24 +1054,30 @@ class SafeguardsV2Test(fixtures.Base):
         fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
         note = "Đối chiếu phần tiếp"
         chot = fixtures.ok(calls=[fixtures.call("chot", {"viec_con_lai": [note]})])
-        view = fixtures.ok(calls=[fixtures.call("xem", {"command": "echo evidence"})])
+        run = fixtures.ok(calls=[fixtures.call("chay", {"ma_python": "print('fixture')"})])
 
         def fail_pro():
             self.clock.offset = 365
             return rejected("invalid parameter", "invalid_parameter")
 
+        async def run_flash(_worker, _web, _code, last, *_rest):
+            self.assertFalse(last.ok)
+            last.ok, last.nothing, last.fixing = True, True, False
+            return "Fixture run succeeded"
+
         with patch.dict(os.environ, {"VNPTAI_MODELS": "fixture/v-flash"}):
-            client = self.gateway([fail_pro, view, chot], model="fixture/v-pro")
+            client = self.gateway([fail_pro, run, chot], model="fixture/v-pro")
         self.addAsyncCleanup(client.close)
-        worker = SimpleNamespace(run=AsyncMock(return_value=box.Result(0, "evidence")))
         log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
-        session = desk.Desk(worker, None, client, log, "Đề", until)
-        session.last.ok = True
+        session = desk.Desk(None, None, client, log, "Đề", until)
         with (patch.object(desk, "time", fake_time), patch.object(decide, "time", fake_time),
               patch.object(session, "_gather", return_value="data"),
+              patch.object(decide, "_try", side_effect=run_flash),
+              patch.object(session, "_ask", wraps=session._ask) as ask,
               patch.object(decide.History, "room", return_value=4096)):
             outcome = await session._decide({})
         self.assertTrue(outcome.ok, outcome.text)
+        self.assertEqual(ask.await_args_list[1:], [call("v-flash", "on", "data", reserve=5, first_required=True)])
         self.assertEqual(session.todo, [note])
         self.assertIn(note, outcome.text)
         pro, first, second = [body for _, body in self.requests]
@@ -1083,12 +1089,165 @@ class SafeguardsV2Test(fixtures.Base):
         self.assertTrue(first["tools"])
         self.assertLessEqual(max(self.timeouts[1:]), 30)
 
+    async def test_failed_v_pro_preserves_usable_run_for_finalize_or_salvage(self):
+        self.clock.track_elapsed = False
+        until = self.clock.monotonic() + 400
+        fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
+        code = "print('fixture')"
+        output = f"/app/output/{self.root.name}.txt"
+        shown = "Staged fixture result"
+        for left, models in ((45.01, "fixture/v-flash"), (45.01, "fixture/v-swift"),
+                             (45, "fixture/v-flash"), (44.99, "fixture/v-flash"),
+                             (25.01, "fixture/v-flash"), (25, "fixture/v-flash"), (24.99, "fixture/v-flash")):
+            with self.subTest(left=left, models=models):
+                self.clock.offset = 0
+                self.requests.clear()
+                run = fixtures.ok(calls=[fixtures.call("chay", {"ma_python": code})])
+                chot = fixtures.ok(calls=[fixtures.call("chot", {})])
+                with patch.dict(os.environ, {"VNPTAI_MODELS": models}):
+                    client = self.gateway([run, chot], model="fixture/v-pro")
+                self.addAsyncCleanup(client.close)
+                worker = SimpleNamespace(run=AsyncMock(return_value=box.Result(0, output)))
+                log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
+                session = desk.Desk(worker, None, client, log, f"Ghi {output}", until)
+                prior = session.last
+
+                async def run_pro(_worker, _web, _code, last, *_rest):
+                    last.ok, last.fixing = True, False
+                    last.files = [decide.STAGE + output]
+                    self.clock.offset = 400 - left
+                    return shown
+
+                with (patch.object(desk, "time", fake_time), patch.object(decide, "time", fake_time),
+                      patch.object(session, "_gather", return_value="data"),
+                      patch.object(decide, "_try", side_effect=run_pro) as run_script,
+                      patch.object(session, "_ask", wraps=session._ask) as ask,
+                      patch.object(decide, "salvage", wraps=decide.salvage) as salvage):
+                    outcome = await session._decide({})
+
+                self.assertTrue(outcome.finished, outcome.text)
+                self.assertEqual((prior.ok, prior.half, prior.code, prior.shown), (True, False, code, shown))
+                self.assertEqual(session.last.saved, [decide.STAGE + output])
+                run_script.assert_awaited_once()
+                if left > 45 and models == "fixture/v-flash":
+                    self.assertEqual(ask.await_args_list[1:], [call("v-flash", "off", "data")])
+                    salvage.assert_not_awaited()
+                    self.assertEqual([body["model"] for _, body in self.requests], ["fixture/v-pro", "fixture/v-flash"])
+                    request = self.requests[1][1]
+                    self.assertNotIn("chat_template_kwargs", request)
+                    self.assertEqual(request["temperature"], 0.7)
+                    self.assertIn(shown, request["messages"][1]["content"])
+                    self.assertIn("gọi `chot` ngay, không chạy lại", request["messages"][1]["content"])
+                else:
+                    self.assertEqual(ask.await_count, 1)
+                    self.assertEqual([body["model"] for _, body in self.requests], ["fixture/v-pro"])
+                    salvage.assert_awaited_once_with(worker, None, prior, session.instruction, until, client, log)
+                    self.assertIs(salvage.await_args.args[2], prior)
+                    self.assertIn("harness nhận kết quả", outcome.text)
+
+    async def test_reserve_after_successful_pro_run_salvages_all_staged_files(self):
+        self.clock.track_elapsed = False
+        until = self.clock.monotonic() + 400
+        fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
+        work = self.root / "work"
+        stage = work / "stage"
+        outputs = {f"fixture-{i:02d}.xlsx": f"fixture {i}\n".encode() for i in range(25)}
+        code = ("from pathlib import Path\n"
+                f"for name, content in {outputs!r}.items():\n"
+                "    (Path('stage/app/output') / name).write_bytes(content)\n"
+                "print('fixture complete')\n")
+        instruction = "Ghi các tệp " + ", ".join(f"/app/output/{name}" for name in outputs)
+        run = fixtures.ok(calls=[fixtures.call("chay", {"ma_python": code})])
+        rewrite = fixtures.ok(calls=[fixtures.call("chay", {"ma_python": "print('unexpected rewrite')"})])
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "fixture/v-flash"}):
+            client = self.gateway([run, rewrite], model="fixture/v-pro")
+        self.addAsyncCleanup(client.close)
+        worker = box.Box(fixtures.FakeEnv(self.root))
+        log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
+        session = desk.Desk(worker, None, client, log, instruction, until)
+        prior = session.last
+        run_script = decide._try
+
+        async def cross_reserve(*args):
+            shown = await run_script(*args)
+            self.assertIn("exit=0", shown)
+            self.assertTrue(prior.ok, shown)
+            self.assertFalse(prior.half)
+            self.assertEqual(len(prior.files), len(outputs))
+            self.assertFalse((self.root / "app" / "output").exists())
+            self.clock.offset = 365
+            return shown
+
+        with (patch.object(desk, "time", fake_time), patch.object(decide, "time", fake_time),
+              patch.multiple(decide, ROOT=self.root.as_posix(), WORK=work.as_posix(), STAGE=stage.as_posix(),
+                             PLAN=(work / "plan.json").as_posix(), OPS=(work / "ops.sh").as_posix()),
+              patch.object(session, "_gather", return_value="data"),
+              patch.object(decide, "_try", side_effect=cross_reserve) as ran,
+              patch.object(decide, "salvage", wraps=decide.salvage) as salvage):
+            outcome = await session._decide({})
+
+        self.assertTrue(outcome.finished, outcome.text)
+        self.assertIn("harness nhận kết quả", outcome.text)
+        ran.assert_awaited_once()
+        self.assertEqual([body["model"] for _, body in self.requests], ["fixture/v-pro"])
+        salvage.assert_awaited_once_with(worker, None, prior, instruction, until, client, log)
+        self.assertIs(salvage.await_args.args[2], prior)
+        self.assertCountEqual(session.last.saved, [(stage / "app" / "output" / name).as_posix() for name in outputs])
+        self.assertEqual({path.name: path.read_bytes() for path in (self.root / "app" / "output").iterdir()}, outputs)
+
+    async def test_salvage_still_blocks_unfinished_edits_with_side_effects(self):
+        self.clock.track_elapsed = False
+        until = self.clock.monotonic() + 400
+        fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
+        run = fixtures.ok(calls=[fixtures.call("chay", {"ma_python": "print('fixture')"})])
+        invalid = fixtures.ok(calls=[fixtures.call("chay", "invalid arguments")])
+
+        def fail_pro():
+            self.clock.offset = 365
+            return rejected("invalid parameter", "invalid_parameter")
+
+        for fields in ({"jobs": 1, "plan": [{"ma": "fixture"}]}, {"ops": "echo fixture"}):
+            with self.subTest(fields=fields):
+                self.clock.offset = 0
+                self.requests.clear()
+                with patch.dict(os.environ, {"VNPTAI_MODELS": "fixture/v-flash"}):
+                    client = self.gateway([run, invalid, fail_pro], model="fixture/v-pro")
+                self.addAsyncCleanup(client.close)
+                worker = SimpleNamespace(run=AsyncMock())
+                browser = SimpleNamespace(send=AsyncMock())
+                log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
+                session = desk.Desk(worker, browser, client, log, "Đề", until)
+                prior = session.last
+
+                async def run_pro(_worker, _web, _code, last, *_rest):
+                    last.ok, last.fixing = True, False
+                    for name, value in fields.items():
+                        setattr(last, name, value)
+                    return "Fixture run succeeded"
+
+                with (patch.object(desk, "time", fake_time), patch.object(decide, "time", fake_time),
+                      patch.object(session, "_web_state", return_value=[]),
+                      patch.object(session, "_gather", return_value="data"),
+                      patch.object(decide, "_try", side_effect=run_pro) as ran,
+                      patch.object(decide, "salvage", wraps=decide.salvage) as salvage):
+                    outcome = await session._decide({})
+
+                self.assertFalse(outcome.ok or outcome.finished, outcome.text)
+                self.assertEqual((prior.ok, prior.half, prior.fixing), (True, False, True))
+                self.assertIs(session.last, prior)
+                self.assertEqual([body["model"] for _, body in self.requests], ["fixture/v-pro"] * 3)
+                ran.assert_awaited_once()
+                salvage.assert_awaited_once_with(worker, browser, prior, session.instruction, until, client, log)
+                self.assertNotIn("harness nhận kết quả", outcome.text)
+                worker.run.assert_not_awaited()
+                browser.send.assert_not_awaited()
+
     async def test_recovery_respects_clean_v_pro_missing_flash_and_short_time(self):
         self.clock.track_elapsed = False
         until = self.clock.monotonic() + 400
         fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
         for models, good, left in (("fixture/v-flash", True, 400), ("", False, 80),
-                                   ("fixture/v-flash", False, 24), ("fixture/v-flash", False, 25)):
+                                   ("fixture/v-flash", False, 24.99), ("fixture/v-flash", False, 25)):
             with self.subTest(models=models, success=good, left=left):
                 self.clock.offset = 0
                 self.requests.clear()
@@ -1109,7 +1268,7 @@ class SafeguardsV2Test(fixtures.Base):
                 self.assertEqual((outcome.ok, outcome.finished), (good, good))
                 self.assertEqual([body["model"] for _, body in self.requests], ["fixture/v-pro"])
 
-    async def test_expired_v_pro_session_enters_r9_just_above_25_seconds(self):
+    async def test_expired_v_pro_session_with_half_run_enters_r9_just_above_25_seconds(self):
         self.clock.track_elapsed = False
         until = self.clock.monotonic() + 400
         fake_time = SimpleNamespace(time=self.clock.time, monotonic=self.clock.monotonic)
@@ -1123,7 +1282,9 @@ class SafeguardsV2Test(fixtures.Base):
         self.addAsyncCleanup(client.close)
         log = trace.Trace(self.root / "trajectory.json", agent={}, secret="")
         session = desk.Desk(None, None, client, log, "Đề", until)
-        session.last.ok = True
+        session.last.ok = session.last.half = True
+        session.last.told["chay_do"] = True  # The earlier finalize attempt already asked about the partial run.
+        self.assertIsNone(await decide.salvage(None, None, session.last, session.instruction, until))
         with (patch.object(desk, "time", fake_time), patch.object(decide, "time", fake_time),
               patch.object(session, "_gather", return_value="data")):
             result = await session._decide({})

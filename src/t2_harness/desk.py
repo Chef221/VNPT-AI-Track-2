@@ -453,10 +453,10 @@ class Desk:
             verdict = await self._ask(self.model, self.level, data, 90 if self._left() >= 300 else 70)
         if verdict is None:
             verdict = await self._ask("v-flash", "off", data)
-        elif verdict.failed and not verdict.filtered:
-            if self.model.rsplit("/", 1)[-1] == "v-pro":
-                if self._left() > 25 and any(
-                        name.rsplit("/", 1)[-1] == "v-flash" for name in getattr(self.gateway, "models", ())):
+        elif verdict.failed and not verdict.filtered and any(
+                name.rsplit("/", 1)[-1] == "v-flash" for name in getattr(self.gateway, "models", ())):
+            if self.model.rsplit("/", 1)[-1] == "v-pro" and (not self.last.ok or self.last.half):
+                if self._left() > 25:
                     verdict = await self._ask("v-flash", "on", data, reserve=5, first_required=True)
             elif self._left() > 45:
                 verdict = await self._ask("v-flash", "off", data)
