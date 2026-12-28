@@ -34,7 +34,7 @@ _DESCRIBE = r"""echo "Tệp trong /app (số byte, đường dẫn):"
 find -L /app \( -name .git -o -name node_modules \) -prune -o -type f -printf '%s %p\n' 2>/dev/null | sort -k2 > @OUT/files
 head -n 60 @OUT/files; n=$(wc -l < @OUT/files); [ "$n" -gt 60 ] && echo "... và $((n - 60)) tệp nữa"
 e=$(find -L /app -type d -empty 2>/dev/null | head -n 10 | tr '\n' ' '); [ -n "$e" ] && echo "Thư mục rỗng: $e"
-printf 'Lệnh có sẵn:'; for t in python3 pdftotext pdftoppm libreoffice convert tesseract jq curl unzip iconv sqlite3 \
+printf 'Lệnh có sẵn:'; for t in python3 pdftotext pdftoppm libreoffice convert jq curl unzip iconv sqlite3 \
 node xdotool; do command -v $t > /dev/null && printf ' %s' $t; done; echo
 printf 'Gói Python ngoài thư viện chuẩn: '
 python3 -m pip list --format=freeze --disable-pip-version-check 2>/dev/null | cut -d= -f1 | tr '\n' ' '; echo"""

@@ -444,6 +444,7 @@ _PROMPT = """Chép lại nguyên văn từng trang, đủ mọi dòng, đúng t�
 - Con dấu ghi trên một dòng riêng: [DẤU: chữ trong dấu]. Chữ ký: [CHỮ KÝ: tên nếu đọc được]. Chỗ ký hoặc đóng dấu còn trống: [TRỐNG: tên chỗ đó]. Chữ viết tay: [VIẾT TAY: nội dung].
 - Dấu hiệu khác làm thay đổi hiệu lực của trang hay của dòng: [GHI NHẬN: mô tả ngắn].
 - Chỗ không đọc chắc: [KHÔNG RÕ: phần đoán được].
+- Phiếu viết tay có cả số tiền bằng số và bằng chữ: chép nguyên văn cả hai và kiểm tra kỹ từng chữ số, họ tên.
 - Riêng ảnh chụp không phải trang giấy (hàng hóa, hiện trường, đồng hồ đo, biển báo, sơ đồ, biểu đồ): mô tả đủ thứ thấy được, từng vật kèm số lượng, tình trạng, vị trí, và mọi chữ, số trên đó.
 Mỗi trang trả về đúng một phần tử, 'so' là số ghi ngay trước ảnh."""
 
@@ -489,17 +490,50 @@ def _partial(raw):
         return tail
 
 
-async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000, on_reply=None) -> dict[int, str | None]:
+def _split_crops(data: bytes) -> list[tuple[str, bytes]]:
+    """Cắt 2 dải ngang chồng lấn và phóng to tối đa 1.5x để đọc kỹ chữ viết tay/số nhỏ khi gọi lại doc_anh."""
+    try:
+        import io
+        from PIL import Image
+        img = Image.open(io.BytesIO(data)).convert("RGB")
+        w, h = img.size
+        if w < 300 or h < 300:
+            return []
+        resamp = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+        out: list[tuple[str, bytes]] = []
+        for label, y0, y1 in (("nửa trên", 0, int(h * 0.58)), ("nửa dưới", int(h * 0.42), h)):
+            crop = img.crop((0, y0, w, y1))
+            cw, ch = crop.size
+            scale = min(1.5, 1400.0 / max(1, cw, ch))
+            if scale > 1.05:
+                crop = crop.resize((max(1, round(cw * scale)), max(1, round(ch * scale))), resamp)
+            buf = io.BytesIO()
+            crop.save(buf, "PNG")
+            out.append((label, buf.getvalue()))
+        return out
+    except Exception:
+        return []
+
+
+async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000, on_reply=None, zoom_detail: bool = False) -> dict[int, str | None]:
     result = {n: None for n, _ in pages}
     slots = asyncio.Semaphore(3)
 
     async def send(batch, retries=2):
         async with slots:
             content = []
+            use_zoom = bool(zoom_detail and len(batch) <= 4)
             for n, kind, data in batch:
                 url = f"data:image/{kind};base64," + base64.b64encode(data).decode()
                 content.extend([{"type": "text", "text": f"Trang {n}:"},
                                 {"type": "image_url", "image_url": {"url": url}}])
+                if use_zoom:
+                    for lbl, cdata in _split_crops(data):
+                        curl = "data:image/png;base64," + base64.b64encode(cdata).decode()
+                        content.extend([
+                            {"type": "text", "text": f"Trang {n} (phóng to {lbl} — kiểm tra kỹ từng chữ số và họ tên viết tay):"},
+                            {"type": "image_url", "image_url": {"url": curl}},
+                        ])
             messages = [{"role": "system", "content": _PROMPT}, {"role": "user", "content": content}]
             try:
                 reply = await gateway.chat(messages, None, deadline=deadline, thinking="off",
@@ -644,7 +678,7 @@ async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000,
     images = await asyncio.gather(*(fetch(p) for p in fresh))
     if fresh:
         batch = [(p["n"], data) for p, data in zip(fresh, images) if data]
-        copies |= await transcribe(gateway, batch, deadline, on_reply=on_reply)
+        copies |= await transcribe(gateway, batch, deadline, on_reply=on_reply, zoom_detail=bool(force and len(batch) <= 4))
         seen.update({(p["tep"], p["trang"]): text for p in fresh
                      if (text := copies.get(p["n"])) is not None and not text.endswith(_CUT)})
 

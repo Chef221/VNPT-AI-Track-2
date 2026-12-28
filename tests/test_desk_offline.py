@@ -188,7 +188,10 @@ class DeskTest(Base):
 
         async def keep(*args):
             """Mặc định không gọi model đọc câu trả lời của ứng dụng, có test riêng cho bước đó."""
+        async def skip_verify(*args, **kwargs):
+            return None
         self.enterContext(patch.object(decide, "_read_replies", keep))
+        self.enterContext(patch.object(decide, "_verify_before_commit", skip_verify))
         self.web = FakeWeb()
         self.enterContext(patch.object(Web, "start", return_value=self.web))
 
@@ -620,7 +623,7 @@ class DeskTest(Base):
         self.assertEqual((asked["model"].split("/")[-1], asked["reasoning_effort"]), ("v-pro", "low"))
         for text in ("P1 chứng từ: không có", "Không ghi viec.json", str(decide.STAGE), "không xem thêm được gì"):
             self.assertIn(text, asked["messages"][1]["content"])
-        self.assertEqual([t["function"]["name"] for t in asked["tools"]], ["chay", "chot", "tra_lai"])  # mọi thứ ở trên màn hình, không có gì để xem thêm
+        self.assertEqual([t["function"]["name"] for t in asked["tools"]], ["chay", "sua_ma", "chot", "tra_lai"])  # mọi thứ ở trên màn hình, không có gì để xem thêm
         self.assertEqual(acted, ["P1 chứng từ: không có", "bấm"])
         self.assertEqual(self.out.read_text(), "đúng")
         back = [r["content"] for s in trace["steps"] if s["source"] == "agent" for r in s["observation"]["results"]]

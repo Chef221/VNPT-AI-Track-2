@@ -14,7 +14,7 @@ import time
 import traceback
 from typing import Any
 
-from . import decide as decide_mod, docs
+from . import decide as decide_mod, docs, verify as verify_mod
 from .box import Box
 from .decide import MAX_INPUT, Verdict, decide
 from .gateway import Gateway, Reply
@@ -71,6 +71,8 @@ CONCLUSION = "/tmp/t2/ket_luan.txt"
 ON_SCREEN = """### Cách làm riêng cho đề này
 Phần mềm của đề chỉ dùng được bằng màn hình, đồng nghiệp sẽ bấm theo kết luận của bạn. {web}
 - Đầu chương trình đặt dữ kiện từng mục thành biến, chép đúng từng ô, kể cả ô ghi 'không có'. In lại dữ kiện này cạnh kết luận để đối chiếu.
+- Viết chương trình ngắn gọn (không lặp lại dữ kiện thành văn bản dài dòng để tránh bị cắt phản hồi do quá dài).
+- Chỉ xử lý và ghi vào tệp kết quả các bản ghi đúng trạng thái chờ xử lý trong phạm vi đề; tuyệt đối không đưa bản ghi đã xử lý lịch sử vào kết quả.
 - Ghi vào {stage}""" + CONCLUSION + """: theo đúng thứ tự phải làm, từng mục cần thao tác gì, chọn mã hay nhập giá trị nào, điều khoản nào. Nêu cả mục không được đụng tới.
 - Đề đòi tệp kết quả thì vẫn ghi dưới {stage} như thường.
 - Dữ kiện của một mục thiếu hoặc mâu thuẫn thì gọi tra_lai, nêu đúng mục và ô cần xem lại."""
@@ -113,6 +115,16 @@ LEFT_OVER = "Chưa kết thúc, còn việc giao lại phải chắc là đã l�
 TOO_EARLY = ("Bị từ chối, chưa ghi gì. Kết quả trong /app/output do `quyet` ghi sau khi đồng nghiệp tính. Dữ liệu đủ rồi thì gọi `quyet` ngay, "
              "nêu các tệp dữ liệu, không cần tự tính.")
 READ_ONLY = ("Bị từ chối, chưa ghi gì. Không thêm hay sửa tệp trong /app. Tệp tải về hay tệp tạm thì để ở " + DATA + ".")
+NEED_TINH = (
+    "Bị từ chối lần đầu (chưa ghi gì): đề màn hình này có quy định/tài liệu hoặc điều kiện cần tính chính xác, "
+    "nhưng bạn chưa gọi công cụ `tinh`. Hãy gọi `tinh` để đồng nghiệp tính bằng mã Python và ghi tệp kết quả chính xác "
+    "(nếu đề thực sự chỉ chép nguyên văn không cần áp quy định/tính toán, hãy gọi lại lệnh ghi này một lần nữa)."
+)
+GUI_FINISH_GUARD = (
+    "Chưa kết thúc được (nhắc 1 lần): chưa thấy thao tác bấm/nhập xử lý nào trên phần mềm màn hình sau khi tính kết luận. "
+    "Nếu đề yêu cầu duyệt/từ chối/lưu trên giao diện phần mềm thì hãy thực hiện bằng `man_hinh` ngay; "
+    "nếu kết luận thực sự không cần bấm thao tác nào trên màn hình thì gọi `finish` lần nữa."
+)
 WRAP_UP = ("Còn khoảng {left} giây. Nếu chưa có kết quả thì gọi `quyet` ngay với dữ liệu đang có. Có rồi thì gọi finish.")
 
 
@@ -135,7 +147,9 @@ class Desk:
         self.shots: list[tuple[str, str]] = []
         self.notes: list[str] = []  # ghi_lai của các lần xem màn hình
         # v-flash bỏ sót nét gạch ngang ở chữ viết tay, v-pro tắt suy luận thì không (bench/do_doc_anh.py).
+        # Riêng kiem_anh (CHECK) đã kiểm chứng v-swift đạt 3/3 ngang v-pro ở ~0.8s nên tách sang v-swift để giảm tải v-pro.
         self.reader = gateway.sibling(reader)
+        self.checker = gateway.sibling("v-swift") if self._has_model("v-swift") else self.reader
         self.texts: list[str] = []       # tệp chữ của các lần đọc tài liệu
         self.known: dict[str, str] = {}  # tài liệu đã đọc trọn và tệp chữ của nó
         self.fetched: dict[str, str] = {}  # tệp web_tai đã tải và mô tả
@@ -154,6 +168,13 @@ class Desk:
         self.kept = False      # chương trình đang giữ trong draft chính là bản đã chốt
         self.unlocked = False  # model thu dữ liệu được tự ghi tệp kết quả
         self.wrote = False     # và đã ghi
+        self.reasoned = False
+        self.tinh_nudged = False
+        self.gui_acted = False
+        self.gui_acted_after_tinh = False
+        self.finish_nudged = False
+        self.direct_verified = False
+        self.direct_code = "" 
         self.todo: list[str] = []  # việc phiên quyết giao lại, nhắc một lần trước khi cho kết thúc
         self.tries = self.returned = 0  # số lần quyết liền nhau chưa xong, số lần giao việc lại
 
@@ -162,6 +183,17 @@ class Desk:
         return [_read_tool("Tệp, thư mục, mẫu tên hoặc địa chỉ web của tệp" if self.web else "Tệp, thư mục hoặc mẫu tên trong máy làm việc"),
                 *([WEB_TOOL, FETCH_TOOL] if self.web else []), *([DECIDE_TOOL] if self.decides else []),
                 *([REASON_TOOL] if self.reasons else [])]
+
+    def _has_model(self, short_name: str) -> bool:
+        finder = getattr(self.gateway, "_find", None)
+        return bool(finder(short_name)) if callable(finder) else False
+
+    def _gui_needs_tinh(self) -> bool:
+        if not self.reasons or self.reasoned or self._left() <= REASON_TIME:
+            return False
+        if self.texts or self.web:
+            return True
+        return "/app/output" in self.instruction and len(self.instruction) >= 350
 
     def _left(self) -> float:
         return self.deadline - time.monotonic()
@@ -217,7 +249,26 @@ class Desk:
             if self.sent:  # nhắc đúng một lần
                 self.sent = False
                 return SENT_BEFORE
+        if self.reasons and not self.tinh_nudged and writes_output(name, raw) and self._gui_needs_tinh():
+            self.tinh_nudged = True
+            return NEED_TINH
+        if self.reasons and name == "finish" and self._left() > 60 and not self.finish_nudged and self.reasoned and not self.gui_acted_after_tinh:
+            self.finish_nudged = True
+            return GUI_FINISH_GUARD
         if not self.decides:
+            if not self.reasons:
+                self.wrote = self.wrote or writes_output(name, raw)
+                try:
+                    parsed_args = json.loads(raw or "{}")
+                except ValueError:
+                    parsed_args = {}
+                if isinstance(parsed_args, dict):
+                    if name == "write_file" and str(parsed_args.get("path") or "").endswith(".py") and isinstance(parsed_args.get("content"), str):
+                        self.direct_code = parsed_args["content"][:20_000]
+                    elif name == "run" and isinstance(parsed_args.get("command"), str):
+                        cmd = parsed_args["command"]
+                        if "python" in cmd and len(cmd) >= 200:
+                            self.direct_code = cmd[:20_000]
             return None
         writes = writes_output(name, raw)
         if not self.unlocked and early and writes:
@@ -252,6 +303,14 @@ class Desk:
             return await self._decide(args)
         if name == "tinh" and self.reasons:
             return await self._reason()
+        if (name == "finish" and not self.decides and not self.reasons
+                and not self.direct_verified and self.wrote
+                and (self.texts or self.web) and self._left() > 70
+                and self._has_model("v-swift")):
+            self.direct_verified = True
+            if issue := await self._verify_direct():
+                return Outcome(issue, ok=False)
+            return None
         return None
 
     async def _attachments(self, links: list[str], most: int = 60) -> str:
@@ -284,7 +343,11 @@ class Desk:
         if short := re.findall(r"^(?:CHƯA HẾT|CHƯA TẢI|CHƯA ĐỐI CHIẾU|CÓ THỂ THIẾU|MỚI TẢI|Lỗi ).*", got.text, re.M):
             self.gaps[source] = " ".join(short)[:700]
         if got.ok:
-            self.fetched[path] = f"Trang danh sách {', '.join(urls)[:300]} và trang chi tiết theo liên kết {args.get('theo_link')!r}"
+            brief = got.text.split("\nTệp đính kèm", 1)[0].strip()
+            self.fetched[path] = (
+                f"Trang danh sách {', '.join(urls)[:300]} và trang chi tiết theo liên kết {args.get('theo_link')!r}.\n"
+                + _clip(brief, 1600, "xem mẫu bằng xem nếu cần")
+            )
             got.text += await self._attachments(got.links)
             got.text += "\nTệp này tự chuyển cho `quyet`. Dữ liệu đã đủ thì gọi `quyet` ngay, không cần tự tính."
         return Outcome(got.text, ok=got.ok)
@@ -393,10 +456,17 @@ class Desk:
         data, verdict = "\n\n".join(parts), None
         # Chỉ xét giờ còn lại, không xét nhịp các lượt trước: nhịp đó gồm cả lúc chờ hạn mức, mà đổi sang v-flash cũng phải chờ như vậy.
         if self._left() >= PRO_NEEDS:
-            # Chừa một phiên v-flash nếu v-pro treo.
+            # Chừa thời gian cho tầng fallback nếu v-pro treo hoặc hết giờ.
             verdict = await self._ask(self.model, self.level, data, 90 if self._left() >= 300 else 70)
-        if verdict is None or verdict.failed and self._left() > 45:
-            verdict = await self._ask("v-flash", "off", data)
+        if (verdict is None or verdict.failed) and self.model != "v-swift" and self._has_model("v-swift") and self._left() > 110 and len(data) <= 75_000:
+            # Tầng 2 (đã kiểm chứng benchmark): v-swift bật thinking chính xác ngang v-pro với quy chế 2 chiều, nhanh & tách bucket TPM.
+            if verdict is not None:
+                self.last.verify_blocks = 0
+            verdict = await self._ask("v-swift", "on", data, 55 if self._left() >= 200 else 25)
+        if (verdict is None or verdict.failed) and self._left() > 45:
+            if verdict is not None:
+                self.last.verify_blocks = 0
+            verdict = await self._ask("v-flash", "on" if self._left() > 110 else "off", data)
         if verdict.failed and self._left() < 150 and not self.settled:
             verdict = await decide_mod.salvage(self.box, self.web, self.last, self.instruction, self.deadline, self.gateway, self.trace) or verdict
         if verdict.did:
@@ -464,11 +534,12 @@ class Desk:
             verdict.text += ("\nCHƯA THẤY GỬI hoặc chưa chắc đã có hiệu lực: " + ", ".join(str(r.get("ma")) for r in self.owed[:30]) +
                              ". Mở ứng dụng xem đã có hiệu lực hoặc đã được thay bằng việc khác chưa. Chưa thì gọi quyet lần nữa.")
 
-    async def look(self, image: bytes, claim: str, limit: float) -> str:
+    async def look(self, image: bytes, claim: str, limit: float = 40.0) -> str:
         """Nhìn ảnh màn hình ngay trước thao tác không hoàn tác được. Trả chuỗi rỗng khi điều model nêu đúng, còn lại là chỗ sai."""
         url = "data:image/png;base64," + base64.b64encode(image).decode()
-        reply = await self.reader.chat([{"role": "user", "content": [{"type": "text", "text": CHECK.format(claim=claim[:1000])}, {"type": "image_url", "image_url": {"url": url}}]}],
-                                       None, deadline=time.monotonic() + limit, thinking="off", max_tokens=300)
+        checker = getattr(self, "checker", self.reader)
+        reply = await checker.chat([{"role": "user", "content": [{"type": "text", "text": CHECK.format(claim=claim[:1000])}, {"type": "image_url", "image_url": {"url": url}}]}],
+                                   None, deadline=time.monotonic() + limit, thinking="off", max_tokens=300)
         self.trace.add_reply(reply, "off")["extra"]["phase"] = "kiem_anh"
         *seen, last = reply.content.strip().splitlines() or [""]
         if re.fullmatch(r"\W*(?:dòng 2\W*)?(?:DUNG|ĐÚNG)\W*", last, re.I):  # "Đúng mã phiếu, nhưng số tiền là..." vẫn là sai
@@ -485,6 +556,8 @@ class Desk:
             return Outcome(f"Bước tính dừng vì lỗi trong harness ({type(exc).__name__}: {str(exc)[:200]}). Tự tính bằng run rồi thao tác.", ok=False)
 
     async def _reason_once(self) -> Outcome:
+        self.reasoned = True
+        self.gui_acted_after_tinh = False
         files = await self._app_files() + [{"tep": path, "mo_ta": note} for path, note in self.fetched.items()]
         look = bool(self.web or files or self.known)
         parts = [ON_SCREEN.format(stage=decide_mod.STAGE, web="Việc trên màn hình thì chỉ nêu trong kết luận, việc phải gửi trên trang web thì ghi viec.json như thường."
@@ -496,7 +569,18 @@ class Desk:
         self.last = decide_mod._Run(shots=self.shots, copied=_clip("\n---\n".join(self.notes), 12_000, "phần sau có trong ảnh"))
         conclusion = shlex.quote(decide_mod.ROOT.rstrip("/") + CONCLUSION)
         await self.box.run(f"rm -f {conclusion}", 5)  # lần tính trước có thể khác dữ kiện
-        verdict = await self._ask(self.model, self.level, "\n\n".join(parts), 80, look)
+        data, verdict = "\n\n".join(parts), None
+        if self._left() >= 130:
+            reserve = min(80, max(35, int(self._left() * 0.35)))
+            verdict = await self._ask(self.model, self.level, data, reserve, look)
+        if (verdict is None or verdict.failed) and self.model != "v-swift" and self._has_model("v-swift") and self._left() > 110 and len(data) <= 75_000:
+            if verdict is not None:
+                self.last.verify_blocks = 0
+            verdict = await self._ask("v-swift", "on", data, 45 if self._left() >= 180 else 25, look)
+        if (verdict is None or verdict.failed) and self._left() > 45:
+            if verdict is not None:
+                self.last.verify_blocks = 0
+            verdict = await self._ask("v-flash", "on" if self._left() > 110 else "off", data, 25, look)
         self.sent = self.sent or verdict.sent
         if verdict.ok:
             self.draft = ""  # lần gọi sau có dữ kiện khác, không sửa tiếp chương trình này
@@ -514,7 +598,46 @@ class Desk:
         return Outcome(f"Đồng nghiệp đã tính xong. {'Đã ghi tệp ' + ', '.join(wrote[:20]) if wrote else 'Chưa ghi tệp kết quả nào'}. Thao tác trên màn hình thì chưa làm, bạn làm theo đúng "
                        "kết luận này. Dữ kiện nào ở dưới sai với màn hình thì mở lại đúng chỗ đó cho hiện rõ rồi gọi lại tinh.\n" + text)
 
+    async def _verify_direct(self) -> str | None:
+        try:
+            rules_chunks: list[str] = []
+            for p in self.texts[:8]:
+                res = await self.box.run(f"head -c 14000 {shlex.quote(p)}", 5, 16_000)
+                if res.ok and res.output.strip():
+                    rules_chunks.append(f"=== {p} ===\n{res.output}")
+            rules_data = _clip("\n\n".join(rules_chunks), 28_000, "xem thêm trong tệp tài liệu")
+            info = await verify_mod._inspect_staged(
+                self.box, stage="/app/output", plan="", ops="",
+                code=self.direct_code, instruction=self.instruction, data=rules_data,
+            )
+            if info is None:
+                return None
+            hard = [str(x) for x in (info.get("hard_issues") or []) if str(x).strip()]
+            if hard:
+                lines = "\n".join(f"- {h}" for h in hard[:10])
+                return f"Kiểm tra cơ học trước khi kết thúc phát hiện lỗi:\n{lines}\nHãy sửa các lỗi này rồi gọi finish lại."
+            defects = await verify_mod._llm_verify(
+                self.gateway, self.trace, instruction=self.instruction, data=rules_data,
+                code=self.direct_code, shown="", snapshot_text=str(info.get("snapshot_text") or ""),
+                matched=[], deadline=self.deadline,
+            )
+            if not defects:
+                return None
+            formatted = "\n".join(
+                f"- [{d.get('dieu_khoan', '')}] {d.get('doi_tuong', '')}: {d.get('bang_chung', '')} -> Sửa: {d.get('sua', '')}"
+                for d in defects[:8]
+            )
+            return (
+                "Chưa kết thúc được (phản biện độc lập phát hiện lỗi nghiệp vụ chắc chắn):\n"
+                f"{formatted}\n"
+                "Hãy đối chiếu lại quy định/dữ liệu gốc, sửa code và ghi lại /app/output rồi gọi finish."
+            )
+        except Exception:
+            return None
+
     async def _ask(self, model: str, level: str, data: str, reserve: int = 25, look: bool = True) -> Verdict:
+        if model == "v-swift" and len(data) > 75_000:
+            data = _clip(data, 75_000, "xem thêm bằng xem nếu cần")
         if self.draft:
             data += ("\n\n### Phiên trước\n"
                      + ("Kết quả này đã được chốt và ghi. Giữ nguyên cách tính, chỉ làm nốt việc còn lại hoặc sửa chỗ có bằng chứng là sai." if self.kept

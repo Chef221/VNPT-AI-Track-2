@@ -6,6 +6,7 @@ Hạn mức gọi đếm theo phút đồng hồ và chung cho cả key (docs/BA
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import copy
 import os
 import random
@@ -28,36 +29,142 @@ NO_CHOICES = "gateway trả phản hồi không có choices"
 FIRST, SILENCE = 20.0, 30.0
 MAX_SERVER_ERRORS = 5  # số lần lỗi hạ tầng liên tiếp (5xx, mất kết nối) trước khi ném lỗi gốc
 
+# Ngưỡng mềm bảo vệ hạn mức API v1.2 của BTC (200K TPM tỉ lệ 6:5:4 và 20 RPM chung cả key).
+RPM_SOFT_LIMIT = 19          # giữ dưới trần 20 req/phút chung cả key
+RPM_WINDOW = 60.0
+MODEL_TPM_SOFT = {
+    "v-flash": 76_000,       # trần thật 80.000
+    "v-swift": 63_000,       # trần thật 66.700
+    "v-pro": 50_000,         # trần thật 53.300
+}
+MULTI_MODEL_429_WINDOW = 10.0
+GUI_FALLBACK_WAIT = 8.0      # chuyển sang model phụ (v-swift) khi model chính phải chờ >= 8s
+GUI_FALLBACK_GAIN = 3.0      # model phụ phải sớm hơn ít nhất 3s mới đáng chuyển
+
+
+def _short_model(model: str | None) -> str:
+    return model.rsplit("/", 1)[-1].lower() if model else ""
+
 
 class Pacer:
-    """Một cho mỗi địa chỉ gateway, dùng chung giữa các lượt chạy trong tiến trình."""
+    """Một cho mỗi địa chỉ gateway, dùng chung giữa các lượt chạy trong tiến trình.
+
+    Theo dõi riêng bucket 429/TPM theo từng model (tỉ lệ 6:5:4) kèm RPM chung 20 req/phút.
+    Nếu 2 model khác nhau cùng dính 429 trong vòng 10 giây (hoặc sát trần RPM chung),
+    tự động leo thang sang khóa chung toàn gateway để an toàn.
+    """
 
     def __init__(self) -> None:
         self.blocked_until = 0.0
         self.short_minute = -1
+        self._model_blocked: dict[str, float] = {}
+        self._model_short_minute: dict[str, int] = {}
+        self._recent_429: dict[str, float] = {}
+        self._req_times: deque[float] = deque()
+        self._model_tokens: dict[str, deque[tuple[float, int]]] = {}
+        self._model_429_streak: dict[str, int] = {}
 
-    def block(self, sent_at: float, retry_after: float | None = None) -> None:
-        """sent_at là lúc gửi: lời gọi gửi cuối phút trước thì phút này đã là phút mới."""
-        if retry_after is None and sent_at < self.blocked_until:
-            return  # gửi trước khi có mốc chờ này, bị từ chối cùng một lý do nên không đẩy mốc xa thêm
+    def streak_429(self, model: str | None) -> int:
+        return self._model_429_streak.get(_short_model(model), 0) if model else 0
+
+    def _compute_until(self, sent_at: float, retry_after: float | None, prev_short_min: int) -> tuple[float, int]:
         minute, second = divmod(sent_at, 60)
         if retry_after is not None:
-            until = time.time() + retry_after
-        elif second < 4 and minute > self.short_minute:
+            return time.time() + retry_after, prev_short_min
+        if second < 4 and minute > prev_short_min:
             # Đồng hồ máy có thể nhanh hơn gateway.
-            self.short_minute = minute
-            until = sent_at + 4
-        else:
-            until = sent_at - second + 60
-        self.blocked_until = max(self.blocked_until, until)
+            return sent_at + 4, int(minute)
+        return sent_at - second + 60, prev_short_min
 
-    async def ready(self, remaining: float) -> float:
+    def _prune_reqs(self, now: float) -> None:
+        cutoff = now - (now % 60.0)
+        while self._req_times and self._req_times[0] < cutoff:
+            self._req_times.popleft()
+
+    def _prune_tokens(self, key: str, now: float) -> deque[tuple[float, int]] | None:
+        q = self._model_tokens.get(key)
+        if not q:
+            return q
+        cutoff = now - (now % 60.0)
+        while q and q[0][0] < cutoff:
+            q.popleft()
+        return q
+
+    def blocked_for(self, model: str | None = None) -> float:
+        if not model:
+            return self.blocked_until
+        return max(self.blocked_until, self._model_blocked.get(_short_model(model), 0.0))
+
+    def wait_seconds(self, model: str | None, now: float | None = None) -> float:
+        """Số giây cần chờ trước khi model này sẵn sàng (0.0 nếu gọi được ngay)."""
+        ts = time.time() if now is None else now
+        until = max(self.blocked_for(model), self._proactive_until(model, ts))
+        return max(0.0, until - ts)
+
+    def record_request(self, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        self._prune_reqs(ts)
+        self._req_times.append(ts)
+
+    def record_tokens(self, model: str | None, tokens: int, now: float | None = None) -> None:
+        if not model or tokens <= 0:
+            return
+        ts = time.time() if now is None else now
+        key = _short_model(model)
+        self._model_429_streak[key] = 0
+        q = self._model_tokens.setdefault(key, deque())
+        self._prune_tokens(key, ts)
+        q.append((ts, int(tokens)))
+
+    def _proactive_until(self, model: str | None, now: float) -> float:
+        self._prune_reqs(now)
+        next_min = (now - (now % 60.0)) + 60.0
+        until = 0.0
+        if len(self._req_times) >= RPM_SOFT_LIMIT:
+            until = max(until, next_min)
+        if model:
+            key = _short_model(model)
+            soft = MODEL_TPM_SOFT.get(key)
+            if soft:
+                q = self._prune_tokens(key, now)
+                if q and sum(t for _, t in q) >= soft:
+                    until = max(until, next_min)
+        return until
+
+    def block(self, sent_at: float, retry_after: float | None = None, *, model: str | None = None) -> None:
+        """sent_at là lúc gửi: lời gọi gửi cuối phút trước thì phút này đã là phút mới."""
+        if model is None:
+            if retry_after is None and sent_at < self.blocked_until:
+                return  # gửi trước khi có mốc chờ này, bị từ chối cùng một lý do nên không đẩy mốc xa thêm
+            until, new_sm = self._compute_until(sent_at, retry_after, self.short_minute)
+            self.short_minute = new_sm
+            self.blocked_until = max(self.blocked_until, until)
+            return
+
+        key = _short_model(model)
+        self._recent_429 = {k: ts for k, ts in self._recent_429.items() if sent_at - ts <= MULTI_MODEL_429_WINDOW}
+        other_recent = any(k != key for k in self._recent_429)
+        self._recent_429[key] = sent_at
+        self._prune_reqs(sent_at)
+
+        cur_block = max(self.blocked_until, self._model_blocked.get(key, 0.0))
+        if retry_after is None and sent_at < cur_block:
+            return
+        self._model_429_streak[key] = self._model_429_streak.get(key, 0) + 1
+        until, new_sm = self._compute_until(sent_at, retry_after, self._model_short_minute.get(key, -1))
+        self._model_short_minute[key] = new_sm
+        self._model_blocked[key] = max(self._model_blocked.get(key, 0.0), until)
+        if other_recent or len(self._req_times) >= RPM_SOFT_LIMIT:
+            self.blocked_until = max(self.blocked_until, until)
+            self.short_minute = max(self.short_minute, new_sm)
+
+    async def ready(self, remaining: float, *, model: str | None = None) -> float:
         """Chờ tới khi được gọi, trả về số giây đã chờ. Đề còn ít giờ hơn được đi trước.
 
         Lượt khác có thể đẩy mốc chờ ra xa trong lúc ngủ: quá hạn của đề này thì thôi chờ, nơi gọi tự kiểm lại hạn.
         """
         waited = 0.0
-        while (wait := self.blocked_until - time.time()) > 0:
+        while (wait := max(self.blocked_for(model), self._proactive_until(model, time.time())) - time.time()) > 0:
             if waited and wait + 2 >= remaining - waited:
                 break
             wait += 0.3 + min(max(remaining, 0), 600) / 600 * 1.5 + random.uniform(0, 0.2)
@@ -142,38 +249,60 @@ class Gateway:
 
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *, deadline: float,
                    thinking: str = "off", max_tokens: int = 16384, tool_choice: str = "auto",
-                   response_format: dict | None = None, think: int | None = None) -> Reply:
+                   response_format: dict | None = None, think: int | None = None,
+                   fallback_models: tuple[str, ...] = (),
+                   emergency_after_429: int = 0) -> Reply:
         """Gọi một lần, tự gửi lại khi gặp 429 hoặc lỗi hạ tầng.
 
         deadline tính theo time.monotonic(). Hết giờ khi gateway vẫn lỗi thì ném đúng lỗi gốc, vì
         `track2 batch` nhận ra lỗi hạ tầng qua tên lớp lỗi.
         """
-        params = thinking_params(self.model, thinking, think)
-        if tools is not None:
-            params.update(tools=tools, tool_choice=tool_choice)
-        if response_format is not None:
-            params["response_format"] = response_format
+        candidates = (self.model, *(m for m in fallback_models if m and m != self.model))
         waited, retries, server_errors, stalls = 0.0, [], 0, 0
-        params.update(model=self.model, messages=messages, max_tokens=max_tokens)
         last: openai.APIError | RuntimeError | None = None
+        active_think = think
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 1 or time.time() + remaining <= self.pacer.blocked_until + 2:
+            min_blocked = min(self.pacer.blocked_for(c) for c in candidates)
+            if remaining <= 1 or time.time() + remaining <= min_blocked + 2:
                 raise last or TimeoutError("hết giờ của lượt chạy")
-            waited += await self.pacer.ready(remaining)
-            if deadline - time.monotonic() <= 1 or self.pacer.blocked_until > time.time():
+            active_model = self.model
+            if len(candidates) > 1:
+                now_ts = time.time()
+                primary_wait = self.pacer.wait_seconds(self.model, now_ts)
+                best_c = min(candidates[1:], key=lambda c: self.pacer.wait_seconds(c, now_ts))
+                best_wait = self.pacer.wait_seconds(best_c, now_ts)
+                if emergency_after_429 > 0:
+                    if self.pacer.streak_429(self.model) >= emergency_after_429 and primary_wait > 0 and best_wait < primary_wait:
+                        active_model = best_c
+                elif primary_wait >= GUI_FALLBACK_WAIT and best_wait + GUI_FALLBACK_GAIN < primary_wait:
+                    active_model = best_c
+            # Khi tràn từ v-pro (thinking="low", think=600) sang v-swift, tắt thinking để v-swift phản hồi nhanh (~1-2s).
+            if active_model != self.model and active_think is not None:
+                eff_thinking, eff_think = "off", None
+            else:
+                eff_thinking, eff_think = thinking, active_think
+            params = thinking_params(active_model, eff_thinking, eff_think)
+            if tools is not None:
+                params.update(tools=tools, tool_choice=tool_choice)
+            if response_format is not None:
+                params["response_format"] = response_format
+            params.update(model=active_model, messages=messages, max_tokens=max_tokens)
+            waited += await self.pacer.ready(remaining, model=active_model)
+            if deadline - time.monotonic() <= 1 or self.pacer.blocked_for(active_model) > time.time():
                 continue
             started, sent_at = time.monotonic(), time.time()
+            self.pacer.record_request(sent_at)
             try:
                 reply = await self._receive(params, FIRST if stalls < 2 else 2 * FIRST, deadline)
             except openai.RateLimitError as exc:
                 last = exc
                 retries.append("429")
-                self.pacer.block(sent_at, _retry_after(exc))
+                self.pacer.block(sent_at, _retry_after(exc), model=active_model)
                 continue
             except (openai.APIStatusError, openai.APIConnectionError) as exc:
-                if think and "thinking_token_budget" in str(exc):  # gateway đổi phiên bản, không nhận tham số này nữa
-                    think = None
+                if eff_think and "thinking_token_budget" in str(exc):  # gateway đổi phiên bản, không nhận tham số này nữa
+                    active_think = None
                     params.pop("extra_body", None)
                     continue
                 if isinstance(exc, openai.APIStatusError) and exc.status_code < 500 and exc.status_code not in (408, 409, 425):
@@ -184,6 +313,8 @@ class Gateway:
                 retries.append(str(getattr(exc, "status_code", type(exc).__name__)))
             else:
                 if reply is not None:
+                    self.pacer.record_tokens(active_model, reply.prompt_tokens + reply.completion_tokens, time.time())
+                    reply.model = reply.model or active_model
                     reply.seconds, reply.waited = round(time.monotonic() - started, 2), round(waited, 2)
                     reply.retries = retries
                     return reply

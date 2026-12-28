@@ -456,6 +456,105 @@ def mark(frame, x, y, near):
         return None
 
 
+def crop_box(x, y, text=""):
+    """Trả (x1, y1, x2, y2) trong hệ 0..1000. Nếu text rỗng thì lấy vùng 360x360 quanh (x, y)."""
+    if not text:
+        x1 = max(0, min(640, x - 180))
+        y1 = max(0, min(640, y - 180))
+        return x1, y1, x1 + 360, y1 + 360
+    bx, by = map(int, text.split(","))
+    x1, x2 = min(x, bx), max(x, bx)
+    y1, y2 = min(y, by), max(y, by)
+    if x2 - x1 < 10:
+        x1 = max(0, min(990, x1 - 5))
+        x2 = x1 + 10
+    if y2 - y1 < 10:
+        y1 = max(0, min(990, y1 - 5))
+        y2 = y1 + 10
+    return x1, y1, x2, y2
+
+
+def crop_grid(frame, x1, y1, x2, y2, mark_pt=None):
+    """Cắt vùng (x1,y1)-(x2,y2) theo hệ 0..1000 từ ảnh gốc sắc nét, phóng to tối đa 2x, vẽ lưới tọa độ 0..1000 toàn màn hình."""
+    try:
+        px1 = max(0, min(frame.w - 1, round(x1 * frame.w / 1000)))
+        py1 = max(0, min(frame.h - 1, round(y1 * frame.h / 1000)))
+        px2 = max(px1 + 1, min(frame.w, round(x2 * frame.w / 1000)))
+        py2 = max(py1 + 1, min(frame.h, round(y2 * frame.h / 1000)))
+        if px2 - px1 < 20 and frame.w >= 20:
+            px1 = max(0, min(frame.w - 20, px1))
+            px2 = px1 + 20
+        if py2 - py1 < 20 and frame.h >= 20:
+            py1 = max(0, min(frame.h - 20, py1))
+            py2 = py1 + 20
+        cw, ch = px2 - px1, py2 - py1
+        scale = min(2.0, max(1.0, 720.0 / max(1, cw, ch)))
+        out_w, out_h = max(1, round(cw * scale)), max(1, round(ch * scale))
+        step_g = 50 if max(x2 - x1, y2 - y1) <= 450 else 100
+        nx1, ny1 = round(px1 * 1000 / frame.w), round(py1 * 1000 / frame.h)
+        nx2, ny2 = round(px2 * 1000 / frame.w), round(py2 * 1000 / frame.h)
+        xs = [v for v in range((nx1 // step_g) * step_g, nx2 + 1, step_g) if nx1 <= v <= nx2]
+        ys = [v for v in range((ny1 // step_g) * step_g, ny2 + 1, step_g) if ny1 <= v <= ny2]
+        gx = lambda v: (v * frame.w / 1000.0 - px1) * scale
+        gy = lambda v: (v * frame.h / 1000.0 - py1) * scale
+        try:
+            from PIL import Image, ImageDraw
+            img = Image.open(io.BytesIO(frame.png)).convert("RGB").crop((px1, py1, px2, py2))
+            resamp = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            img = img.resize((out_w, out_h), resamp).convert("RGBA")
+            overlay = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(overlay)
+            for vx in xs:
+                lx = round(gx(vx))
+                if 0 <= lx < out_w:
+                    draw.line([(lx, 0), (lx, out_h - 1)], fill=(220, 40, 40, 125), width=1)
+                    if lx + 28 < out_w and lx > 28:
+                        draw.rectangle([(lx + 1, 1), (lx + 27, 13)], fill=(20, 20, 20, 200))
+                        draw.text((lx + 3, 2), str(vx), fill=(255, 255, 255, 255))
+            for vy in ys:
+                ly = round(gy(vy))
+                if 0 <= ly < out_h:
+                    draw.line([(0, ly), (out_w - 1, ly)], fill=(40, 90, 220, 125), width=1)
+                    if ly + 14 < out_h and ly > 16:
+                        draw.rectangle([(1, ly + 1), (28, ly + 13)], fill=(20, 20, 20, 200))
+                        draw.text((3, ly + 2), str(vy), fill=(255, 255, 255, 255))
+            if mark_pt is not None:
+                mx, my = (mark_pt[0] - px1) * scale, (mark_pt[1] - py1) * scale
+                if 0 <= mx < out_w and 0 <= my < out_h:
+                    draw.line([(mx - 16, my), (mx + 16, my)], fill=(255, 0, 0, 255), width=3)
+                    draw.line([(mx, my - 16), (mx, my + 16)], fill=(255, 0, 0, 255), width=3)
+            out = io.BytesIO()
+            Image.alpha_composite(img, overlay).convert("RGB").save(out, "PNG")
+            return out.getvalue(), (x1, y1, x2, y2)
+        except Exception:
+            if not shutil.which("convert"):
+                return None
+            cmds = []
+            for vx in xs:
+                lx = round(gx(vx))
+                if 0 <= lx < out_w:
+                    cmds += ["-stroke", "rgba(220,40,40,0.5)", "-strokewidth", "1", "-draw", f"line {lx},0 {lx},{out_h-1}"]
+                    if lx + 28 < out_w and lx > 28:
+                        cmds += ["-stroke", "none", "-fill", "rgba(20,20,20,0.8)", "-draw", f"rectangle {lx+1},1 {lx+27},13",
+                                 "-fill", "white", "-pointsize", "10", "-annotate", f"+{lx+3}+11", str(vx)]
+            for vy in ys:
+                ly = round(gy(vy))
+                if 0 <= ly < out_h:
+                    cmds += ["-stroke", "rgba(40,90,220,0.5)", "-strokewidth", "1", "-draw", f"line 0,{ly} {out_w-1},{ly}"]
+                    if ly + 14 < out_h and ly > 16:
+                        cmds += ["-stroke", "none", "-fill", "rgba(20,20,20,0.8)", "-draw", f"rectangle 1,{ly+1} 28,{ly+13}",
+                                 "-fill", "white", "-pointsize", "10", "-annotate", f"+3+{ly+11}", str(vy)]
+            if mark_pt is not None:
+                mx, my = round((mark_pt[0] - px1) * scale), round((mark_pt[1] - py1) * scale)
+                if 0 <= mx < out_w and 0 <= my < out_h:
+                    cmds += ["-stroke", "red", "-strokewidth", "3", "-draw", f"line {mx-16},{my} {mx+16},{my} line {mx},{my-16} {mx},{my+16}"]
+            data = run("convert", "png:-", "-crop", f"{cw}x{ch}+{px1}+{py1}", "+repage", "-resize", f"{out_w}x{out_h}!", *cmds, "png:-",
+                       data=frame.png, capture=True)
+            return data, (x1, y1, x2, y2)
+    except Exception:
+        return None
+
+
 tip = None  # chỗ con trỏ chuột sau thao tác gần nhất, chỉ có nghĩa ở kênh HTTP
 
 
@@ -622,9 +721,166 @@ def holds(before, now, point):
     return rolled(before, now) and min(xs) - 20 <= point[0] <= max(xs) + 20 and min(ys) - 20 <= point[1] <= max(ys) + 20
 
 
+def _scrollbar_geom(frame, x, y, across):
+    """Tìm hình học (bar_pos, t0, t1, th0, th1) của rãnh và tay kéo thanh cuộn gần (x, y). Không thấy thì trả None."""
+    axis_len = frame.w if across else frame.h
+    other_len = frame.h if across else frame.w
+    start_pos = x if across else y
+    if axis_len < 40 or other_len < 20:
+        return None
+    val = (lambda p, q: frame.full[q * frame.w + p]) if across else (lambda p, q: frame.full[p * frame.w + q])
+    for bx, by in bar(frame, x, y, across):
+        bar_pos = by if across else bx
+        lo, hi = max(0, bar_pos - 2), min(other_len, bar_pos + 3)
+        tones, ok_mask = [], []
+        for p in range(axis_len):
+            band_vals = [val(p, q) for q in range(lo, hi)]
+            flat = max(band_vals) - min(band_vals) <= 4
+            tone = band_vals[len(band_vals) // 2]
+            top_diff = any(abs(val(p, q) - tone) > 2 for q in range(max(0, bar_pos - 14), bar_pos))
+            bot_diff = any(abs(val(p, q) - tone) > 2 for q in range(bar_pos + 1, min(other_len, bar_pos + 15)))
+            tones.append(tone)
+            ok_mask.append(flat and top_diff and bot_diff)
+        seed = start_pos if 0 <= start_pos < axis_len and ok_mask[start_pos] else next(
+            (start_pos + d for r in range(1, 21) for d in (-r, r) if 0 <= start_pos + d < axis_len and ok_mask[start_pos + d]), None
+        )
+        if seed is None:
+            continue
+        def expand(pos, step):
+            last, gap = pos, 0
+            cur = pos + step
+            while 0 <= cur < axis_len:
+                if ok_mask[cur]:
+                    last, gap = cur, 0
+                else:
+                    gap += 1
+                    if gap > 3:
+                        break
+                cur += step
+            return last
+        t0, t1 = expand(seed, -1), expand(seed, 1)
+        track_len = t1 - t0 + 1
+        if track_len < 40:
+            continue
+        runs = []
+        p = t0
+        while p <= t1:
+            if not ok_mask[p]:
+                p += 1
+                continue
+            r0, rt = p, tones[p]
+            while p <= t1 and ok_mask[p] and abs(tones[p] - rt) <= 4:
+                p += 1
+            if p - r0 >= 3:
+                runs.append((r0, p - 1, rt))
+        if len(runs) < 2:
+            continue
+        merged = [runs[0]]
+        for r0, r1, rt in runs[1:]:
+            pr0, pr1, prt = merged[-1]
+            if r0 - pr1 <= 4 and abs(rt - prt) <= 4:
+                merged[-1] = (pr0, r1, prt)
+            else:
+                merged.append((r0, r1, rt))
+        if len(merged) < 2:
+            continue
+        thumb = None
+        if len(merged) == 2:
+            a, b = merged
+            if abs(a[2] - b[2]) > 8:
+                thumb = min((a, b), key=lambda r: r[1] - r[0])
+        elif len(merged) == 3:
+            left_r, mid_r, right_r = merged
+            if abs(left_r[2] - right_r[2]) <= 4 and abs(mid_r[2] - left_r[2]) > 8:
+                thumb = mid_r
+        if thumb is None:
+            dominant = max(merged, key=lambda r: r[1] - r[0])
+            cands = [r for r in merged if r is not dominant and abs(r[2] - dominant[2]) > 8]
+            if cands:
+                thumb = max(cands, key=lambda r: r[1] - r[0])
+        if thumb is None:
+            continue
+        th0, th1, _ = thumb
+        th_len = th1 - th0 + 1
+        if 10 <= th_len <= int(0.92 * track_len):
+            return bar_pos, t0, t1, th0, th1
+    return None
+
+
+def scroll_to(frame, point, target):
+    """Kéo thanh cuộn của vùng tại point tới dau, cuoi, trai, phai hoặc phần trăm 0..100."""
+    across = target in ("trai", "phai")
+    geom = _scrollbar_geom(frame, *point, across)
+    if geom is not None:
+        bar_pos, t0, t1, th0, th1 = geom
+        th_len = th1 - th0 + 1
+        th_mid = (th0 + th1) // 2
+        half = max(6, th_len // 2)
+        if target in ("dau", "trai"):
+            dst = t0 + half
+        elif target in ("cuoi", "phai"):
+            dst = t1 - half
+        else:
+            pct = max(0, min(100, int(target)))
+            dst = int(t0 + th_len / 2 + (pct / 100.0) * max(0, (t1 - t0 + 1) - th_len))
+        dst = max(t0 + 2, min(t1 - 2, dst))
+        if abs(dst - th_mid) <= 2:
+            return frame, False, "tay kéo đã ở đúng vị trí cần tới"
+        if across:
+            send("drag", "mousemove", str(th_mid), str(bar_pos), "mousedown", "1", "mousemove", str(dst), str(bar_pos), "mouseup", "1",
+                 x=th_mid, y=bar_pos, to_x=dst, to_y=bar_pos)
+        else:
+            send("drag", "mousemove", str(bar_pos), str(th_mid), "mousedown", "1", "mousemove", str(bar_pos), str(dst), "mouseup", "1",
+                 x=bar_pos, y=th_mid, to_x=bar_pos, to_y=dst)
+        now = stable()
+        return now, not now.still(frame), f"kéo thanh cuộn tới {target}"
+    if not across and target in ("dau", "cuoi"):
+        kind = "cuon_len" if target == "dau" else "cuon_xuong"
+        cur = frame
+        for _ in range(4):
+            nxt = scroll(kind, 40, point, cur)
+            if not rolled(cur, nxt):
+                break
+            cur = nxt
+        return cur, rolled(frame, cur), f"cuộn tới {target} (không thấy thanh cuộn)"
+    if not across and target.isdigit():
+        cur = frame
+        for _ in range(3):
+            nxt = scroll("cuon_len", 40, point, cur)
+            if not rolled(cur, nxt):
+                break
+            cur = nxt
+        n = max(1, round(int(target) * 12 / 100))
+        cur = scroll("cuon_xuong", n, point, cur)
+        return cur, not cur.still(frame), (
+            f"cuộn ước lượng tới {target}% (không thấy thanh cuộn để kéo; "
+            "nếu xem PDF bị trắng/quá to hãy bấm nút thu nhỏ '-' hoặc dùng doc_het)"
+        )
+    if across and not http_mode:
+        kind = "cuon_trai" if target == "trai" else "cuon_phai"
+        nxt = scroll(kind, 12, point, frame)
+        return nxt, rolled(frame, nxt), f"cuộn ngang tới {target}"
+    return frame, False, "không tìm thấy thanh cuộn để kéo"
+
+
 def scroll(kind, n, point, before):
     """Cuộn rồi trả khung mới. Vùng không nhận con lăn thì quay con lăn ngay trên thanh cuộn của nó, không bấm gì."""
     across = kind in ("cuon_phai", "cuon_trai")
+    if http_mode and across:
+        geom = _scrollbar_geom(before, *point, True)
+        if geom is not None:
+            bar_pos, t0, t1, th0, th1 = geom
+            th_len = th1 - th0 + 1
+            th_mid = (th0 + th1) // 2
+            step_px = max(20, int(0.35 * (t1 - t0 + 1)))
+            half = max(6, th_len // 2)
+            dst = min(t1 - half, th_mid + step_px) if kind == "cuon_phai" else max(t0 + half, th_mid - step_px)
+            if abs(dst - th_mid) <= 2:
+                return before
+            send("drag", "mousemove", str(th_mid), str(bar_pos), "mousedown", "1", "mousemove", str(dst), str(bar_pos), "mouseup", "1",
+                 x=th_mid, y=bar_pos, to_x=dst, to_y=bar_pos)
+            return stable()
+        raise Stop("màn hình này không cuộn ngang bằng con lăn được, hãy kéo thanh cuộn ngang bằng keo")
     wheel(kind, n, *bars.get((point, across), point))
     now = stable()
     if rolled(before, now) or (point, across) in bars:
@@ -733,9 +989,15 @@ def sequence():
     faint = None  # lần bấm gần nhất mà chỉ dòng chữ ở góc dưới bên trái đổi
     clean = None  # khung ngay trước lần bấm gần nhất, con trỏ chuột chưa che chữ ở chỗ bấm
     stuck = ""  # loại của bước cuộn hay kéo gần nhất nếu nó không có tác dụng
+    max_pct = 0.0
+    last_point = None
+    last_full = None
     cache = {}
 
-    newest = lambda: root / f"mh_{req['start'] + len(kept) - 1}.png"  # có khi là ảnh của đoạn trước bước kiem
+    def _full_num():
+        return int(re.sub(r"\D", "", last_full.name)) if last_full else req["start"] + len(kept) - 1
+
+    newest = lambda: last_full or (root / f"mh_{req['start'] + len(kept) - 1}.png")  # luôn trỏ ảnh toàn màn hình gần nhất, không ghi đè ảnh phóng to
 
     def seen():
         """Các khung model đã thấy lúc chọn chuỗi bước này, mới trước."""
@@ -746,9 +1008,9 @@ def sequence():
                 yield n, cache[n]
 
     def keep(frame, label, final=False):
-        nonlocal previous, fresh
+        nonlocal previous, fresh, last_full
         if previous and frame.still(previous):
-            lines.append(f"{label}: như ảnh {req['start'] + len(kept) - 1}")
+            lines.append(f"{label}: như ảnh {_full_num()}")
             if final:
                 frame.save(newest())
             return
@@ -760,6 +1022,7 @@ def sequence():
         frame.save(path)
         kept.append(str(path))
         previous = frame
+        last_full = path
         old = next((m for m, f in seen() if frame.same(f)), None)
         fresh = fresh or not old
         lines.append(f"{label}: ảnh {n}" + (f", giống hệt ảnh {old} đã xem" if old else ""))
@@ -837,13 +1100,18 @@ def sequence():
 
     try:
         connect(req["channel"])
-        if shown and (root / f"mh_{shown}.gray").exists():
-            ref = Frame.load(root / f"mh_{shown}.gray")
-            tip = ref.tip
+        if shown:
+            ref_n = next((m for m in range(shown, max(0, shown - 20), -1) if (root / f"mh_{m}.gray").exists()), None)
+            if ref_n is not None:
+                ref = Frame.load(root / f"mh_{ref_n}.gray")
+                tip = ref.tip
         if req.get("chuot"):  # đi tiếp sau bước kiem thì chuột không còn ở chỗ trong ảnh đã xem
             tip = tuple(req["chuot"])
-        if req.get("giu") and newest().with_suffix(".gray").exists():
-            previous = Frame.load(newest().with_suffix(".gray"))
+        if req.get("giu"):
+            prev_n = next((m for m in range(req["start"] - 1, max(0, req["start"] - 20), -1) if (root / f"mh_{m}.gray").exists()), None)
+            if prev_n is not None:
+                last_full = root / f"mh_{prev_n}.png"
+                previous = Frame.load(last_full.with_suffix(".gray"))
         current = shot()
         if not steps and not shown:  # lần xem đầu: phần mềm có thể chưa kịp vẽ cửa sổ
             current = drawn(current)
@@ -860,8 +1128,24 @@ def sequence():
                 keep(current, label)
                 i += 1
                 continue
+            if kind == "phong_to":
+                settle()
+                zx1, zy1, zx2, zy2 = crop_box(step["x"], step["y"], text)
+                zoomed = crop_grid(current, zx1, zy1, zx2, zy2)
+                if zoomed is None:
+                    lines.append(f"{label}: không phóng to được vùng ({zx1},{zy1})-({zx2},{zy2})")
+                elif len(kept) >= room - 1:
+                    lines.append(f"{label}: bỏ, đã đủ ảnh cho một lần gọi")
+                else:
+                    n = req["start"] + len(kept)
+                    path = root / f"mh_{n}.png"
+                    path.write_bytes(zoomed[0])
+                    kept.append(str(path))
+                    lines.append(f"{label}: ảnh phóng to {n} vùng ({zx1},{zy1})-({zx2},{zy2}) (lưới tọa độ theo 0..1000 toàn màn hình)")
+                i += 1
+                continue
             target = kind in ("bam", "bam_dup", "keo") or kind == "go" and bool(step["x"] or step["y"])
-            if target or kind in SCROLL or kind == "doc_het":
+            if target or kind in SCROLL or kind in ("doc_het", "cuon_toi"):
                 label += f' ({step["x"]},{step["y"]})'
             if target and ref and all(math.dist(point, p) > 12 for p in points):
                 # Bước đầu phải khớp ảnh mới nhất. Sau khi đã thao tác thì khớp ảnh nào đã xem cũng được, như danh sách thả xuống vừa mở lại.
@@ -878,12 +1162,17 @@ def sequence():
                 unread = read_down(label, point, text.startswith("tiep"))
                 changed = not stuck
                 moving = moving or changed
+                if changed:
+                    max_pct = max(max_pct, 100.0)
                 i += 1
                 if unread and (i < len(steps) or req.get("tam")):  # đi tiếp thì đoạn đang hiện không vào ảnh nào mà lần đọc sau lại bắt đầu từ dưới nó
                     stopped = True
                     break
                 continue
-            if kind in SCROLL:
+            if kind == "cuon_toi":
+                current, _, note_s = scroll_to(before, point, text)
+                more = ", " + note_s
+            elif kind in SCROLL:
                 current = scroll(kind, max(1, min(200, int(text))), point, before) if text else glide(kind, point, before, blind=3)[0]
             elif kind == "cho":  # bước trước đã làm màn hình đổi và đứng yên rồi thì chờ thêm chỉ để chắc
                 time.sleep(timeout(min(1 if changed else 5, float(text))))
@@ -893,19 +1182,27 @@ def sequence():
                 current = stable()
             spots = current.spots(before)
             changed = not current.still(before)
+            pct_val = (100.0 * len(spots) / len(current.gray)) if changed else 0.0
+            max_pct = max(max_pct, pct_val)
             missed = None if changed else point if target else missed
             faint = (point if target and footer(current, spots) else None) if changed else faint
             moving = moving or changed and not faint
             if kind != "cho" or changed:
-                stuck = kind if kind in SCROLL and not rolled(before, current) or kind == "keo" and (faint or not changed) else ""
+                stuck = kind if kind in (*SCROLL, "cuon_toi") and not (rolled(before, current) if kind in SCROLL else changed) or kind == "keo" and (faint or not changed) else ""
             if target:
                 points.append(point)
                 clean = before
+                last_point = [step["x"], step["y"]]
             if kind == "go" and target:
                 typed.append(field(before, *point))  # gõ rồi thì nét chữ nhiều dòng thẳng cột trông như viền
             note = (where(current, spots) if changed and len(spots) < 0.03 * len(current.gray) else "") + more
-            if kind in ("cuon_xuong", "cuon_len") and not stuck and slide(before, current, point[0])[0] is None:
-                note += ", không còn phần chung với khung trước nên có thể đã nhảy qua một đoạn: cuộn ít nấc hơn hoặc dùng doc_het"
+            if kind in ("cuon_xuong", "cuon_len") and not stuck and pct_val >= 1.0 and slide(before, current, point[0])[0] is None:
+                band_rows = current.band(max(0, point[0] - 150), min(current.w, point[0] + 150))[current.h // 4:]
+                ink_rows = sum(1 for r in band_rows if r and max(r) - min(r) > 30)
+                if ink_rows >= 12:
+                    note += ", không còn phần chung với khung trước nên có thể đã nhảy qua một đoạn: cuộn ít nấc hơn hoặc dùng doc_het"
+                else:
+                    note += ", phần dưới trống trắng (có thể đã hết nội dung trang tài liệu)"
             lines.append(f"{label}: đổi {percent(len(spots) if changed else 0)}%" + note)
             i += 1
             sent = 0
@@ -935,7 +1232,8 @@ def sequence():
                 lines.append("Không chụp được sau lỗi, ảnh gần nhất có thể đã cũ")
         else:
             lines.append(f"{base+i+1}: DỪNG, {reason}")
-    result = dict(ok=not stopped, xong=base + i, diem=points, da_lam=acted, o_nhap=typed, chuot=tip, doi=moving)
+    result = dict(ok=not stopped, xong=base + i, diem=points, da_lam=acted, o_nhap=typed, chuot=tip, doi=moving,
+                  max_pct=round(max_pct, 4), last_point=last_point)
     if current and req.get("tam") and not stopped:  # còn bước kiem ở sau, ảnh này chỉ để kiểm
         current.save(root / "mh_tam.png")
         same = ref and not acted and req["start"] - 1 == shown and current.still(ref)
@@ -954,6 +1252,19 @@ def sequence():
             f". Trên dòng y={line} có chữ ở x: {', '.join(map(str, words))}" if words else "") + (
             "" if stuck == "keo" else ". Lần bấm này không làm màn hình đổi. Ô chọn mà danh sách không hiện ra thì chọn bằng phim: Down, Up rồi Return" if missed
             else ". Lần bấm này chỉ làm đổi dòng chữ ở góc dưới bên trái, xem hai vạch đã kẹp đúng chỗ định bấm chưa" if faint else ""))
+    if (req.get("auto_zoom") and not req.get("tam") and not stopped and current
+            and last_point and (not moving or max_pct < 0.5) and len(kept) < room):
+        zx1 = max(0, min(700, last_point[0] - 150))
+        zy1 = max(0, min(700, last_point[1] - 150))
+        zx2, zy2 = zx1 + 300, zy1 + 300
+        zoomed = crop_grid(current, zx1, zy1, zx2, zy2, mark_pt=current.point(*last_point))
+        if zoomed is not None:
+            n = req["start"] + len(kept)
+            path = root / f"mh_{n}.png"
+            path.write_bytes(zoomed[0])
+            kept.append(str(path))
+            lines.append(f"Ảnh phóng to {n}: tự động phóng to 2x vùng ({zx1},{zy1})-({zx2},{zy2}) quanh chỗ vừa thao tác "
+                         f"({last_point[0]},{last_point[1]}) kèm lưới tọa độ 0..1000 toàn màn hình và dấu cộng đỏ.")
     if stuck == "keo":
         lines.append("Kéo không có tác dụng: đã hết chỗ kéo, hoặc chưa bám trúng. Danh sách dài thì đọc bằng doc_het tại giữa danh sách, công cụ tự tìm chỗ cuộn và báo khi tới cuối")
     elif stuck in SCROLL:
@@ -1024,6 +1335,9 @@ class Screen:
         self.shots: list[tuple[str, str]] = []  # nhãn và ảnh, mọi ảnh đã đưa cho model: phiên tính đọc lại từ đây
         self.seen = 0      # ảnh mới nhất lúc model viết phản hồi đang chạy
         self.idle = 0      # số lần gọi liền nhau vô ích: màn hình không đổi, chỉ gặp lại ảnh đã xem, bị bước kiem chặn hoặc viết sai mẫu
+        self._dead_hits: dict[tuple[tuple[str, int, int], ...], int] = {}
+        self._micro_sig: tuple[tuple[str, int, int], ...] = ()
+        self._micro_streak = 0
         self.look: Look | None = None    # đối chiếu ảnh với một điều, dùng cho bước kiem
         self.keep_dir: Path | None = None  # chỉ dùng khi gỡ lỗi: giữ bản sao ảnh cạnh nhật ký
 
@@ -1075,6 +1389,14 @@ class Screen:
             return Outcome(problem + " Chưa gửi bước nào.", ok=False)
         if remaining <= 1:
             return Outcome("Hết giờ. Chưa gửi bước nào.", ok=False)
+        sig = _dead_sig(steps)
+        if sig and self._dead_hits.get(sig, 0) >= 2:
+            return Outcome(
+                "Bị từ chối (chưa gửi bước nào): bạn vừa lặp lại đúng thao tác/tọa độ đã không làm màn hình thay đổi nhiều lần. "
+                "BẮT BUỘC đổi sang tọa độ khác (đọc lại theo vạch đỏ/số y) hoặc dùng thao tác khác "
+                "(dropdown dùng `bam` mở rồi `bam` mục chọn hoặc `phim` Down/Up+Return, KHÔNG dùng `go`; cuộn hết rồi thì dừng cuộn và làm việc tiếp theo).",
+                ok=False,
+            )
         started = time.monotonic()
         outcome = await self._run(steps, remaining - 1)
         outcome.text += f"\nCòn {int(remaining - (time.monotonic() - started))} giây."
@@ -1084,6 +1406,8 @@ class Screen:
         """Chạy chuỗi bước, dừng lại nhìn ảnh ở mỗi bước kiem. Các phần nối nhau như một chuỗi liền."""
         deadline, total = time.monotonic() + limit, len(steps)
         lines, paths, ok, moved, fresh, start, wrong = [], [], True, False, False, 0, ""
+        max_pct: float | None = None
+        sig = _dead_sig(steps)
         state: dict[str, Any] = {}
         while True:
             stop = next((i for i in range(start, len(steps)) if steps[i]["loai"] == "kiem"), len(steps))
@@ -1092,8 +1416,9 @@ class Screen:
                 lines.append(f"{start + 1}: DỪNG, hết giờ")
                 ok = False
                 break
+            auto_zoom = bool(stop >= len(steps) and (self.idle >= 1 or (sig and sig == self._micro_sig and self._micro_streak >= 1)))
             request = dict(channel=self.channel, thay=self.seen, start=self.count + 1, tu=start, cho=MAX_SHOTS - len(paths), giu=len(paths),
-                           buoc=steps[start:stop], tam=stop < len(steps), dau=bool(wrong), **state)
+                           buoc=steps[start:stop], tam=stop < len(steps), dau=bool(wrong), auto_zoom=auto_zoom, **state)
             try:
                 result = await _invoke(self.box, request, left)
                 lines += [result["text"]] if result["text"] else []
@@ -1102,6 +1427,9 @@ class Screen:
             except Exception:
                 return Outcome("\n".join(lines + [f"Không rõ chuỗi đã chạy tới đâu từ bước {start + 1}. Chụp lại màn hình xem, không gửi lại."]), ok=False)
             ok, moved, fresh = result["ok"], moved or result.get("doi", False), fresh or result.get("moi", False)
+            if "max_pct" in result and result["max_pct"] is not None:
+                val = float(result["max_pct"])
+                max_pct = val if max_pct is None else max(max_pct, val)
             state = {k: result[k] for k in ("diem", "da_lam", "o_nhap", "chuot") if k in result}
             start = result.get("xong", stop)
             if not ok or stop >= len(steps):
@@ -1116,8 +1444,22 @@ class Screen:
             start = stop + 1
         if start < total:
             lines.append(f"Chưa gửi bước {start + 1}" + (f"–{total}" if total > start + 1 else ""))
-        acted = any(s["loai"] not in ("chup", "cho", "kiem") for s in steps)
-        text = "\n".join(lines + self._advice(fresh and (moved or not acted) and not wrong))
+        acted = any(s["loai"] not in ("chup", "cho", "kiem", "phong_to") for s in steps)
+        joined = "\n".join(lines)
+        is_micro = bool(acted and ok and not wrong and sig and moved and max_pct is not None and max_pct < 0.5)
+        if is_micro:
+            if sig == self._micro_sig:
+                self._micro_streak += 1
+            else:
+                self._micro_sig, self._micro_streak = sig, 1
+            self._dead_hits[sig] = self._dead_hits.get(sig, 0) + 1
+        elif moved and (fresh or "giống hệt ảnh" not in joined):
+            self._micro_sig, self._micro_streak = (), 0
+            self._dead_hits.clear()
+        elif ok and not wrong and sig and acted:
+            self._dead_hits[sig] = self._dead_hits.get(sig, 0) + 1
+        zoomed = any(s["loai"] == "phong_to" for s in steps)
+        text = "\n".join(lines + self._advice(((fresh and (moved or not acted)) or (zoomed and not acted)) and not wrong))
         return await self._show(text, paths, ok and not wrong)
 
     async def _check(self, claim: str, left: float) -> str | None:
@@ -1130,6 +1472,10 @@ class Screen:
 
     def _advice(self, useful: bool) -> list[str]:
         self.idle = 0 if useful else self.idle + 1
+        if self._micro_streak >= 2:
+            return [f"Đã {self._micro_streak} lần thao tác tại cùng vị trí nhưng màn hình chỉ đổi rất nhỏ (<0,5%, "
+                    "thường do bấm nhầm dropdown/ô chỉ đọc hoặc lệch nút). Hãy xem ảnh phóng to kèm lưới 0..1000 và đổi cách thao tác "
+                    "(dropdown dùng bam mở rồi bam mục chọn hoặc phim Down/Up+Return, KHÔNG dùng go)."]
         if self.idle < 2:
             return []
         return [f"Đã {self.idle} lần gọi liền không được như ý, hoặc chỉ gặp lại màn hình đã xem. Đừng thử lại đúng các bước và tọa độ vừa rồi. "
@@ -1155,9 +1501,21 @@ class Screen:
                 (self.keep_dir / name).write_bytes(data)
             outcome.images.append("data:image/png;base64," + base64.b64encode(data).decode())
             outcome.labels.append(f"Ảnh {number}:")
-        self.shots.extend(zip(outcome.labels, outcome.images))
+        zoom_nums = set(re.findall(r"[Ảả]nh phóng to (\d+)", text))
+        for label, img in zip(outcome.labels, outcome.images):
+            if re.sub(r"\D", "", label) not in zoom_nums:
+                self.shots.append((label, img))
         outcome.after = COORDINATES
         return outcome
+
+
+def _dead_sig(steps: list[dict]) -> tuple[tuple[str, int, int], ...]:
+    """Chữ ký các thao tác có tọa độ (gộp sai số ~15/1000) để chặn lặp vô hạn vào vùng chết."""
+    if any(s["loai"] in ("doc_het", "go_tiep") for s in steps):
+        return ()
+    pts = [(s["loai"], round(s["x"] / 15), round(s["y"] / 15))
+           for s in steps if s["loai"] in ("bam", "bam_dup", "go", "cuon_xuong", "cuon_len", "cuon_phai", "cuon_trai", "cuon_toi")]
+    return tuple(dict.fromkeys(pts))
 
 
 def _read_steps(steps: Any) -> tuple[list[dict], str]:
@@ -1179,7 +1537,7 @@ def _read_steps(steps: Any) -> tuple[list[dict], str]:
             kind = "cuon_len" if str(text).strip().startswith("-") else "cuon_xuong"
         if kind not in SCREEN_ACTIONS or not isinstance(text, str):
             return [], f"Bước {i} cần loai là một trong {', '.join(SCREEN_ACTIONS)} và chu là chuỗi."
-        if not step.get("y") and kind not in (*NO_POINT, "go", "go_tiep"):  # cả hai tọa độ dồn vào x hay vào chu, chu của keo là điểm thả
+        if not step.get("y") and kind not in (*NO_POINT, "go", "go_tiep", "phong_to"):  # cả hai tọa độ dồn vào x hay vào chu, chu của keo là điểm thả
             if both := re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*", str(step.get("x") or kind != "keo" and text)):
                 step, text = {**step, "x": both[1], "y": both[2]}, text if step.get("x") else ""
         if kind == "go_tiep" or kind == "go" and not (step.get("x") or step.get("y")):  # gõ tại con trỏ thì bỏ tọa độ, model hay điền 500,500 cho có
@@ -1197,6 +1555,30 @@ def _read_steps(steps: Any) -> tuple[list[dict], str]:
             if len(end) != 2:
                 return [], f'Bước {i} keo cần chu là tọa độ điểm thả dạng "x,y" theo 0..1000, ví dụ "500,125".'
             text = ",".join(str(max(0, min(1000, round(float(n))))) for n in end)  # thả quá mép là thả ở mép
+        elif kind == "phong_to":
+            raw_end = text.strip() or (f"{step.get('x2', '')},{step.get('y2', '')}" if ("x2" in step or "y2" in step) else "")
+            if not raw_end:
+                text = ""
+            else:
+                end = re.findall(r"-?\d+(?:\.\d+)?", raw_end)
+                if len(end) != 2 or any(not 0 <= float(n) <= 1000 for n in end):
+                    return [], f'Bước {i} phong_to cần chu rỗng hoặc tọa độ góc đối dạng "x2,y2" theo 0..1000.'
+                x2, y2 = round(float(end[0])), round(float(end[1]))
+                if x2 == spot["x"] or y2 == spot["y"]:
+                    return [], f'Bước {i} phong_to cần góc đối khác (x,y) trong hệ 0..1000.'
+                text = f"{x2},{y2}"
+        elif kind == "cuon_toi":
+            t = text.strip().lower()
+            aliases = {"dau": "dau", "đầu": "dau", "top": "dau", "cuoi": "cuoi", "cuối": "cuoi",
+                       "bottom": "cuoi", "end": "cuoi", "trai": "trai", "trái": "trai", "left": "trai",
+                       "phai": "phai", "phải": "phai", "right": "phai"}
+            if t in aliases:
+                text = aliases[t]
+            elif (pct := re.fullmatch(r"(\d+(?:\.\d+)?)\s*%?", t)) and 0 <= float(pct[1]) <= 100:
+                val = round(float(pct[1]))
+                text = "dau" if val == 0 else "cuoi" if val == 100 else str(val)
+            else:
+                return [], f"Bước {i} cuon_toi cần chu là dau, cuoi, trai, phai hoặc số phần trăm 0..100."
         elif kind.startswith("cuon"):
             number = re.match(r"\s*[-+]?(\d+(?:\.\d+)?)", text)
             count = float(number[1]) if number else 0

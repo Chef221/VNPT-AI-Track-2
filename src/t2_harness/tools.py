@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from .box import MAX_INLINE, Box
+from .guard import forbidden_tool, has_placeholder
 
 if TYPE_CHECKING:
     from .desk import Desk
@@ -56,7 +57,7 @@ TOOLS = [
 ]
 
 
-SCREEN_ACTIONS = ["bam", "bam_dup", "go", "go_tiep", "phim", "cuon_xuong", "cuon_len", "cuon_phai", "cuon_trai", "doc_het", "keo", "chup", "cho", "kiem"]
+SCREEN_ACTIONS = ["bam", "bam_dup", "go", "go_tiep", "phim", "cuon_xuong", "cuon_len", "cuon_phai", "cuon_trai", "cuon_toi", "doc_het", "keo", "phong_to", "chup", "cho", "kiem"]
 NO_POINT = ("phim", "chup", "cho", "kiem")  # các bước không dùng tọa độ
 _COORD = {"type": "integer", "minimum": 0, "maximum": 1000}
 SCREEN_TOOLS = [*(t for t in TOOLS if t["function"]["name"] != "view_image"), make_tool(
@@ -69,8 +70,10 @@ SCREEN_TOOLS = [*(t for t in TOOLS if t["function"]["name"] != "view_image"), ma
     "Ngày trong bảng tính viết kiểu 2027-01-05, vì 05/01/2027 có thể bị hiểu là ngày 1 tháng 5.\n"
     "phim: nhấn phím ghi ở chu, ví dụ Return, ctrl+a, Page_Down, không bấm chuột.\n"
     "cuon_xuong, cuon_len, cuon_phai, cuon_trai: cuộn vùng tại x,y gần một khung, hoặc đúng số nấc ghi ở chu.\n"
+    "cuon_toi: kéo thanh cuộn của vùng tại x,y tới chu là dau, cuoi, trai, phai hoặc phần trăm 0..100 (dùng để cuộn ngang hoặc tới nhanh đầu/cuối).\n"
     "doc_het: đọc trọn vùng cuộn tại x,y từ đầu tới cuối, giữ ảnh từng đoạn. Dùng cho tài liệu, bảng, danh sách dài hơn khung. Chưa hết thì gọi lại với chu là tiep.\n"
     "keo: kéo chuột từ x,y tới chu dạng x2,y2.\n"
+    "phong_to: phóng to 2x vùng từ x,y tới chu dạng x2,y2 (theo 0..1000; nếu chu rỗng thì tự cắt vùng 360x360 quanh x,y), vẽ lưới tọa độ quy về 0..1000 toàn màn hình để đọc chữ nhỏ hoặc bấm chính xác.\n"
     "chup: giữ ảnh tại bước này.\n"
     "cho: chờ số giây ghi ở chu, tối đa 5, ngay sau bước vừa làm màn hình đổi thì tối đa 1. Bước nào cũng tự chờ màn hình đứng yên, chỉ dùng khi ảnh cho thấy đang tải.\n"
     "kiem: nhìn lại màn hình sau các bước trước nó, điều ghi ở chu không đúng thì các bước sau không chạy. Chu chỉ ghi mã mục và giá trị phải đang hiện, "
@@ -115,6 +118,8 @@ async def execute(box: Box, name: str, raw_arguments: str, remaining: float, inl
         return Outcome(f"Tham số không phải JSON hợp lệ ({exc}). Lệnh chưa chạy, hãy gọi lại.", ok=False)
     if not isinstance(args, dict):
         return Outcome("Tham số phải là một object JSON. Lệnh chưa chạy.", ok=False)
+    if reason := forbidden_tool(name, raw_arguments):
+        return Outcome(reason, ok=False)
     if desk is not None:
         if reason := desk.check(name, raw_arguments):
             return Outcome(reason, ok=False)
@@ -124,7 +129,22 @@ async def execute(box: Box, name: str, raw_arguments: str, remaining: float, inl
         if name == "man_hinh":
             if desk is not None and str(args.get("ghi_lai") or "").strip():
                 desk.notes.append(str(args["ghi_lai"]).strip())
-            return await screen.act(args, remaining)
+            outcome = await screen.act(args, remaining)
+            if desk is not None and outcome.ok:
+                buoc = args.get("buoc")
+                if isinstance(buoc, str):
+                    try:
+                        buoc = json.loads(buoc)
+                    except ValueError:
+                        buoc = []
+                if isinstance(buoc, list) and any(
+                    isinstance(b, dict) and b.get("loai") in ("bam", "bam_dup", "go", "go_tiep", "phim", "keo")
+                    for b in buoc
+                ):
+                    desk.gui_acted = True
+                    if desk.reasoned:
+                        desk.gui_acted_after_tinh = True
+            return outcome
         for key in {"run": ("command",), "write_file": ("content", "then_run", "path")}.get(name, ()):
             value = args.get(key)
             if isinstance(value, str) and (reason := screen.blocks(value)):
@@ -162,6 +182,8 @@ async def _write_file(box: Box, args: dict[str, Any], remaining: float, inline: 
     path, content = args.get("path"), args.get("content")
     if not isinstance(path, str) or not path.startswith("/") or not isinstance(content, str):
         return Outcome("Cần path là đường dẫn tuyệt đối và content là chuỗi.", ok=False)
+    if has_placeholder(content):
+        return Outcome("Bị từ chối ghi tệp: nội dung chứa dấu rút gọn từ lịch sử ([... đã rút gọn/đã bỏ ...]). Hãy đọc lại tệp gốc rồi ghi đầy đủ.", ok=False)
     written = await box.write(path, content)
     if not written.ok:
         return Outcome(f"Không ghi được {path}: {written.output}", ok=False)

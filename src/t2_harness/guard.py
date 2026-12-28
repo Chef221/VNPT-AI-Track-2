@@ -16,6 +16,17 @@ _GIT_WRITES = (r"\bgit\s+(?:-[Cc]\s+\S+\s+|--?[\w-]+(?:=\S+)?\s+)*(?:commit|add|
                r"|cherry-pick|revert|apply|am)\b")
 _OPEN_W = r"""open\([^()]*?,\s*(?:mode\s*=\s*)?['"][wax]"""  # open(..., 'w'), không tính open(...) để đọc
 _TO_FILE = r"\.(?:save|write_text|write_bytes|to_(?:csv|excel|json|html|xml|parquet|pickle)|copy\w*|dump)\("
+_FORBIDDEN_OCR_CLI = r"""(?:^|[\s;|&`("'])(?:tesseract|ocrmypdf)\b"""
+_FORBIDDEN_ML_CLI = r"""(?:^|[\s;|&`("'])(?:ollama|vllm)\b|(?:^|[\s;|&`(])docker\s+(?:run|exec|cp|ps|build|images|inspect|logs)\b"""
+_FORBIDDEN_IMPORT = (
+    r"""\b(?:import|from)\s+(?:pytesseract|tesserocr|easyocr|paddleocr|rapidocr|ocrmypdf|surya_ocr|doctr"""
+    r"""|transformers|onnxruntime|ollama|vllm|ctransformers|anthropic|google\.generativeai|google\.genai)\b"""
+)
+_FORBIDDEN_PIP = (
+    r"""\bpip3?\s+(?:-\S+\s+)*install\b[^|;&\n]*\b(?:pytesseract|tesserocr|easyocr|paddleocr|rapidocr|ocrmypdf"""
+    r"""|transformers|onnxruntime|ollama|vllm|anthropic|google-genai|google-generativeai)\b"""
+)
+_PLACEHOLDER = re.compile(r"\[\.\.\.\s*(?:đã rút gọn|đã bỏ\s+\d+|bỏ bớt phần giữa)")
 
 
 def _parts(name: str, raw: str) -> tuple[str, str]:
@@ -84,3 +95,28 @@ def touches_input(name: str, raw: str) -> bool:
         return True
     kept = re.sub(r"\bcp\s+[^|;&\n]*|\bcopy\w*\([^()]*\)", "", text)  # chép ra chỗ khác rồi mới sửa thì được
     return bool("/app/" in kept and re.search(r"\bsqlite3\b", kept) and re.search(_SQL_WRITES, kept, re.I))
+
+
+def forbidden_code(text: str) -> str | None:
+    """Chặn gọi công cụ OCR/ML/LLM cục bộ hoặc docker trái quy định cuộc thi."""
+    if not text:
+        return None
+    cleaned = re.sub(_ONLY_LOOKS, "", text)
+    if re.search(_FORBIDDEN_OCR_CLI, cleaned, re.I):
+        return "Bị từ chối: không dùng OCR cục bộ (tesseract/ocrmypdf). Đọc ảnh và PDF bản quét bằng `doc_tai_lieu` hoặc `doc_anh`."
+    if re.search(_FORBIDDEN_IMPORT, cleaned, re.I) or re.search(_FORBIDDEN_PIP, cleaned, re.I):
+        return "Bị từ chối: không dùng thư viện OCR/ML/LLM ngoài gateway cuộc thi. Đọc ảnh bằng `doc_tai_lieu` hoặc `doc_anh`."
+    if re.search(_FORBIDDEN_ML_CLI, cleaned, re.I):
+        return "Bị từ chối: không gọi mô hình cục bộ (ollama/vllm) hoặc docker trong container."
+    return None
+
+
+def forbidden_tool(name: str, raw: str) -> str | None:
+    """Kiểm lệnh run / write_file có vi phạm quy định không dùng OCR/ML cục bộ hay docker không."""
+    _, text = _parts(name, raw)
+    return forbidden_code(text)
+
+
+def has_placeholder(text: str) -> bool:
+    """Phát hiện chuỗi đánh dấu rút gọn lịch sử bị model chép nhầm vào tệp hoặc mã."""
+    return bool(text and _PLACEHOLDER.search(text))

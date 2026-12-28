@@ -133,7 +133,7 @@ def _told(call: dict[str, str], result: str) -> str:
     steps = args.get("buoc") or []
     try:
         steps = json.loads(steps) if isinstance(steps, str) else steps
-        done = ", ".join(f"{s['loai']} «{s['chu']}»" if s.get("chu") and s["loai"] in ("go", "go_tiep", "phim", "kiem") else s["loai"] for s in steps)
+        done = ", ".join(f"{s['loai']} «{s['chu']}»" if s.get("chu") and s["loai"] in ("go", "go_tiep", "phim", "kiem", "cuon_toi") else s["loai"] for s in steps)
     except (ValueError, TypeError, KeyError, AttributeError):
         done = "chuỗi bước viết sai mẫu"
     result = re.sub(r"^(\d+ \w+) \(\d+,\d+\)| trong khung \(\d+,\d+\)-\(\d+,\d+\)", r"\1", result, flags=re.M)

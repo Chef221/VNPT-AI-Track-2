@@ -126,7 +126,7 @@ def cell(c):
     """Chữ của ô bảng, kể cả giá trị đang nằm trong ô nhập. Ô chỉ có biểu tượng thì lấy lời chú hoặc tên lớp của nó."""
     parts = [clean(text(c, ('table','select','textarea')))]
     for n in walk(c):
-        if n.t not in ('input','select','textarea') or next((p for p in up(n) if p.t in ('td','th')),None) is not c:
+        if n.t not in ('input','select','textarea') or next((p for p in up(n) if p.t in ('td','th','dd')),None) is not c:
             continue
         kind = n.a.get('type','text').lower() if n.t=='input' else n.t
         if kind in KHONG_HIEN:
@@ -346,7 +346,8 @@ def page(h, visible=False, url=''):
             anh_em = [x for x in n.p.c if not isinstance(x,str)]
             sau = next((x for x in anh_em[anh_em.index(n)+1:] if x.t in ('dt','dd')),None)
             if sau is not None and sau.t=='dd':
-                cap.append((clean(text(n)).rstrip(' :'),clean(text(sau))))
+                has_ctrl = any(x.t in ('input','select','textarea') for x in walk(sau))
+                cap.append((clean(text(n)).rstrip(' :'), cell(sau) if has_ctrl else clean(text(sau))))
         if to := dich(n):
             nav = any(p.t=='nav' or p.a.get('role')=='navigation' or
                       re.search(r'\b(menu|navbar)\b',p.a.get('class','')) for p in up(n))

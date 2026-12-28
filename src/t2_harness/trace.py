@@ -14,7 +14,10 @@ from uuid import uuid4
 from .gateway import Reply
 
 _IMAGE = re.compile(r"data:image/[\w.+-]+;base64,[a-zA-Z0-9+/=]+", re.I)
-_CREDENTIAL = re.compile(r"\bsk-[\w-]{6,}|\bBearer\s+[\w.+/=~-]{8,}")
+_BOUNDARY = r"(?:(?<=\\n)|(?<![A-Za-z0-9_]))"
+_CREDENTIAL = re.compile(
+    rf"{_BOUNDARY}sk-[\w-]{{6,}}|{_BOUNDARY}Bearer\s+[\w.+/=~-]{{8,}}|(?i:{_BOUNDARY}(?:session|sessionid|csrftoken|access_token|refresh_token)=)[\w.~%-]{{8,}}"
+)
 
 
 class Trace:
