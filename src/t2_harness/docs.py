@@ -18,6 +18,7 @@ _REMOTE = r'''
 import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -152,7 +153,8 @@ def jobs(request, skipped, folder):
             if ranges and not error and not any(a <= i <= b for a, b in ranges):
                 continue
             n += 1
-            yield dict(n=n, tep=str(f), trang=i, tong_trang=total, loai="anh", anh=None, rong=0, cao=0, trung_voi=None, chu=None,
+            # Lỗi đếm trang thì chưa biết tổng số trang: tong_trang=None
+            yield dict(n=n, tep=str(f), trang=i, tong_trang=None if error else total, loai="anh", anh=None, rong=0, cao=0, trung_voi=None, chu=None,
                        loi=error, kieu=k, ghi=more.get(i, []), nhin=bool(request.get("force")))
 
 
@@ -313,6 +315,17 @@ def hue(p, least):
     return next(name for top, name in ((16, "đỏ"), (45, "cam"), (70, "vàng"), (170, "xanh lá"), (265, "xanh dương"), (335, "tím"), (361, "đỏ")) if turn < top)
 
 
+def render_dpi(loai, dpi, size):
+    """Trang quét hoặc viết tay lên 300 để đọc đúng số, ngày; trang có lớp chữ giữ 200. Còn bị chặn bởi cạnh và diện tích điểm ảnh."""
+    # Cạnh dài không quá 2600 điểm ảnh và diện tích không quá 2600x1840 (A4 ở 222 DPI), nên trang gần vuông không tốn hơn trang A4.
+    got = round(min(200 if loai == "chu+nhin" else 300, dpi, 2600 * 72 / max(size), 72 * (2600 * 1840 / (size[0] * size[1])) ** .5))
+    px = lambda d: [math.ceil(v * d / 72) for v in size]  # pdftoppm làm tròn lên, nên kiểm tra số điểm ảnh thật
+    while got >= 1 and (max(px(got)) > 2600 or math.prod(px(got)) > 2600 * 1840):
+        got -= 1
+    # Trang rất lớn có thể cần DPI lẻ. Chừa một pixel mỗi chiều cho phép làm tròn lên.
+    return got or min(dpi, 2599 * 72 / max(size), 72 * math.sqrt(2599 * 1839 / math.prod(size)))
+
+
 def pdf(page, f, stem):
     i = str(page["trang"])
     args = ["-f", i, "-l", i, f]
@@ -364,7 +377,7 @@ def pdf(page, f, stem):
                 page["loai"] = "trong"
                 return None, []
         page["truoc"] = "\n".join(notes)
-    run("pdftoppm", "-singlefile", "-png", "-r", str(round(min(200, dpi, 2600 * 72 / max(size)))), *args, stem)
+    run("pdftoppm", "-singlefile", "-png", "-r", str(render_dpi(page["loai"], dpi, size)), *args, stem)
     # Chỉ hình ở đầu và cuối trang, như biểu trưng, mới được coi là lặp lại. Dấu và chữ ký ở thân trang thì trang nào cũng phải nhìn.
     edge = lambda m: m[1] + m[3] < .16 * raster.h or m[1] > .93 * raster.h
     return stem.with_suffix(".png"), marks if marks and all(map(edge, marks)) else []
@@ -444,7 +457,7 @@ _PROMPT = """Chép lại nguyên văn từng trang, đủ mọi dòng, đúng t�
 - Con dấu ghi trên một dòng riêng: [DẤU: chữ trong dấu]. Chữ ký: [CHỮ KÝ: tên nếu đọc được]. Chỗ ký hoặc đóng dấu còn trống: [TRỐNG: tên chỗ đó]. Chữ viết tay: [VIẾT TAY: nội dung].
 - Dấu hiệu khác làm thay đổi hiệu lực của trang hay của dòng: [GHI NHẬN: mô tả ngắn].
 - Chỗ không đọc chắc: [KHÔNG RÕ: phần đoán được].
-- Phiếu viết tay có cả số tiền bằng số và bằng chữ: chép nguyên văn cả hai và kiểm tra kỹ từng chữ số, họ tên.
+- Số tiền: chép cả số bằng chữ lẫn bằng số, nguyên văn. Hai bên khác nhau thì ghi cả hai và đánh dấu, ví dụ [LỆCH: chữ … ≠ số …]. Chữ số viết tay không chắc thì ghi các khả năng, ví dụ 1?0000 (110000 hoặc 190000). Không đoán ngầm.
 - Riêng ảnh chụp không phải trang giấy (hàng hóa, hiện trường, đồng hồ đo, biển báo, sơ đồ, biểu đồ): mô tả đủ thứ thấy được, từng vật kèm số lượng, tình trạng, vị trí, và mọi chữ, số trên đó.
 Mỗi trang trả về đúng một phần tử, 'so' là số ghi ngay trước ảnh."""
 
@@ -592,6 +605,15 @@ class Reading:
     missing: list[str] = field(default_factory=list)  # tệp còn trang chưa đọc được
     unread: list[str] = field(default_factory=list)   # tệp chưa đọc vì có quá nhiều trang ảnh
     attached: list[str] = field(default_factory=list)  # tệp đính kèm trong PDF đã tách ra
+    off: dict[str, list[int]] = field(default_factory=dict)   # tệp -> trang chưa nhìn ảnh
+    lost: dict[str, list[int]] = field(default_factory=dict)  # tệp -> trang không chép được
+    done: dict[str, list[int]] = field(default_factory=dict)  # tệp -> trang đã chép xong, kể cả trang trống
+    total: dict[str, int] = field(default_factory=dict)       # tệp -> tổng số trang của tệp
+
+    @property
+    def seen(self) -> bool:
+        """Có đọc được dòng trang nào không. Lần đọc rỗng thì không làm chứng cho tệp nào."""
+        return bool(self.saved and (self.done or self.off or self.lost))
 
 
 _serial = count(1)
@@ -635,6 +657,17 @@ def _look_first(need, limit, task):
             group = list({p["tep"]: p for p in reversed(group)}.values())[-2:] if len(first) < limit else []
         first.update(p["n"] for p in group)
     return first
+
+
+def pages_text(nums):
+    """Số trang gọn như 3,7,9-12, đầy đủ không cắt."""
+    runs = []
+    for n in sorted(set(nums)):
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    return ",".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
 
 
 async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000, max_images=None, seen=None, force=False, task="") -> Reading:
@@ -698,18 +731,24 @@ async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000,
             mode = "ảnh" if p["loai"] != "chu" else "chữ"
         if p.get("truoc"):
             text = p["truoc"] + "\n" + (text or "")
-        header = f"===== {p['tep']} | trang {p['trang']}/{p['tong_trang']} | {mode}"
+        header = f"===== {p['tep']} | trang {p['trang']}/{p['tong_trang'] or '?'} | {mode}"
         if first is not p:
             header += f" | trùng với {first['tep']} trang {first['trang']}"
         return header, text or "", missing or (text or "").endswith(_CUT)
 
-    chunks, missing, docs, lost = [], [], {}, {}
+    chunks, missing, docs, lost, fine = [], [], {}, {}, {}
+    off = {}  # tệp -> số trang chưa nhìn ảnh
+    for p in later:
+        off.setdefault(p["tep"], []).append(p["trang"])
+    later_ids = {p["n"] for p in later}
     for p, (header, text, failed) in zip(rows, map(render, rows)):
         docs.setdefault(p["tep"], []).append(text)
         chunks.append(header + "\n" + text + "\n")
         if failed:
             missing.append(f"{p['tep']} trang {p['trang']}")
-            lost[p["tep"]] = 1
+            lost.setdefault(p["tep"], []).append(p["trang"])
+        elif p["n"] not in later_ids:
+            fine.setdefault(p["tep"], []).append(p["trang"])
     full = "\n".join(chunks)
     saved = f"{storage.OUT_DIR}/tai_lieu_{next(_serial)}.txt"
     done = await box.write(saved, full)
@@ -724,14 +763,14 @@ async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000,
         summary += f" ({', '.join(skipped)})"
     summary += f" | {saved}"
     if later:
-        names = {}
-        for p in later:
-            names[p["tep"]] = names.get(p["tep"], 0) + 1
-        shown = ", ".join(f"{name} ({n})" for name, n in list(names.items())[:40])
-        summary += (f"\nCHƯA NHÌN {len(later)} trang quét hoặc ảnh trong {len(names)} tệp, cần thì đọc tiếp, nêu đúng tệp và trang: {shown}"
-                    + (" ..." if len(names) > 40 else ""))
+        shown = ", ".join(f"{name} ({pages_text(nums)})" for name, nums in list(off.items())[:40])
+        summary += (f"\nCHƯA NHÌN {len(later)} trang quét hoặc ảnh trong {len(off)} tệp, cần thì đọc tiếp, nêu đúng tệp và trang: {shown}"
+                    + (" ..." if len(off) > 40 else ""))
     if len(full) > inline*3:
         lines = [f"{name} | {len(parts)} trang | " + " ".join(" ".join(parts).split())[:80]
                  for name, parts in docs.items()]
         full = "\n".join([*lines, "Toàn văn ở tệp trên, đọc bằng grep, sed hoặc Python."])
-    return Reading(summary + "\n" + full, bool(rows) and not missing, saved, list(lost), list(dict.fromkeys(p["tep"] for p in later)), got["kem"])
+    # Kể cả trang quét đã hoãn nên bị bỏ khỏi rows.
+    total = {p["tep"]: p["tong_trang"] for p in by_id.values() if p["tong_trang"]}
+    return Reading(summary + "\n" + full, bool(rows) and not missing, saved,
+                   missing=list(lost), unread=list(off), attached=got["kem"], off=off, lost=lost, done=fine, total=total)

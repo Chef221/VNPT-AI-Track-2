@@ -2,12 +2,15 @@
 import json
 import re
 import shlex
+import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from . import box as boxes
 
-_LIB = r'''
+_PLACEHOLDER = r"TODO|PLACEHOLDER|XXX|<[^<>\r\n]+>|\.\.\.|…"
+
+_LIB = f"_PLACEHOLDER = {_PLACEHOLDER!r}\n" + r'''
 import fcntl
 import hashlib
 import html.parser
@@ -1671,6 +1674,8 @@ def thu(ds):
         body = r.get('json',r['truong'])
         result.append(dict(ma=job.get('ma'),ok=not errors,khoa=key,khoa_neu=neu,loi=errors,doi=r['doi'],
                            url=r.get('url'),method=r.get('method'),than=hide(dump(body))[:600],tep=r['tep']))
+        if any(re.fullmatch(_PLACEHOLDER, cell.strip(), re.I) for cell in chuoi(body)):
+            result[-1]['giu_cho'] = True  # xét cả trường mặc định và phần thân không nằm trong bản xem trước
     KIEM.parent.mkdir(parents=True,exist_ok=True)
     KIEM.write_text(dump(kiem),'utf8')
     return result
@@ -2213,6 +2218,7 @@ class Web:
     def __init__(self, box):
         self.box = box
         self.script = f"{boxes.OUT_DIR}/lib/web.py"
+        self.deadline: float | None = None
 
     @classmethod
     async def start(cls, box, instruction, skip=()):
@@ -2266,7 +2272,13 @@ class Web:
             if hasattr(self,"error"):
                 return View(self.error,False)
             command = shlex.join(["python3",self.script,cmd,*map(str,args)])
-            done = await self.box.run(command,limit or {"bo":120}.get(cmd,60),1_000_000)
+            limit = limit or {"bo":120}.get(cmd,60)
+            if self.deadline is not None and cmd in {"do", "xem", "bo", "tai", "form", "thu", "so"}:
+                left = self.deadline - time.monotonic()
+                if left <= 0:
+                    return View("Hết giờ đọc dữ liệu web.", False)
+                limit = min(limit, max(1, int(left) - 5), left)
+            done = await self.box.run(command,limit,1_000_000)
             return View(done.output.strip(),done.ok)
         except Exception as exc:
             return View(str(exc),False)

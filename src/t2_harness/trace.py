@@ -50,10 +50,12 @@ class Trace:
         step = self.add(
             "agent", reply.content, model_name=reply.model, llm_call_count=1,
             metrics={"prompt_tokens": reply.prompt_tokens, "completion_tokens": reply.completion_tokens},
-            extra={"usage": reply.usage, "response_id": reply.response_id, "finish_reason": reply.finish_reason, "thinking": thinking,
+            extra={"usage": reply.usage, "response_id": reply.response_id, "finish_reason": reply.finish_reason, "thinking": reply.thinking or thinking,
                    "seconds": reply.seconds, "waited": reply.waited, "retries": reply.retries})
         if reply.cached_tokens is not None:
             step["metrics"]["cached_tokens"] = reply.cached_tokens
+        if reply.fallback_from is not None:
+            step["extra"]["fallback_from"] = reply.fallback_from
         if reply.tool_calls:
             step["tool_calls"] = [{"tool_call_id": c["id"], "function_name": c["name"],
                                    "arguments": _arguments(c["arguments"])} for c in reply.tool_calls]

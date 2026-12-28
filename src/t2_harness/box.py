@@ -28,8 +28,11 @@ else echo $((at + {limit})) > $seen; printf '[Đoạn kế tiếp, từ byte %s 
 
 # Chạy trong setup(), nằm ngoài 600 giây của lượt. Không cài pandas: nó tự đổi kiểu dữ liệu khi đọc và làm mất
 # định dạng khi ghi lại Excel.
-_INSTALL = ("python3 -m pip install -q --disable-pip-version-check --root-user-action=ignore --retries 2 "
+_INSTALL = ("python3 -m pip install -q --disable-pip-version-check --root-user-action=ignore --timeout 10 --retries 1 "
             "openpyxl requests beautifulsoup4 pypdf $(command -v convert > /dev/null || echo pillow)")  # xử lý ảnh cần một trong hai
+_INSTALL_STOP = ("temporary failure in name resolution", "nameresolutionerror", "newconnectionerror",
+                 "failed to establish a new connection", "proxyerror", "could not find a version",
+                 "connecttimeouterror", "readtimeouterror", "network is unreachable", "getaddrinfo failed")
 _DESCRIBE = r"""echo "Tệp trong /app (số byte, đường dẫn):"
 find -L /app \( -name .git -o -name node_modules \) -prune -o -type f -printf '%s %p\n' 2>/dev/null | sort -k2 > @OUT/files
 head -n 60 @OUT/files; n=$(wc -l < @OUT/files); [ "$n" -gt 60 ] && echo "... và $((n - 60)) tệp nữa"
@@ -55,6 +58,7 @@ class Box:
     def __init__(self, environment: Any) -> None:
         self.env = environment
         self.count = 0
+        self._dirs: set[str] = set()
 
     async def run(self, command: str, timeout: int, inline: int = MAX_INLINE) -> Result:
         if len(command.encode("utf-8", "replace")) > MAX_COMMAND_BYTES:
@@ -80,23 +84,44 @@ class Box:
 
     async def prepare(self) -> str:
         """Cài gói thường dùng rồi mô tả máy làm việc. Lỗi thì ghi vào mô tả, không làm hỏng lượt chạy."""
+        installed_ok = False
         for _ in range(2):
             installed = await self.run(_INSTALL, 50)
-            if installed.ok:
+            installed_ok = installed.ok
+            if installed_ok or any(reason in installed.output.casefold() for reason in _INSTALL_STOP):
                 break
         card = await self.run(_DESCRIBE.replace("@OUT", OUT_DIR), 30)
         text = card.output.strip() if card.ok else "Không dò được máy làm việc."
-        return text if installed.ok else f"{text}\nKhông cài được openpyxl, requests, beautifulsoup4 (có thể không có mạng)."
+        return text if installed_ok else f"{text}\nKhông cài được openpyxl, requests, beautifulsoup4 (có thể không có mạng)."
 
     async def write(self, path: str, content: str) -> Result:
-        data = base64.b64encode(content.encode("utf-8", "replace")).decode()
+        raw = content.encode("utf-8", "replace")
         quoted, folder = shlex.quote(path), shlex.quote(posixpath.dirname(path) or ".")
+        upload = getattr(self.env, "upload_file", None)
+        if callable(upload):
+            dir_key = posixpath.dirname(path) or "."
+            mk_ok = dir_key in self._dirs
+            if not mk_ok:
+                mk = await self.run(f"mkdir -p {folder}", 10)
+                mk_ok = mk.ok
+                if mk_ok:
+                    self._dirs.add(dir_key)
+            if mk_ok:
+                try:
+                    with tempfile.TemporaryDirectory(prefix="t2_") as tmp:
+                        local = Path(tmp) / "file"
+                        local.write_bytes(raw)
+                        await upload(local, path)
+                    return Result(0, f"Đã ghi {len(raw)} byte vào {path}")
+                except Exception:
+                    pass
+        data = base64.b64encode(raw).decode()
         for start in range(0, max(len(data), 1), 80_000):
             into = ">>" if start else ">"
             done = await self.run(f"mkdir -p {folder} && base64 -d {into} {quoted} <<< '{data[start:start + 80_000]}'", 30)
             if not done.ok:
                 return done
-        return Result(0, f"Đã ghi {len(content.encode('utf-8', 'replace'))} byte vào {path}")
+        return Result(0, f"Đã ghi {len(raw)} byte vào {path}")
 
     async def fetch(self, path: str, max_bytes: int) -> bytes:
         """Tải một tệp về bộ nhớ. Ném ValueError kèm lý do mà model đọc được."""
