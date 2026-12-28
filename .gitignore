@@ -11,3 +11,6 @@ auth*.json
 # Kết quả chạy
 jobs/
 batch_*.zip
+
+# Thư viện đóng gói offline cho Vòng 2
+src/vendor_lib/

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections import deque
 from pathlib import Path
@@ -115,6 +116,12 @@ class T2Agent(BaseAgent):
         self.screen_model = kwargs.pop("screen_model", "v-pro")
         self.decide_model = str(kwargs.pop("decide_model", "v-pro"))
         self.reader_model = str(kwargs.pop("reader_model", "v-pro"))
+        self.verify_llm = str(kwargs.pop("verify_llm", os.getenv("T2_VERIFY_LLM", "non_pro"))).strip().lower()
+        if self.verify_llm not in ("non_pro", "auto", "always", "off"):
+            raise ValueError(f"verify_llm không hợp lệ: {self.verify_llm}")
+        self.pacer_mode = str(kwargs.pop("pacer_mode", "")).strip().lower()
+        if self.pacer_mode not in ("", "v1", "public", "v2", "private"):
+            raise ValueError(f"pacer_mode không hợp lệ: {self.pacer_mode}")
         self.flow = kwargs.pop("flow", "quyet")  # quyet: v-pro quyết trên dữ liệu đã thu. truc_tiep: v-flash tự làm hết
         self.keep_images = str(kwargs.pop("keep_images", "")).lower() in ("1", "true")
         self.time_budget = float(kwargs.pop("time_budget", 560))  # bộ chấm cắt ở 600 giây
@@ -141,7 +148,10 @@ class T2Agent(BaseAgent):
         if not url or not key:
             raise RuntimeError("Thiếu địa chỉ gateway hoặc key")
         model = self.model_name or getattr(conn, "model_id", None) or ""
-        return Gateway(url, key, model, main_model=self.main_model), key
+        gateway = Gateway(url, key, model, main_model=self.main_model)
+        if self.pacer_mode:
+            gateway.pacer.configure(mode=self.pacer_mode)
+        return gateway, key
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         deadline = time.monotonic() + self.time_budget
@@ -165,12 +175,15 @@ class T2Agent(BaseAgent):
                 "name": self.name(), "version": self.version(), "model_name": gateway.model, "tool_definitions": [],
                 "extra": {"thinking": thinking, "max_tokens": self.max_tokens, "time_budget": self.time_budget,
                           "flow": "man_hinh" if screen else self.flow,
-                          "decide_model": self.decide_model, "reader_model": self.reader_model}})
+                          "decide_model": self.decide_model, "reader_model": self.reader_model,
+                          "verify_llm": self.verify_llm,
+                          **({"pacer_mode": self.pacer_mode} if self.pacer_mode else {})}})
             desk = Desk(box, web, gateway, trace, instruction, deadline,
                         model=self.decide_model, level="on" if self.decide_model != "v-pro" else "low",
                         reader=self.reader_model,
                         decides=not screen and self.flow == "quyet",
-                        reasons=bool(screen), blocks=screen and screen.blocks)
+                        reasons=bool(screen), blocks=screen and screen.blocks,
+                        verify_llm=self.verify_llm)
             desk.machine = "\n".join(line for line in self.machine.splitlines() if line.startswith(("Lệnh có sẵn", "Gói Python")))
             if screen:
                 screen.look = desk.look

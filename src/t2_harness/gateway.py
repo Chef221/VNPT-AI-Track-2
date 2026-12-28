@@ -12,7 +12,7 @@ import os
 import random
 import re
 import time
-from asyncio import timeout as time_limit
+from asyncio import Semaphore, timeout as time_limit, wait_for
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -73,6 +73,14 @@ MODEL_TPM_SOFT = {
     "v-swift": 63_000,       # trần thật 66.700
     "v-pro": 50_000,         # trần thật 53.300
 }
+# Hạn mức Vòng 2 (riêng từng đề: 30 RPM / 300K TPM / tối đa 5 lời gọi đồng thời).
+V2_RPM_SOFT_LIMIT = 29
+V2_MODEL_TPM_SOFT = {
+    "v-flash": 285_000,
+    "v-swift": 285_000,
+    "v-pro": 285_000,
+}
+MAX_CONCURRENT_CALLS = 4     # chừa 1 slot trong trần 5 lời gọi đồng thời/đề của Vòng 2
 MULTI_MODEL_429_WINDOW = 10.0
 GUI_FALLBACK_WAIT = 8.0      # chuyển sang model phụ (v-swift) khi model chính phải chờ >= 8s
 GUI_FALLBACK_GAIN = 3.0      # model phụ phải sớm hơn ít nhất 3s mới đáng chuyển
@@ -99,6 +107,32 @@ class Pacer:
         self._req_times: deque[float] = deque()
         self._model_tokens: dict[str, deque[tuple[float, int]]] = {}
         self._model_429_streak: dict[str, int] = {}
+        self.rpm_soft: int | None = None
+        self.tpm_soft: dict[str, int] | None = None
+        env_mode = os.getenv("T2_PACER_MODE", "").strip()
+        env_rpm = os.getenv("T2_RPM_SOFT", "").strip()
+        env_tpm = os.getenv("T2_TPM_SOFT", "").strip()
+        rpm_val = int(env_rpm) if env_rpm.isdigit() and int(env_rpm) > 0 else None
+        tpm_val: dict[str, int] | None = None
+        if env_tpm.isdigit() and int(env_tpm) > 0:
+            cap = int(env_tpm)
+            tpm_val = {"v-flash": cap, "v-swift": cap, "v-pro": cap}
+        if env_mode or rpm_val is not None or tpm_val is not None:
+            self.configure(mode=env_mode, rpm_soft=rpm_val, tpm_soft=tpm_val)
+
+    def configure(self, *, mode: str = "", rpm_soft: int | None = None,
+                  tpm_soft: dict[str, int] | None = None) -> None:
+        norm = mode.strip().lower()
+        if norm in ("v2", "private"):
+            self.rpm_soft = V2_RPM_SOFT_LIMIT
+            self.tpm_soft = dict(V2_MODEL_TPM_SOFT)
+        elif norm in ("v1", "public"):
+            self.rpm_soft = None
+            self.tpm_soft = None
+        if rpm_soft is not None:
+            self.rpm_soft = max(1, int(rpm_soft))
+        if tpm_soft is not None:
+            self.tpm_soft = {k.lower(): max(1, int(v)) for k, v in tpm_soft.items()}
 
     def streak_429(self, model: str | None) -> int:
         return self._model_429_streak.get(_short_model(model), 0) if model else 0
@@ -156,11 +190,13 @@ class Pacer:
         self._prune_reqs(now)
         next_min = (now - (now % 60.0)) + 60.0
         until = 0.0
-        if len(self._req_times) >= RPM_SOFT_LIMIT:
+        rpm_limit = self.rpm_soft if self.rpm_soft is not None else RPM_SOFT_LIMIT
+        if len(self._req_times) >= rpm_limit:
             until = max(until, next_min)
         if model:
             key = _short_model(model)
-            soft = MODEL_TPM_SOFT.get(key)
+            tpm_map = self.tpm_soft if self.tpm_soft is not None else MODEL_TPM_SOFT
+            soft = tpm_map.get(key)
             if soft:
                 q = self._prune_tokens(key, now)
                 if q and sum(t for _, t in q) >= soft:
@@ -190,7 +226,8 @@ class Pacer:
         until, new_sm = self._compute_until(sent_at, retry_after, self._model_short_minute.get(key, -1))
         self._model_short_minute[key] = new_sm
         self._model_blocked[key] = max(self._model_blocked.get(key, 0.0), until)
-        if other_recent or len(self._req_times) >= RPM_SOFT_LIMIT:
+        rpm_limit = self.rpm_soft if self.rpm_soft is not None else RPM_SOFT_LIMIT
+        if other_recent or len(self._req_times) >= rpm_limit:
             self.blocked_until = max(self.blocked_until, until)
             self.short_minute = max(self.short_minute, new_sm)
 
@@ -248,18 +285,22 @@ def _retry_after(exc: openai.APIStatusError) -> float | None:
     return value if 0 < value <= 120 else None
 
 
-def thinking_params(model: str, thinking: str, think: int | None = None) -> dict[str, Any]:
+def thinking_params(model: str, thinking: str, think: int | None = None,
+                    temperature: float | None = None) -> dict[str, Any]:
     """Tham số lấy mẫu theo khuyến nghị của gateway. thinking: off, on, low, medium, xhigh. think: số token suy luận tối đa của v-pro,
     tới đó gateway buộc model thôi nghĩ và trả lời."""
     if thinking == "off":
-        return {"temperature": 0.7, "top_p": 0.8}
-    params: dict[str, Any] = {"temperature": 1.0, "top_p": 0.95}
-    if model.endswith("v-pro"):
-        params["reasoning_effort"] = "low" if thinking == "on" else thinking
-        if think:
-            params["extra_body"] = {"thinking_token_budget": think}
+        params: dict[str, Any] = {"temperature": 0.7, "top_p": 0.8}
     else:
-        params["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
+        params = {"temperature": 1.0, "top_p": 0.95}
+        if model.endswith("v-pro"):
+            params["reasoning_effort"] = "low" if thinking == "on" else thinking
+            if think:
+                params["extra_body"] = {"thinking_token_budget": think}
+        else:
+            params["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
+    if temperature is not None:
+        params["temperature"] = temperature
     return params
 
 
@@ -270,6 +311,9 @@ class Gateway:
         self.models = [m.strip().removeprefix("openai/") for m in names if m.strip()]
         self.model = self._find(main_model) or (self.models[0] if self.models else main_model)
         self.pacer = pacer_for(base_url)
+        raw_conc = os.getenv("T2_MAX_CONCURRENT", "").strip()
+        max_concurrent = max(1, int(raw_conc)) if raw_conc.isdigit() else MAX_CONCURRENT_CALLS
+        self._sem = Semaphore(max_concurrent)
         self.client = openai.AsyncOpenAI(
             base_url=base_url, api_key=api_key, max_retries=0, http_client=http_client)
 
@@ -288,6 +332,7 @@ class Gateway:
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *, deadline: float,
                    thinking: str = "off", max_tokens: int = 16384, tool_choice: str = "auto",
                    response_format: dict | None = None, think: int | None = None,
+                   temperature: float | None = None,
                    fallback_models: tuple[str, ...] = (),
                    emergency_after_429: int = 0,
                    infra_fallbacks: tuple[str, ...] = ()) -> Reply:
@@ -339,7 +384,7 @@ class Gateway:
                 eff_thinking, eff_think = "off", None
             else:
                 eff_thinking, eff_think = current_thinking, active_think
-            params = thinking_params(active_model, eff_thinking, eff_think)
+            params = thinking_params(active_model, eff_thinking, eff_think, temperature=temperature)
             if tools is not None:
                 params.update(tools=tools, tool_choice=tool_choice)
             if response_format is not None:
@@ -348,9 +393,15 @@ class Gateway:
             waited += await self.pacer.ready(remaining, model=active_model)
             if deadline - time.monotonic() <= 1 or self.pacer.blocked_for(active_model) > time.time():
                 continue
-            started, sent_at = time.monotonic(), time.time()
-            self.pacer.record_request(sent_at)
             try:
+                await wait_for(self._sem.acquire(), timeout=max(0.1, deadline - time.monotonic()))
+            except TimeoutError as exc:
+                if original_error is not None:
+                    raise original_error from exc
+                raise TimeoutError("hết giờ của lượt chạy") from exc
+            try:
+                started, sent_at = time.monotonic(), time.time()
+                self.pacer.record_request(sent_at)
                 reply = await self._receive(params, FIRST if stalls < 2 else 2 * FIRST, deadline)
             except openai.RateLimitError as exc:
                 last = exc
@@ -388,6 +439,8 @@ class Gateway:
                 last = RuntimeError(NO_CHOICES)
                 retries.append("no_choices")
                 infra = True
+            finally:
+                self._sem.release()
             errors += 1
             server_errors = server_errors + 1 if infra else 0
             if current_model != origin or server_errors >= MAX_SERVER_ERRORS:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shlex
 import time
@@ -438,6 +439,7 @@ async def _llm_verify(
             None,
             deadline=min(deadline - 25.0, time.monotonic() + LLM_VERIFY_TIMEOUT),
             thinking="on",
+            temperature=0.2,
             max_tokens=16384,
             response_format=_VERIFY_FORMAT,
         )
@@ -465,6 +467,7 @@ async def verify_before_commit(
     stage: str,
     plan: str,
     ops: str,
+    verify_llm: str = "always",
 ) -> str | None:
     """Chạy kiểm chứng 2 lớp trước khi ghi/gửi thật. Trả chuỗi lý do nếu cần chặn, hoặc None nếu đạt/bỏ qua an toàn."""
     if box is None or deadline - time.monotonic() <= MIN_TIME_FOR_INSPECT:
@@ -494,9 +497,13 @@ async def verify_before_commit(
             "Chưa có tệp hay việc nào được ghi/gửi. Hãy sửa các lỗi trên bằng `sua_ma` hoặc `chay` rồi gọi `chot` lại."
         )
 
+    mode = (verify_llm or os.getenv("T2_VERIFY_LLM") or "non_pro").strip().lower()
+    model_short = gateway.model.rsplit("/", 1)[-1].lower() if gateway is not None and gateway.model else ""
+    skip_llm = mode == "off" or (mode in ("non_pro", "auto") and model_short == "v-pro")
     staging_sig = str(info.get("staging_sig") or "")
     if (
-        gateway is None
+        skip_llm
+        or gateway is None
         or trace is None
         or getattr(last, "verify_blocks", 0) >= MAX_VERIFY_BLOCKS
         or (staging_sig and getattr(last, "verified_sig", "") == staging_sig)

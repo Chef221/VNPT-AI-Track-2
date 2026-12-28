@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import posixpath
 import re
 import shlex
@@ -33,13 +34,14 @@ _INSTALL = ("python3 -m pip install -q --disable-pip-version-check --root-user-a
 _INSTALL_STOP = ("temporary failure in name resolution", "nameresolutionerror", "newconnectionerror",
                  "failed to establish a new connection", "proxyerror", "could not find a version",
                  "connecttimeouterror", "readtimeouterror", "network is unreachable", "getaddrinfo failed")
+_VENDOR_DIR = Path(__file__).resolve().parent.parent / "vendor_lib"
 _DESCRIBE = r"""echo "Tệp trong /app (số byte, đường dẫn):"
 find -L /app \( -name .git -o -name node_modules \) -prune -o -type f -printf '%s %p\n' 2>/dev/null | sort -k2 > @OUT/files
 head -n 60 @OUT/files; n=$(wc -l < @OUT/files); [ "$n" -gt 60 ] && echo "... và $((n - 60)) tệp nữa"
 e=$(find -L /app -type d -empty 2>/dev/null | head -n 10 | tr '\n' ' '); [ -n "$e" ] && echo "Thư mục rỗng: $e"
 printf 'Lệnh có sẵn:'; for t in python3 pdftotext pdftoppm libreoffice convert jq curl unzip iconv sqlite3 \
-node xdotool; do command -v $t > /dev/null && printf ' %s' $t; done; echo
-printf 'Gói Python ngoài thư viện chuẩn: '
+node xdotool; do command -v $t > /dev/null && printf ' %s' $t; done; echo"""
+_DESCRIBE_PIP = r"""printf 'Gói Python ngoài thư viện chuẩn: '
 python3 -m pip list --format=freeze --disable-pip-version-check 2>/dev/null | cut -d= -f1 | tr '\n' ' '; echo"""
 
 
@@ -84,15 +86,46 @@ class Box:
 
     async def prepare(self) -> str:
         """Cài gói thường dùng rồi mô tả máy làm việc. Lỗi thì ghi vào mô tả, không làm hỏng lượt chạy."""
-        installed_ok = False
-        for _ in range(2):
-            installed = await self.run(_INSTALL, 50)
-            installed_ok = installed.ok
-            if installed_ok or any(reason in installed.output.casefold() for reason in _INSTALL_STOP):
-                break
-        card = await self.run(_DESCRIBE.replace("@OUT", OUT_DIR), 30)
+        vendor = await self._load_vendor()
+        installed_ok = vendor
+        if not vendor:
+            for _ in range(2):
+                installed = await self.run(_INSTALL, 50)
+                installed_ok = installed.ok
+                if installed_ok or any(reason in installed.output.casefold() for reason in _INSTALL_STOP):
+                    break
+        describe = _DESCRIBE.replace("@OUT", OUT_DIR)
+        card = await self.run(describe if vendor else f"{describe}\n{_DESCRIBE_PIP}", 30)
         text = card.output.strip() if card.ok else "Không dò được máy làm việc."
+        if vendor:
+            return f"{text}\nGói Python từ thư viện cục bộ: openpyxl, requests, bs4, pypdf"
         return text if installed_ok else f"{text}\nKhông cài được openpyxl, requests, beautifulsoup4 (có thể không có mạng)."
+
+    async def _load_vendor(self) -> bool:
+        upload = getattr(self.env, "upload_dir", None)
+        if not callable(upload):
+            return False
+        configured = os.getenv("T2_VENDOR_DIR")
+        path = Path(configured).expanduser() if configured else _VENDOR_DIR
+        if not path.is_dir():
+            path = _VENDOR_DIR
+        if not path.is_dir():
+            return False
+        remote = f"{OUT_DIR}/lib"
+        library, folder = shlex.quote(remote), shlex.quote(OUT_DIR)
+        if not (await self.run(f"mkdir -p {library}", 5)).ok:
+            return False
+        try:
+            await upload(path.resolve(), remote)
+            imports = "import openpyxl, requests, bs4, pypdf, shutil\nif not shutil.which('convert'):\n    import PIL.Image"
+            probe = await self.run(f"cd {folder} && PYTHONPATH={library} python3 -BS -c {shlex.quote(imports)}", 10)
+            if probe.ok:
+                return True
+        except Exception:
+            pass
+        # Một thư viện tải dở có thể che các gói mà pip cài ở bước sau.
+        await self.run(f"bad=$(mktemp -d {folder}/lib.hong.XXXXXX) && mv -- {library} \"$bad/\"", 5)
+        return False
 
     async def write(self, path: str, content: str) -> Result:
         raw = content.encode("utf-8", "replace")

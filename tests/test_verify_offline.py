@@ -51,7 +51,7 @@ class VerifyBeforeCommitTest(Base):
         return [b["model"].split("/")[-1] for _, b in self.requests]
 
     async def _play_flow(self, *script, instruction="Ghi /app/output/answer.json", time_budget=500):
-        trace, _ = await self.play(script, instruction, flow="quyet", max_steps=16, time_budget=time_budget)
+        trace, _ = await self.play(script, instruction, flow="quyet", max_steps=16, time_budget=time_budget, verify_llm="always")
         steps = [s for s in trace["steps"] if s["source"] == "agent"]
         results = [r["content"] for s in steps for r in s.get("observation", {}).get("results", [])]
         return trace, steps, results

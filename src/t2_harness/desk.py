@@ -138,10 +138,12 @@ def _clip(text: str, limit: int, rest: str) -> str:
 
 class Desk:
     def __init__(self, box: Box, web: Web | None, gateway: Gateway, trace: Trace, instruction: str, deadline: float,
-                 *, model: str = "v-pro", level: str = "low", reader: str = "v-pro", decides: bool = True, reasons: bool = False, blocks: Any = None) -> None:
+                 *, model: str = "v-pro", level: str = "low", reader: str = "v-pro", decides: bool = True, reasons: bool = False,
+                 blocks: Any = None, verify_llm: str = "non_pro") -> None:
         self.box, self.web, self.gateway, self.trace = box, web, gateway, trace
         self.instruction, self.deadline = instruction, deadline
         self.model, self.level, self.decides = model, level, decides
+        self.verify_llm = verify_llm
         self.reasons = reasons      # đề màn hình: phiên quyết chỉ tính, model đang xem màn hình tự bấm
         self.blocks = blocks
         self.shots: list[tuple[str, str]] = []
@@ -676,6 +678,8 @@ class Desk:
             if hard:
                 lines = "\n".join(f"- {h}" for h in hard[:10])
                 return f"Kiểm tra cơ học trước khi kết thúc phát hiện lỗi:\n{lines}\nHãy sửa các lỗi này rồi gọi finish lại."
+            if self.verify_llm == "off":
+                return None
             defects = await verify_mod._llm_verify(
                 self.gateway, self.trace, instruction=self.instruction, data=rules_data,
                 code=self.direct_code, shown="", snapshot_text=str(info.get("snapshot_text") or ""),
@@ -708,7 +712,7 @@ class Desk:
             return (await self._read({"paths": paths, "pages": pages}, until, again=True)).text
         verdict = await decide(self.box, self.web, self.gateway.sibling(model), self.trace, self.instruction, data,
                                self.deadline - reserve, level, self.last, self.deadline, read if look else None, self.blocks,
-                               first_required=first_required)
+                               first_required=first_required, verify_llm=self.verify_llm)
         if verdict.filtered:
             self.draft = ""
         elif verdict.draft:

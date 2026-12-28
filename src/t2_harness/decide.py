@@ -193,13 +193,14 @@ def missing_outputs(instruction: str, files: list[str]) -> list[str]:
 
 async def decide(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction: str, data: str, deadline: float,
                  thinking: str, last: _Run | None = None, until: float | None = None, read: Reader | None = None,
-                 blocks: Callable[[str], str | None] | None = None, *, first_required: bool = False) -> Verdict:
+                 blocks: Callable[[str], str | None] | None = None, *, first_required: bool = False,
+                 verify_llm: str = "always") -> Verdict:
     """last giữ lần chạy gần nhất qua nhiều phiên: vùng tạm vẫn còn trên máy nên phiên sau chốt luôn được.
 
     deadline là hạn của phiên, until là hạn của cả đề: bước chép và gửi được dùng tới đó. blocks: phép dò lệnh chạm tới màn hình."""
     last = last if last is not None else _Run()
     verdict = await _session(box, web, gateway, trace, instruction, data, deadline, thinking, last, until or deadline, read, blocks,
-                             first_required=first_required)
+                             first_required=first_required, verify_llm=verify_llm)
     if verdict.failed and last.settled and not verdict.filtered:  # hỏng giữa lúc xem lại: phần đã chốt vẫn có hiệu lực, chương trình làm nốt đã chạy đạt thì chốt luôn
         verdict = await salvage(box, web, last, instruction, until or deadline, gateway, trace) or last.settled
     verdict.shown = last.shown if verdict.ok else ""
@@ -283,7 +284,8 @@ def _join(before: Verdict | None, verdict: Verdict) -> Verdict:
 
 async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction: str, data: str, deadline: float,
                    thinking: str, last: _Run, until: float, read: Reader | None = None,
-                   blocks: Callable[[str], str | None] | None = None, *, first_required: bool = False) -> Verdict:
+                   blocks: Callable[[str], str | None] | None = None, *, first_required: bool = False,
+                   verify_llm: str = "always") -> Verdict:
     tools = TOOLS if read else [t for t in TOOLS if t["function"]["name"] not in ("xem", "doc_anh")]  # không có gì để đọc thêm
     history = History(gateway.model, 16_384, tools)
     messages = history.messages
@@ -319,7 +321,8 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
         room = max(minimum, history.room())
         think = max(1_000, min(room - 6_000, int(25 * (deadline - time.monotonic()))))
         try:
-            reply = await gateway.chat(messages, tools, deadline=deadline, thinking=level, max_tokens=room, tool_choice=choice, think=think)
+            reply = await gateway.chat(messages, tools, deadline=deadline, thinking=level, max_tokens=room, tool_choice=choice,
+                                       think=think, temperature=0.2)
         except BadRequestError as exc:
             reason = bad_request_reason(exc)
             if reason == "content":
@@ -378,7 +381,8 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
             elif late and call["name"] in ("xem", "doc_anh"):
                 text = "Hết lượt xem. " + WRITE
             else:
-                text, verdict = await _execute(box, web, call, last, instruction, deadline, until, gateway, trace, read, blocks, data)
+                text, verdict = await _execute(box, web, call, last, instruction, deadline, until, gateway, trace, read, blocks, data,
+                                               verify_llm=verify_llm)
                 if verdict and verdict.review and deadline - time.monotonic() > 45:
                     # Người vừa quyết còn nhớ quy định và dữ liệu nên xử lý tiếp nhanh và chắc hơn là giao lại từ đầu.
                     verdict.draft = _draft(last)  # hết giờ giữa lúc xem lại thì phiên sau nhận đúng chương trình đã chốt
@@ -418,16 +422,19 @@ async def _verify_before_commit(
     last: _Run,
     matched: list[dict[str, Any]],
     deadline: float,
+    *,
+    verify_llm: str = "always",
 ) -> str | None:
     return await verify_mod.verify_before_commit(
         box, gateway, trace, instruction, data, last, matched, deadline,
-        stage=STAGE, plan=PLAN, ops=OPS,
+        stage=STAGE, plan=PLAN, ops=OPS, verify_llm=verify_llm,
     )
 
 
 async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruction: str, deadline: float,
                    until: float, gateway: Gateway, trace: Trace, read: Reader | None = None,
-                   blocks: Callable[[str], str | None] | None = None, data: str = "") -> tuple[str, Verdict | None]:
+                   blocks: Callable[[str], str | None] | None = None, data: str = "", *,
+                   verify_llm: str = "always") -> tuple[str, Verdict | None]:
     before = replace(last) if last.ok else None
     last.fixing = last.fixing or call["name"] == "chay" or "ma_python" in (call["arguments"] or "")  # bản sửa chưa chạy, kết quả đang giữ vẫn là bản trước
     try:
@@ -552,7 +559,7 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             return "Đã nhận.", replace(before, text=before.text + "\n\nĐã xem lại trạng thái." + _rest(todo), ok=True, pending=[], review=False,
                                        todo=todo, complete=whole, clear=whole)
         if not before:
-            if verify_msg := await _verify_before_commit(box, gateway, trace, instruction, data, last, [], until):
+            if verify_msg := await _verify_before_commit(box, gateway, trace, instruction, data, last, [], until, verify_llm=verify_llm):
                 last.notes.append(f"[kiem_chung]\n{verify_msg[:3000]}")
                 return verify_msg, None
         verdict = _join(before, await _commit(box, web, last, todo, missing, until, gateway, trace))
