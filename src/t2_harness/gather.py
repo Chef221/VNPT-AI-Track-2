@@ -10,7 +10,7 @@ from .box import Box
 
 # Chạy trong container. Nhận JSON {tai_lieu: [đường dẫn], du_lieu: [{tep, mo_ta}], tran: số ký tự, goc: thư mục của đề, han: số giây}.
 _GATHER = r'''
-import collections, csv, datetime, email, gzip, hashlib, io, itertools, json, mailbox, os, re, shutil, signal, sqlite3, subprocess, sys, tarfile, tempfile, time, unicodedata, zipfile
+import collections, csv, datetime, email, gzip, hashlib, inspect, io, itertools, json, mailbox, os, re, shutil, signal, sqlite3, subprocess, sys, tarfile, tempfile, time, unicodedata, urllib.parse, zipfile
 from email import policy
 from xml.etree import ElementTree
 
@@ -46,13 +46,23 @@ def walk(root):
     """Mọi tệp dưới root, theo cả liên kết mềm mà không đi vòng, gồm cả tệp ẩn."""
     out, seen = [], set()
     for folder, dirs, names in os.walk(root, followlinks=True):
-        s = os.stat(folder)
+        try:
+            s = os.stat(folder)
+        except OSError:
+            dirs[:] = []
+            continue
         if (s.st_dev, s.st_ino) in seen or os.path.join(folder, "") == os.path.join(job["goc"] or "/", "output", ""):
             dirs[:] = []
             continue
         seen.add((s.st_dev, s.st_ino))
         dirs[:] = sorted(d for d in dirs if d not in SKIP)
-        out += [p for n in sorted(names) if os.path.isfile(p := os.path.join(folder, n))]
+        for n in sorted(names):
+            p = os.path.join(folder, n)
+            try:
+                if os.path.isfile(p):
+                    out.append(p)
+            except OSError:
+                continue
         if len(out) > 20_000:
             break
     return out
@@ -92,15 +102,36 @@ def load(path):
         if size <= BIG:
             return *decode(f.read()), "", ""
         head = f.read(4_000_000)
-        lines, more = head.count(b"\n"), "+"
+        is_u16_be = head[:2] == b"\xfe\xff"
+        is_u16_le = head[:2] == b"\xff\xfe" or (not is_u16_be and wide(head))
+        nl = b"\x00\n" if is_u16_be else b"\n\x00" if is_u16_le else b"\n"
+        lines, more = head.count(nl), "+"
         while left() > 15:
             if not (part := f.read(1 << 24)):
                 more = ""
                 break
-            lines += part.count(b"\n")
-        f.seek(-40_000, 2)
-        tail = decode(f.read().split(b"\n", 1)[-1])[0]
-    text, note = decode(head.rsplit(b"\n", 1)[0])
+            lines += part.count(nl)
+        pos = max(0, size - 40_000)
+        if is_u16_le or is_u16_be:
+            pos -= pos % 2
+        f.seek(pos)
+        raw_tail = f.read()
+        if is_u16_le or is_u16_be:
+            idx = raw_tail.find(nl)
+            while idx != -1 and idx % 2 != 0:
+                idx = raw_tail.find(nl, idx + 1)
+            raw_tail = raw_tail[idx + 2:] if idx != -1 else raw_tail
+            tail = raw_tail.decode("utf-16-be" if is_u16_be else "utf-16-le", "replace")
+            if unicodedata.normalize("NFC", tail[:20_000]) != tail[:20_000]:
+                tail = unicodedata.normalize("NFC", tail)
+            cut = head.rfind(nl)
+            while cut != -1 and cut % 2 != 0:
+                cut = head.rfind(nl, 0, cut)
+            head_slice = head[:cut] if cut > 0 else head[:len(head) - (len(head) % 2)]
+        else:
+            tail = decode(raw_tail.split(b"\n", 1)[-1])[0]
+            head_slice = head.rsplit(b"\n", 1)[0]
+    text, note = decode(head_slice)
     return text, note, tail, f"Tệp lớn, khoảng {lines}{more} dòng. Dưới đây chỉ xét 4 MB đầu"
 
 
@@ -284,7 +315,7 @@ def table(text, note, tail="", big=""):
         except csv.Error:
             return 0, 0
         width, n = max(((w, n) for w, n in widths.items() if w > 1), key=lambda x: x[1], default=(0, 0))
-        return round(n / max(1, len(lines)), 1), width
+        return n / max(1, len(lines)), width
     sep = max(",;\t|", key=fit)
     rows = [r for r in csv.reader(io.StringIO(text), delimiter=sep) if any(r)]
     top = header(rows)
@@ -335,8 +366,11 @@ def styled(cells, rows):
             marks[f"nền {code}"].append(c)
         if code := color(c.font.color):
             marks[f"chữ màu {code}"].append(c)
-        if re.search(r'"[^"]*\w[^"]*"|\[\$(?!-)|%', c.number_format or ""):
+        fmt = (c.number_format or "").strip()
+        if re.search(r'"[^"]*\w[^"]*"|\[\$(?!-)|%', fmt):
             marks[f"định dạng số {c.number_format!r}"].append(c)
+        elif re.fullmatch(r"0[\d\s_-]*0", fmt):
+            marks[f"giữ số 0 đầu {c.number_format!r}"].append(c)
         if c.hyperlink and (to := c.hyperlink.target or c.hyperlink.location) and str(c.value) != to:
             marks["liên kết"].append(c)
     out, top = [], min(rows, default=0)
@@ -366,55 +400,136 @@ def styled(cells, rows):
     return [f"  Định dạng riêng của một số ô:", *out[:14], *([f"  ... còn {len(out) - 14} kiểu"] if len(out) > 14 else [])] if out else []
 
 
+def _filter_desc(af, letter):
+    if not af or not getattr(af, "filterColumn", None):
+        return ""
+    parts = []
+    for fc in af.filterColumn[:6]:
+        col_name = letter(fc.colId + 1) if isinstance(getattr(fc, "colId", None), int) else str(getattr(fc, "colId", "?"))
+        vals = []
+        if getattr(fc, "filters", None) and getattr(fc.filters, "filter", None):
+            vals = [str(x) for x in fc.filters.filter[:6]]
+            if getattr(fc.filters, "blank", False):
+                vals.append("(trống)")
+        elif getattr(fc, "customFilters", None) and getattr(fc.customFilters, "customFilter", None):
+            vals = [f"{getattr(cf, 'operator', '') or '='}{cf.val}" for cf in fc.customFilters.customFilter[:3]]
+        parts.append(f"cột {col_name}" + (f"={','.join(vals)}" if vals else ""))
+    more = f", ...+{len(af.filterColumn) - 6}" if len(af.filterColumn) > 6 else ""
+    return f", đang lọc {af.ref} ({'; '.join(parts)}{more})"
+
+
+def _cached_formulas(path):
+    """Đọc giá trị đã lưu sẵn của các ô công thức trực tiếp từ XML trong một lượt (không tải DOM openpyxl thứ 2)."""
+    ns_main = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    ns_rel = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    out = {}
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+            if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+                return out
+            rels = {}
+            for r in ElementTree.fromstring(z.read("xl/_rels/workbook.xml.rels")):
+                rid, target = r.attrib.get("Id"), r.attrib.get("Target", "")
+                if rid and target:
+                    norm = target.lstrip("/") if target.startswith("/") else os.path.normpath("xl/" + target).replace("\\", "/")
+                    rels[rid] = norm
+            shared = None
+            for s in ElementTree.fromstring(z.read("xl/workbook.xml")).iter(f"{ns_main}sheet"):
+                title, target = s.attrib.get("name"), rels.get(s.attrib.get(ns_rel, ""))
+                if not title or not target or target not in names:
+                    continue
+                sheet_vals = {}
+                with z.open(target) as sf:
+                    for _, elem in ElementTree.iterparse(sf, events=("end",)):
+                        if elem.tag == f"{ns_main}c":
+                            f_el = elem.find(f"{ns_main}f")
+                            if f_el is not None:
+                                v_el = elem.find(f"{ns_main}v")
+                                if v_el is not None and v_el.text is not None:
+                                    t = elem.attrib.get("t", "")
+                                    val = v_el.text
+                                    if t == "b":
+                                        val = val == "1"
+                                    elif t == "s":
+                                        if shared is None and "xl/sharedStrings.xml" in names:
+                                            shared = []
+                                            with z.open("xl/sharedStrings.xml") as ss:
+                                                for _, si in ElementTree.iterparse(ss, events=("end",)):
+                                                    if si.tag == f"{ns_main}si":
+                                                        shared.append("".join(tx.text or "" for tx in si.iter(f"{ns_main}t")))
+                                                        si.clear()
+                                        try:
+                                            val = shared[int(val)] if shared is not None else val
+                                        except (ValueError, IndexError):
+                                            pass
+                                    sheet_vals[elem.attrib.get("r", "")] = val
+                            elem.clear()
+                if sheet_vals:
+                    out[title] = sheet_vals
+    except Exception:
+        return {}
+    return out
+
+
 def book(path):
     """Từng tờ có bản nguyên văn mọi ô và bản tóm tắt. Trả hai phương án: tờ nào vừa thì nguyên văn, và gọn nhất."""
     import openpyxl
     from openpyxl.utils import get_column_letter as letter
     size = os.path.getsize(path)
     path = path if path.lower().endswith((".xlsx", ".xlsm")) else shutil.copyfile(path, os.path.join(fresh(), "so.xlsx"))
-    if size > 6_000_000:  # mở trọn vẹn thì quá lâu và tốn bộ nhớ
+    if size > 2_500_000:  # mở trọn vẹn thì quá lâu và tốn bộ nhớ
         out = ["Sổ lớn: CHƯA KIỂM dòng ẩn, cột ẩn, ghi chú ô, định dạng, và các dòng sau dòng 3000"]
-        for ws in openpyxl.load_workbook(path, read_only=True, data_only=True).worksheets:
-            top = [list(r) for r in itertools.islice(ws.iter_rows(values_only=True), 3000) if any(v is not None for v in r)]
-            out += [f"sheet {ws.title!r}: khoảng {ws.max_row} dòng x {ws.max_column} cột" + (", ĐANG ẨN" if ws.sheet_state != "visible" else ""), *("  " + short(r, 500) for r in top[:5]),
-                    *columns([{f"cột {letter(i)}": v for i, v in enumerate(r, 1) if v is not None} for r in top])]
+        wb_ro = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            for ws in wb_ro.worksheets:
+                top = [list(r) for r in itertools.islice(ws.iter_rows(values_only=True), 3000) if any(v is not None for v in r)]
+                out += [f"sheet {ws.title!r}: khoảng {ws.max_row} dòng x {ws.max_column} cột" + (", ĐANG ẨN" if ws.sheet_state != "visible" else ""), *("  " + short(r, 500) for r in top[:5]),
+                        *columns([{f"cột {letter(i)}": v for i, v in enumerate(r, 1) if v is not None} for r in top])]
+        finally:
+            wb_ro.close()
         return ["\n".join(out)]
-    wb, results, sheets = openpyxl.load_workbook(path), None, []
-    for ws in wb.worksheets:
-        # Chỉ xét ô có thật: sổ định dạng tới dòng cuối cùng thì duyệt theo khung sẽ không bao giờ xong.
-        cells = sorted((c for c in ws._cells.values() if c.value is not None or c.comment), key=lambda c: (c.row, c.column))
-        if results is None and any(c.data_type == "f" for c in cells):
-            results = openpyxl.load_workbook(path, data_only=True)
-        rows, notes = {}, []
-        for c in cells:
-            v = c.value
-            if c.data_type == "f":
-                done, v = results[ws.title][c.coordinate].value, getattr(v, "text", None) or str(v)
-                v = f"{v} (chưa có kết quả lưu sẵn)" if done is None else f"{v} → {done}"
-            if v is not None:
-                rows.setdefault(c.row, {})[c.column_letter] = v
-            if c.comment:
-                notes.append(f"  ghi chú ô {c.coordinate}: {short(c.comment.text, 600)}")
-        off = [f"{a}" if a == b else f"{a}-{b}" for a, b in spans(i for i, d in ws.row_dimensions.items() if d.hidden and i in rows)]
-        off += [f"cột {letter(a)}" if a == b else f"cột {letter(a)}-{letter(b)}" for a, b in spans({i for d in ws.column_dimensions.values() if d.hidden for i in range(d.min or 0, min(d.max or 0, 200) + 1) if i})]
-        first = list(next(iter(rows.values()), {}))
-        even = first == [letter(i) for i in range(1, len(first) + 1)]
-        merged = [str(m) for m in ws.merged_cells.ranges]
-        head = (f"sheet {ws.title!r}: {len(rows)} dòng có dữ liệu, dòng cuối {max(rows, default=0)}, {max(map(len, rows.values()), default=0)} cột"
-                + (f", các dòng dạng mảng ứng với cột {', '.join(first)}" if first and not even else "")
-                + (f", ô gộp {some(merged, 10)}" if merged else "") + (", ĐANG ẨN" if ws.sheet_state != "visible" else "")
-                + (f", dòng hoặc cột ẩn: {some(off, 40)}" if off else "") + (f", đang lọc {ws.auto_filter.ref}" if ws.auto_filter.filterColumn else ""))
-        lines = [f"  dòng {i}: {json.dumps(list(r.values()) if list(r) == first else r, ensure_ascii=False, default=plain)}" for i, r in rows.items()]
-        extra = styled([c for c in cells if c.value is not None], rows)
-        extra += [f"  ô {v.sqref} chỉ nhận {short(v.formula1, 300)}" for v in ws.data_validations.dataValidation[:8] if v.type == "list"]
-        extra += notes[:30] + ([f"  ... còn {len(notes) - 30} ghi chú ô, đọc bằng openpyxl"] if len(notes) > 30 else [])
-        table = list(rows.values())
-        top = header([list(r.values()) for r in table[:40]])
-        names = {k: f"{k} {short(str(v), 60)!r}" for k, v in table[top].items()} if top is not None else {}
-        body = [{names.get(k, k): v for k, v in r.items()} for r in table[top + 1:]] if top is not None else table
-        brief = [head, *(short(x, 500) for x in lines[:(top or 0) + 4]), *([f"  ...", short(lines[-1], 500)] if len(lines) > (top or 0) + 4 else []),
-                 "  từng cột" + (f", tiêu đề ở dòng {list(rows)[top]}:" if top is not None else ":"), *columns(body), *extra]
-        sheets.append(("\n".join([head + ". Dòng thiếu ô thì ghi kèm tên cột", *lines, *extra]), "\n".join(brief)))
+    cached, sheets = None, []
+    wb = openpyxl.load_workbook(path)
+    try:
+        for ws in wb.worksheets:
+            # Chỉ xét ô có thật: sổ định dạng tới dòng cuối cùng thì duyệt theo khung sẽ không bao giờ xong.
+            cells = sorted((c for c in ws._cells.values() if c.value is not None or c.comment), key=lambda c: (c.row, c.column))
+            if cached is None and any(c.data_type == "f" for c in cells):
+                cached = _cached_formulas(path)
+            rows, notes, used_cols = {}, [], set()
+            for c in cells:
+                v = c.value
+                if c.data_type == "f":
+                    done, v = (cached or {}).get(ws.title, {}).get(c.coordinate), getattr(v, "text", None) or str(v)
+                    v = f"{v} (chưa có kết quả lưu sẵn)" if done is None else f"{v} → {done}"
+                if v is not None:
+                    rows.setdefault(c.row, {})[c.column_letter] = v
+                    used_cols.add(c.column)
+                if c.comment:
+                    notes.append(f"  ghi chú ô {c.coordinate}: {short(c.comment.text, 600)}")
+            off = [f"{a}" if a == b else f"{a}-{b}" for a, b in spans(i for i, d in ws.row_dimensions.items() if d.hidden and i in rows)]
+            off += [f"cột {letter(a)}" if a == b else f"cột {letter(a)}-{letter(b)}" for a, b in spans({i for d in ws.column_dimensions.values() if d.hidden for i in used_cols if (d.min or 0) <= i <= (d.max or i)})]
+            first = list(next(iter(rows.values()), {}))
+            even = first == [letter(i) for i in range(1, len(first) + 1)]
+            merged = [str(m) for m in ws.merged_cells.ranges]
+            head = (f"sheet {ws.title!r}: {len(rows)} dòng có dữ liệu, dòng cuối {max(rows, default=0)}, {max(map(len, rows.values()), default=0)} cột"
+                    + (f", các dòng dạng mảng ứng với cột {', '.join(first)}" if first and not even else "")
+                    + (f", ô gộp {some(merged, 10)}" if merged else "") + (", ĐANG ẨN" if ws.sheet_state != "visible" else "")
+                    + (f", dòng hoặc cột ẩn: {some(off, 40)}" if off else "") + _filter_desc(ws.auto_filter, letter))
+            lines = [f"  dòng {i}: {json.dumps(list(r.values()) if list(r) == first else r, ensure_ascii=False, default=plain)}" for i, r in rows.items()]
+            extra = styled([c for c in cells if c.value is not None], rows)
+            extra += [f"  ô {v.sqref} chỉ nhận {short(v.formula1, 300)}" for v in ws.data_validations.dataValidation[:8] if v.type == "list"]
+            extra += notes[:30] + ([f"  ... còn {len(notes) - 30} ghi chú ô, đọc bằng openpyxl"] if len(notes) > 30 else [])
+            table = list(rows.values())
+            top = header([list(r.values()) for r in table[:40]])
+            names = {k: f"{k} {short(str(v), 60)!r}" for k, v in table[top].items()} if top is not None else {}
+            body = [{names.get(k, k): v for k, v in r.items()} for r in table[top + 1:]] if top is not None else table
+            brief = [head, *(short(x, 500) for x in lines[:(top or 0) + 4]), *([f"  ...", short(lines[-1], 500)] if len(lines) > (top or 0) + 4 else []),
+                     "  từng cột" + (f", tiêu đề ở dòng {list(rows)[top]}:" if top is not None else ":"), *columns(body), *extra]
+            sheets.append(("\n".join([head + ". Dòng thiếu ô thì ghi kèm tên cột", *lines, *extra]), "\n".join(brief)))
+    finally:
+        wb.close()
     media = unpack_media(path, "xl/media/")
     tail = [f"Ảnh trong sổ, đọc bằng doc_anh: {some(media, 20)}"] if media else []
     def pick(room):
@@ -444,130 +559,237 @@ def fresh():
     return tempfile.mkdtemp(dir=TMP)
 
 
+def _prune_tmp(max_bytes=400_000_000):
+    """Dọn các thư mục tạm cũ nhất trong TMP khi tổng dung lượng vượt trần để không đầy tmpfs 4GB qua nhiều lần thử."""
+    if not os.path.isdir(TMP):
+        return
+    entries = []
+    total = 0
+    for name in os.listdir(TMP):
+        p = os.path.join(TMP, name)
+        if not os.path.isdir(p) or name == "ho_so":
+            continue
+        size = 0
+        try:
+            st = os.stat(p)
+            for root, _, files in os.walk(p):
+                for fn in files:
+                    try:
+                        size += os.path.getsize(os.path.join(root, fn))
+                    except OSError:
+                        pass
+            entries.append((st.st_mtime, size, p))
+            total += size
+        except OSError:
+            continue
+    for _, size, p in sorted(entries):
+        if total <= max_bytes:
+            break
+        shutil.rmtree(p, ignore_errors=True)
+        total -= size
+
+
+def _cached_dir(tag, path):
+    try:
+        st = os.stat(path)
+        key = hashlib.sha1(f"{tag}|{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:16]
+    except OSError:
+        return fresh(), False
+    os.makedirs(TMP, exist_ok=True)
+    place = os.path.join(TMP, f"c_{key}")
+    if os.path.isdir(place) and os.listdir(place):
+        return place, True
+    os.makedirs(place, exist_ok=True)
+    return place, False
+
+
 SYMBOL = {"F0FC": "✓", "F0FB": "✗", "F0FE": "☑", "F0FD": "☒", "F0A8": "☐", "F06F": "☐", "F0B7": "•", "F0A7": "•"}
 
 
 def words(path):
     """Chữ trong tệp Word: mỗi đoạn một dòng, mỗi hàng của bảng một dòng, ô cách nhau bằng |. Giữ gạch ngang, sửa đổi, bình luận, chú thích, đầu và chân trang."""
-    z = zipfile.ZipFile(path)
-    have = set(z.namelist())
-    kind = lambda e: e.tag.rsplit("}", 1)[-1] if isinstance(e.tag, str) else ""
-    at = lambda e, name: next((v for k, v in e.attrib.items() if k.rsplit("}", 1)[-1] == name), None) if e is not None else None
-    kid = lambda e, *names: next((k for x in (e if e is not None else ()) if kind(x) == names[0] for k in ([x] if len(names) == 1 else [kid(x, *names[1:])]) if k is not None), None)
-    on = lambda e: e is not None and at(e, "val") not in ("0", "false", "none")
-    part = lambda name: ElementTree.fromstring(z.read(name)) if name in have else None
-    levels, styles, counters, colors, total = {}, {}, collections.Counter(), collections.defaultdict(list), [0]
-    if (numbering := part("word/numbering.xml")) is not None:
-        abstract = {at(a, "abstractNumId"): {at(l, "ilvl"): (at(kid(l, "numFmt"), "val"), at(kid(l, "lvlText"), "val") or "", int(at(kid(l, "start"), "val") or 1)) for l in a if kind(l) == "lvl"} for a in numbering if kind(a) == "abstractNum"}
-        levels = {at(n, "numId"): abstract.get(at(kid(n, "abstractNumId"), "val"), {}) for n in numbering if kind(n) == "num"}
-    if (sheet := part("word/styles.xml")) is not None:
-        styles = {at(s, "styleId"): kid(s, "pPr", "numPr") for s in sheet if kind(s) == "style"}
+    with zipfile.ZipFile(path) as z:
+        have = set(z.namelist())
+        kind = lambda e: e.tag.rsplit("}", 1)[-1] if isinstance(e.tag, str) else ""
+        at = lambda e, name: next((v for k, v in e.attrib.items() if k.rsplit("}", 1)[-1] == name), None) if e is not None else None
+        kid = lambda e, *names: next((k for x in (e if e is not None else ()) if kind(x) == names[0] for k in ([x] if len(names) == 1 else [kid(x, *names[1:])]) if k is not None), None)
+        on = lambda e: e is not None and at(e, "val") not in ("0", "false", "none")
+        part = lambda name: ElementTree.fromstring(z.read(name)) if name in have else None
+        levels, style_raw, counters, colors, total = {}, {}, collections.Counter(), collections.defaultdict(list), [0]
+        if (numbering := part("word/numbering.xml")) is not None:
+            abstract = {at(a, "abstractNumId"): {at(l, "ilvl"): (at(kid(l, "numFmt"), "val"), at(kid(l, "lvlText"), "val") or "", int(at(kid(l, "start"), "val") or 1)) for l in a if kind(l) == "lvl"} for a in numbering if kind(a) == "abstractNum"}
+            for n in numbering:
+                if kind(n) != "num":
+                    continue
+                spec = dict(abstract.get(at(kid(n, "abstractNumId"), "val"), {}))
+                for ov in n:
+                    if kind(ov) == "lvlOverride":
+                        ilvl = at(ov, "ilvl")
+                        if (lvl := kid(ov, "lvl")) is not None:
+                            spec[ilvl] = (at(kid(lvl, "numFmt"), "val"), at(kid(lvl, "lvlText"), "val") or "", int(at(kid(lvl, "start"), "val") or 1))
+                        elif (so := at(kid(ov, "startOverride"), "val")) is not None and ilvl in spec:
+                            f0, t0, _ = spec[ilvl]
+                            spec[ilvl] = (f0, t0, int(so))
+                levels[at(n, "numId")] = spec
+        if (sheet := part("word/styles.xml")) is not None:
+            style_raw = {at(s, "styleId"): (kid(s, "pPr", "numPr"), at(kid(s, "basedOn"), "val")) for s in sheet if kind(s) == "style"}
 
-    def number(p):
-        """Số thứ tự do Word tự đánh, như Điều 3 hay b), không nằm trong chữ của đoạn."""
-        ppr = kid(p, "pPr")
-        num = kid(ppr, "numPr")
-        num = num if num is not None else styles.get(at(kid(ppr, "pStyle"), "val"))
-        which, level = at(kid(num, "numId"), "val"), at(kid(num, "ilvl"), "val") or "0"
-        fmt, text, start = levels.get(which, {}).get(level, (None, "", 1))
-        if not fmt or fmt == "none":
-            return ""
-        if fmt == "bullet":
-            return "- "
-        counters[which, level] += 1
-        for deeper in range(int(level) + 1, 9):
-            counters[which, str(deeper)] = 0
-        def show(m):
-            up = str(int(m[1]) - 1)
-            form, _, begin = levels[which].get(up, (fmt, "", 1))
-            n = max(1, counters[which, up]) + begin - 1
-            shown = roman(n) if form in ("lowerRoman", "upperRoman") else chr(97 + (n - 1) % 26) if form in ("lowerLetter", "upperLetter") else str(n)
-            return shown.upper() if form in ("upperRoman", "upperLetter") else shown
-        return re.sub(r"%(\d)", show, text) + " "
+        def style_num(sid):
+            seen_s = set()
+            while sid and sid not in seen_s and sid in style_raw:
+                seen_s.add(sid)
+                npr, parent = style_raw[sid]
+                if npr is not None:
+                    return npr
+                sid = parent
+            return None
 
-    def roman(n):
-        out = ""
-        for v, s in ((50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
-            out, n = out + s * (n // v), n % v
-        return out
+        def is_deleted_para(p):
+            ppr = kid(p, "pPr")
+            if ppr is not None and (rpr := kid(ppr, "rPr")) is not None and kid(rpr, "del") is not None:
+                return True
+            live, deleted = [], []
+            def collect(e, in_del=False):
+                k = kind(e)
+                if k in ("pPr", "rPr", "instrText", "Fallback", "sectPr"):
+                    return
+                if k in ("del", "moveFrom"):
+                    in_del = True
+                if k in ("t", "delText"):
+                    (deleted if in_del or k == "delText" else live).append(e.text or "")
+                    return
+                for c in e:
+                    collect(c, in_del)
+            collect(p)
+            return bool("".join(deleted).strip()) and not bool("".join(live).strip())
 
-    def inline(e):
-        k = kind(e)
-        if k in ("t", "delText"):
-            return e.text or ""
-        if k in ("tab", "br", "cr", "noBreakHyphen"):
-            return {"tab": "\t", "noBreakHyphen": "-"}.get(k, "\n")
-        if k in ("pPr", "rPr", "instrText", "Fallback", "sectPr"):
-            return ""
-        if k == "sym":
-            return SYMBOL.get((at(e, "char") or "").upper(), "")
-        if k in ("footnoteReference", "endnoteReference"):
-            return f"[chú thích {at(e, 'id')}]"
-        if k == "commentReference":
-            return f"[bình luận {at(e, 'id')}]"
-        if k == "txbxContent":
-            return "\n[hộp chữ: " + " / ".join(t for t in lines(e) if t.strip()) + "]\n"
-        text = "".join(map(inline, e))
-        if k in ("del", "moveFrom", "ins", "moveTo") and text.strip():
-            return f"[{'ĐÃ XÓA' if k in ('del', 'moveFrom') else 'THÊM'}: {text}]"
-        if k == "r" and text.strip():
-            total[0] += len(text)
-            style = kid(e, "rPr")
-            for name, code in (("nền", at(kid(style, "highlight"), "val")), ("nền", at(kid(style, "shd"), "fill")), ("chữ màu", at(kid(style, "color"), "val"))):
-                if code and code.lower() not in ("auto", "none", "000000", "ffffff", "white", "black"):
-                    colors[f"{name} {code}"].append(text.strip())
-            if on(kid(style, "vanish")):
-                text = f"[chữ ẩn: {text}]"
-            if on(kid(style, "strike")) or on(kid(style, "dstrike")):
-                text = f"~~{text}~~"
-        return text
+        def alpha(n):
+            out = ""
+            while n > 0:
+                n, r = divmod(n - 1, 26)
+                out = chr(97 + r) + out
+            return out or "a"
 
-    def lines(e):
-        for x in e:
-            if kind(x) == "p":
-                yield number(x) + inline(x).replace("~~~~", "").strip("\n")
-            elif kind(x) == "tr":
-                row = []
-                for c in (c for y in x for c in ([y] if kind(y) == "tc" else [z for z in y.iter() if kind(z) == "tc"] if kind(y) == "sdt" else [])):
-                    pr = kid(c, "tcPr")
-                    up = kid(pr, "vMerge")
-                    row.append("↑" if up is not None and at(up, "val") != "restart" else " / ".join(t for t in lines(c) if t.strip()))
-                    row += ["←"] * (int(at(kid(pr, "gridSpan"), "val") or 1) - 1)
-                yield " | ".join(row)
-            elif kind(x) not in ("Fallback", "sectPr", "tblPr", "tblGrid"):
-                yield from lines(x)
+        def roman(n):
+            out = ""
+            for v, s in ((1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
+                out, n = out + s * (n // v), n % v
+            return out
 
-    out = list(lines(part("word/document.xml")))
-    if any("←" in x.split(" | ") or "↑" in x.split(" | ") for x in out):
-        out.append("(Trong bảng, ← là ô gộp với ô bên trái, ↑ là ô gộp với ô phía trên)")
-    seen = set()
-    for name in sorted(have):
-        if m := re.fullmatch(r"word/(header|footer)\d*\.xml", name):
-            text = " / ".join(t.strip() for t in lines(part(name)) if t.strip())
-            if text and text not in seen:
-                seen.add(text)
-                out.append(f"[{'Đầu' if m[1] == 'header' else 'Chân'} trang: {text}]")
-    for name, label in (("word/footnotes.xml", "Chú thích"), ("word/endnotes.xml", "Chú thích"), ("word/comments.xml", "Bình luận")):
-        for x in part(name) if name in have else ():
-            if at(x, "type") in (None, "normal") and (text := " / ".join(t.strip() for t in lines(x) if t.strip())):
-                out.append(f"[{label} {at(x, 'id')}{', ' + at(x, 'author') if at(x, 'author') else ''}: {text}]")
-    for mark, texts in colors.items():
-        if 4 * sum(map(len, texts)) < total[0]:  # màu của cả bài hay của tiêu đề thì không mang nghĩa riêng
-            out.append(f"[{mark}: {some([short(t, 120) for t in texts], 8, ' | ')}]")
+        def number(p):
+            """Số thứ tự do Word tự đánh, như Điều 3 hay b), không nằm trong chữ của đoạn."""
+            if is_deleted_para(p):
+                return ""
+            ppr = kid(p, "pPr")
+            num = kid(ppr, "numPr")
+            num = num if num is not None else style_num(at(kid(ppr, "pStyle"), "val"))
+            which, level = at(kid(num, "numId"), "val"), at(kid(num, "ilvl"), "val") or "0"
+            fmt, text, start = levels.get(which, {}).get(level, (None, "", 1))
+            if not fmt or fmt == "none":
+                return ""
+            if fmt == "bullet":
+                return "- "
+            counters[which, level] += 1
+            for deeper in range(int(level) + 1, 9):
+                counters[which, str(deeper)] = 0
+            def show(m):
+                up = str(int(m[1]) - 1)
+                form, _, begin = levels[which].get(up, (fmt, "", 1))
+                n = max(1, counters[which, up]) + begin - 1
+                shown = roman(n) if form in ("lowerRoman", "upperRoman") else alpha(n) if form in ("lowerLetter", "upperLetter") else str(n)
+                return shown.upper() if form in ("upperRoman", "upperLetter") else shown
+            return re.sub(r"%(\d)", show, text) + " "
+
+        def inline(e):
+            k = kind(e)
+            if k in ("t", "delText"):
+                return e.text or ""
+            if k in ("tab", "br", "cr", "noBreakHyphen"):
+                return {"tab": "\t", "noBreakHyphen": "-"}.get(k, "\n")
+            if k in ("pPr", "rPr", "instrText", "Fallback", "sectPr"):
+                return ""
+            if k == "sym":
+                return SYMBOL.get((at(e, "char") or "").upper(), "")
+            if k in ("footnoteReference", "endnoteReference"):
+                return f"[chú thích {at(e, 'id')}]"
+            if k == "commentReference":
+                return f"[bình luận {at(e, 'id')}]"
+            if k == "txbxContent":
+                return "\n[hộp chữ: " + " / ".join(t for t in lines(e) if t.strip()) + "]\n"
+            text = "".join(map(inline, e))
+            if k in ("del", "moveFrom", "ins", "moveTo") and text.strip():
+                return f"[{'ĐÃ XÓA' if k in ('del', 'moveFrom') else 'THÊM'}: {text}]"
+            if k == "r" and text.strip():
+                total[0] += len(text)
+                style = kid(e, "rPr")
+                for name, code in (("nền", at(kid(style, "highlight"), "val")), ("nền", at(kid(style, "shd"), "fill")), ("chữ màu", at(kid(style, "color"), "val"))):
+                    if code and code.lower() not in ("auto", "none", "000000", "ffffff", "white", "black"):
+                        colors[f"{name} {code}"].append(text.strip())
+                if on(kid(style, "vanish")):
+                    text = f"[chữ ẩn: {text}]"
+                if on(kid(style, "strike")) or on(kid(style, "dstrike")):
+                    text = f"~~{text}~~"
+            return text
+
+        def lines(e):
+            for x in e:
+                if kind(x) == "p":
+                    yield number(x) + inline(x).replace("~~~~", "").strip("\n")
+                elif kind(x) == "tr":
+                    row = []
+                    for y in x:
+                        yk = kind(y)
+                        if yk == "tc":
+                            items = [(y, None)]
+                        elif yk in ("sdt", "ins", "del", "moveTo", "moveFrom"):
+                            tag = "ĐÃ XÓA" if yk in ("del", "moveFrom") else "THÊM" if yk in ("ins", "moveTo") else None
+                            items = [(z, tag) for z in y.iter() if kind(z) == "tc"]
+                        else:
+                            continue
+                        for c, tag in items:
+                            pr = kid(c, "tcPr")
+                            up = kid(pr, "vMerge")
+                            cell_txt = "↑" if up is not None and at(up, "val") != "restart" else " / ".join(t for t in lines(c) if t.strip())
+                            if tag and cell_txt and cell_txt != "↑":
+                                cell_txt = f"[{tag}: {cell_txt}]"
+                            row.append(cell_txt)
+                            row += ["←"] * (int(at(kid(pr, "gridSpan"), "val") or 1) - 1)
+                    yield " | ".join(row)
+                elif kind(x) not in ("Fallback", "sectPr", "tblPr", "tblGrid"):
+                    yield from lines(x)
+
+        out = list(lines(part("word/document.xml")))
+        if any("←" in x.split(" | ") or "↑" in x.split(" | ") for x in out):
+            out.append("(Trong bảng, ← là ô gộp với ô bên trái, ↑ là ô gộp với ô phía trên)")
+        seen = set()
+        for name in sorted(have):
+            if m := re.fullmatch(r"word/(header|footer)\d*\.xml", name):
+                text = " / ".join(t.strip() for t in lines(part(name)) if t.strip())
+                if text and text not in seen:
+                    seen.add(text)
+                    out.append(f"[{'Đầu' if m[1] == 'header' else 'Chân'} trang: {text}]")
+        for name, label in (("word/footnotes.xml", "Chú thích"), ("word/endnotes.xml", "Chú thích"), ("word/comments.xml", "Bình luận")):
+            for x in part(name) if name in have else ():
+                if at(x, "type") in (None, "normal") and (text := " / ".join(t.strip() for t in lines(x) if t.strip())):
+                    out.append(f"[{label} {at(x, 'id')}{', ' + at(x, 'author') if at(x, 'author') else ''}: {text}]")
+        for mark, texts in colors.items():
+            if 4 * sum(map(len, texts)) < total[0]:  # màu của cả bài hay của tiêu đề thì không mang nghĩa riêng
+                out.append(f"[{mark}: {some([short(t, 120) for t in texts], 8, ' | ')}]")
     if media := unpack_media(path, "word/media/"):
         out.append(f"[Ảnh trong tệp, đọc bằng doc_anh: {some(media, 20)}]")
     return "\n".join(x for x in out if x.strip())
 
 
 def slides(path):
-    z, out = zipfile.ZipFile(path), []
-    order = lambda n: int(re.search(r"(\d+)\.xml$", n)[1])
-    text = lambda name: [" ".join("".join(t.text or "" for t in p.iter() if t.tag.endswith("}t")).split()) for p in ElementTree.fromstring(z.read(name)).iter() if p.tag.endswith("}p")]
-    for name in sorted((n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=order):
-        out += [f"--- Trang chiếu {order(name)}", *filter(None, text(name))]
-        rel = f"ppt/slides/_rels/{name.rsplit('/', 1)[-1]}.rels"
-        for note in re.findall(r"notesSlides/notesSlide\d+\.xml", z.read(rel).decode("utf-8", "replace")) if rel in z.namelist() else []:
-            out += [f"[Ghi chú người nói: {t}]" for t in text("ppt/" + note) if len(t) > 3]
+    with zipfile.ZipFile(path) as z:
+        out = []
+        order = lambda n: int(re.search(r"(\d+)\.xml$", n)[1])
+        text = lambda name: [" ".join("".join(t.text or "" for t in p.iter() if t.tag.endswith("}t")).split()) for p in ElementTree.fromstring(z.read(name)).iter() if p.tag.endswith("}p")]
+        for name in sorted((n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=order):
+            out += [f"--- Trang chiếu {order(name)}", *filter(None, text(name))]
+            rel = f"ppt/slides/_rels/{name.rsplit('/', 1)[-1]}.rels"
+            for note in re.findall(r"notesSlides/notesSlide\d+\.xml", z.read(rel).decode("utf-8", "replace")) if rel in z.namelist() else []:
+                out += [f"[Ghi chú người nói: {t}]" for t in text("ppt/" + note) if len(t) > 3]
     media = unpack_media(path, "ppt/media/")
     return "\n".join(out + ([f"[Ảnh trong tệp, đọc bằng doc_anh: {some(media, 20)}]"] if media else []))
 
@@ -612,29 +834,55 @@ def letters(rows, room=1500):
 
 
 def database(path):
-    """SQLite: câu lệnh tạo, số dòng, từng cột và vài dòng mẫu của mỗi bảng. Đọc trên bản chép để không đụng tệp gốc."""
-    folder = fresh()
-    for end in ("", "-wal"):
-        if os.path.exists(path + end) and os.path.getsize(path + end) < 500_000_000:
-            shutil.copyfile(path + end, os.path.join(folder, "db" + end))
-    db, out = sqlite3.connect(os.path.join(folder, "db")), []
-    db.text_factory = lambda b: b.decode("utf-8", "replace")
-    for name, kind, sql in db.execute("select name, type, sql from sqlite_master where type in ('table', 'view') and name not like 'sqlite_%' order by type, rowid").fetchall():
-        quoted = '"' + name.replace('"', '""') + '"'
+    """SQLite: câu lệnh tạo, số dòng, từng cột và vài dòng mẫu của mỗi bảng. Mở chỉ đọc (zero-copy) hoặc chép bản nhỏ có WAL."""
+    has_wal = os.path.exists(path + "-wal") and os.path.getsize(path + "-wal") > 0
+    wal_warn = ""
+    if has_wal and os.path.getsize(path) < 200_000_000 and os.path.getsize(path + "-wal") < 200_000_000:
+        place, cached = _cached_dir("db", path)
+        if not cached:
+            for end in ("", "-wal", "-shm"):
+                if os.path.exists(path + end):
+                    shutil.copyfile(path + end, os.path.join(place, "db" + end))
+        db = sqlite3.connect(os.path.join(place, "db"))
+    else:
+        if has_wal:
+            wal_warn = "Lưu ý: CSDL lớn có tệp -wal chưa chép kèm, dữ liệu mở chỉ đọc (immutable=1) có thể chưa gồm giao dịch mới nhất."
+        encoded = urllib.parse.quote(os.path.abspath(path))
         try:
-            n = db.execute(f"select count(*) from {quoted}").fetchone()[0]
-            got = db.execute(f"select * from {quoted} limit 3000")
-            rows = [dict(zip([c[0] for c in got.description], r)) for r in got]
-        except sqlite3.Error as e:
-            out.append(f"{kind} {name}: lỗi {e}")
-            continue
-        out += [f"{'bảng' if kind == 'table' else 'view'} {name}: {n} dòng" + (", dưới đây xét 3000 dòng đầu" if n > 3000 else ""), "  " + " ".join((sql or "").split())[:900], *columns(rows), *(f"  dòng {i}: {short(r, 500)}" for i, r in enumerate(rows[:2], 1))]
+            db = sqlite3.connect(f"file:{encoded}?mode=ro&immutable=1", uri=True)
+        except sqlite3.Error:
+            db = sqlite3.connect(f"file:{encoded}?mode=ro", uri=True)
+    out = [wal_warn] if wal_warn else []
+    try:
+        db.text_factory = lambda b: b.decode("utf-8", "replace")
+        for name, kind, sql in db.execute("select name, type, sql from sqlite_master where type in ('table', 'view') and name not like 'sqlite_%' order by type, rowid").fetchall():
+            quoted = '"' + name.replace('"', '""') + '"'
+            try:
+                n = db.execute(f"select count(*) from {quoted}").fetchone()[0]
+                got = db.execute(f"select * from {quoted} limit 3000")
+                rows = [dict(zip([c[0] for c in got.description], r)) for r in got]
+            except sqlite3.Error as e:
+                out.append(f"{kind} {name}: lỗi {e}")
+                continue
+            out += [f"{'bảng' if kind == 'table' else 'view'} {name}: {n} dòng" + (", dưới đây xét 3000 dòng đầu" if n > 3000 else ""), "  " + " ".join((sql or "").split())[:900], *columns(rows), *(f"  dòng {i}: {short(r, 500)}" for i, r in enumerate(rows[:2], 1))]
+    finally:
+        db.close()
     return "\n".join(out) or "không có bảng nào"
 
 
-def unpack(path, how):
-    """Gói nén: giải nén ra đĩa rồi mô tả như một thư mục."""
-    place = fresh()
+def _safe_rel(base, name):
+    if not name or name.startswith("/") or ".." in name.replace("\\", "/").split("/"):
+        return False
+    dest = os.path.realpath(os.path.join(base, name))
+    root = os.path.realpath(base)
+    return dest == root or dest.startswith(root + os.sep)
+
+
+def unpack(path, how, depth=0):
+    """Gói nén: giải nén an toàn ra đĩa rồi mô tả như một thư mục (giới hạn độ sâu lồng và tổng dung lượng)."""
+    place, cached = _cached_dir(how, path)
+    if cached:
+        return f"Gói nén, đã giải nén vào {place}, " + folder(place, depth + 1)
     if how == "zip":
         with zipfile.ZipFile(path) as z:
             items = z.infolist()
@@ -648,15 +896,38 @@ def unpack(path, how):
                         i.filename = i.filename.encode("cp437").decode("utf-8")
                     except UnicodeError:
                         pass
+                if not _safe_rel(place, i.filename):
+                    continue
                 z.extract(i, place)
     else:
+        has_filter = "filter" in inspect.signature(tarfile.TarFile.extractall).parameters
+        selected, total_size, skipped = [], 0, 0
         with tarfile.open(path) as t:
-            t.extractall(place, members=itertools.islice((m for m in t if m.isfile() and m.size < 200_000_000), 3000), filter="data")
-    return f"Gói nén, đã giải nén vào {place}, " + folder(place)
+            for m in t:
+                if not m.isfile():
+                    continue
+                if m.size >= 200_000_000 or not _safe_rel(place, m.name) or len(selected) >= 3000 or total_size + m.size > 500_000_000:
+                    skipped += 1
+                    continue
+                selected.append(m)
+                total_size += m.size
+            if has_filter:
+                t.extractall(place, members=selected, filter="data")
+            else:
+                t.extractall(place, members=selected)
+        note = f" (bỏ qua {skipped} mục quá lớn/không an toàn)" if skipped else ""
+        return f"Gói nén, đã giải nén vào {place}{note}, " + folder(place, depth + 1)
+    return f"Gói nén, đã giải nén vào {place}, " + folder(place, depth + 1)
 
 
 def listed(names, most):
-    return [f"{os.path.getsize(n)} {n}" for n in names[:most]] + ([f"... còn {len(names) - most} tệp"] if len(names) > most else [])
+    out = []
+    for n in names[:most]:
+        try:
+            out.append(f"{os.path.getsize(n)} {n}")
+        except OSError:
+            out.append(f"? {n}")
+    return out + ([f"... còn {len(names) - most} tệp"] if len(names) > most else [])
 
 
 def tree(e):
@@ -721,16 +992,16 @@ def record(path):
     return got if isinstance(got, dict) else None
 
 
-def sample(path, room):
+def sample(path, room, depth=0):
     try:
-        return both_ends(variants(path, 1)[-1], room)
+        return both_ends(variants(path, depth + 1)[-1], room)
     except TimeoutError:
         raise
     except Exception as e:
         return f"không mô tả được: {type(e).__name__}: {short(str(e), 200)}"
 
 
-def folder(path):
+def folder(path, depth=0):
     """Thư mục: danh sách tệp. Nhiều tệp cùng loại, mỗi tệp một bản ghi, thì gộp lại mô tả như một bảng."""
     names = walk(path)
     kinds = collections.defaultdict(list)
@@ -756,14 +1027,14 @@ def folder(path):
         if len(rows) * 2 > len(group):
             out += describe(f"gộp {len(rows)}/{len(group)} tệp {ext or 'không đuôi'}, mỗi tệp một bản ghi", rows)
         else:
-            out.append(f"#### {'' if few else 'Mẫu '}{group[0]}\n{sample(group[0], 3000 if few else 2000)}")
+            out.append(f"#### {'' if few else 'Mẫu '}{group[0]}\n{sample(group[0], 3000 if few else 2000, depth)}")
     return "\n".join(out)
 
 
 def variants(path, depth=0):
     """Các cách trình bày một tệp, từ đầy đủ nhất tới gọn nhất. Chỗ còn nhiều thì dùng cách đầu."""
     if os.path.isdir(path):
-        return [folder(path)]
+        return [folder(path, depth)]
     if SECRET.search(os.path.basename(path)):
         return ["Trông như phiên đăng nhập hoặc khóa nên không in nội dung."]
     how, size = sort_of(path), os.path.getsize(path)
@@ -789,15 +1060,19 @@ def variants(path, depth=0):
     if how == "sqlite":
         return [database(path)]
     if how == "zip" or how == "tar" or how == "gz" and tarfile.is_tarfile(path):
+        if depth >= 2:
+            return [f"Gói nén lồng quá sâu (cấp {depth}), chưa tự giải nén tiếp: {os.path.basename(path)}"]
         if how == "tar" and not tarfile.is_tarfile(path):
             return ["Tệp nén bz2 hoặc xz, giải nén bằng Python rồi đọc."]
-        return [unpack(path, "zip" if how == "zip" else "tar")]
+        return [unpack(path, "zip" if how == "zip" else "tar", depth)]
     if how == "gz":
+        if depth >= 2:
+            return [f"Gói nén lồng quá sâu (cấp {depth}), chưa tự giải nén tiếp: {os.path.basename(path)}"]
         inner = os.path.join(fresh(), os.path.basename(path).removesuffix(".gz"))
         with gzip.open(path) as src, open(inner, "wb") as dst:
             while (part := src.read(1 << 22)) and dst.tell() < 2_000_000_000 and left() > 5:
                 dst.write(part)
-        return [f"Nội dung sau khi giải nén, ghi ở {inner}:\n{v}" for v in variants(inner, depth + 1)] if depth < 2 else [f"Đã giải nén ra {inner}"]
+        return [f"Nội dung sau khi giải nén, ghi ở {inner}:\n{v}" for v in variants(inner, depth + 1)]
     if how in ("nhị phân", "parquet", "gói rar", "gói 7z"):
         with open(path, "rb") as f:
             return [f"Tệp {how}, không đọc được dạng chữ. 16 byte đầu: {f.read(16)!r}"]
@@ -818,10 +1093,12 @@ def variants(path, depth=0):
                 return [label + text]
             return [table(text, note, tail, big)]
         if how in ("json", "jsonl", "ndjson", "xml") and not (whole and len(text) <= 1500):
+            if big and how in ("json", "xml"):
+                return [f"Tệp {how.upper()} lớn (>30MB). {big}\n" + both_ends(text, 20_000, tail)]
             bad = 0
             if how == "xml":
-                data = tree(ElementTree.fromstring(text.encode() if not big else b""))
-            elif how == "json" and not big:
+                data = tree(ElementTree.fromstring(text.encode()))
+            elif how == "json":
                 data = json.loads(text)
             else:
                 data = []
@@ -853,11 +1130,25 @@ def listing(root):
     if not names:
         return ""
     same = collections.defaultdict(list)
-    if sum(map(os.path.getsize, names)) < 300_000_000:
-        for n in names:
-            with open(n, "rb") as f:
-                same[hashlib.sha256(f.read()).hexdigest()].append(n)
-    twins = [g for g in same.values() if len(g) > 1 and os.path.getsize(g[0])]
+    sizes = {}
+    for n in names:
+        try:
+            sizes[n] = os.path.getsize(n)
+        except OSError:
+            continue
+    if sum(sizes.values()) < 300_000_000:
+        for n in sizes:
+            if left() < 3:
+                break
+            try:
+                h = hashlib.sha256()
+                with open(n, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                same[h.hexdigest()].append(n)
+            except OSError:
+                continue
+    twins = [g for g in same.values() if len(g) > 1 and sizes.get(g[0], 0)]
     return "\n".join([f"### Tệp gốc trong {root}: {len(names)} tệp (số byte, đường dẫn)", *listed(names, 120),
                       *([f"Giống nhau từng byte: {some(g, 6, ' = ')}" for g in twins[:40]] or ["Không có hai tệp nào giống nhau từng byte."])])
 
@@ -867,6 +1158,7 @@ def alarm(*_):
 
 
 def main():
+    _prune_tmp()
     room = job["tran"]
     signal.signal(signal.SIGALRM, alarm)
     papers, lost = [], []
@@ -902,8 +1194,11 @@ def main():
     def share(texts, space):
         """Chia chỗ: bản ngắn được đủ trước, phần còn lại chia đều cho các bản dài."""
         rooms = [0] * len(texts)
-        for i, t in sorted(enumerate(texts), key=lambda x: len(x[1])):
-            rooms[i] = min(len(t), max(0, space) // (len(texts) - sum(r > 0 for r in rooms)) if len(texts) > sum(r > 0 for r in rooms) else 0)
+        ordered = sorted(enumerate(texts), key=lambda x: len(x[1]))
+        total = len(ordered)
+        for pos, (i, t) in enumerate(ordered):
+            rem = total - pos
+            rooms[i] = min(len(t), max(0, space) // rem)
             space -= rooms[i]
         return rooms
 

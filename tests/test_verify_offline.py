@@ -405,6 +405,147 @@ class VerifyBeforeCommitTest(Base):
         self.assertIn("Trang danh sách đầu:", desc)
         self.assertNotIn("Tệp đính kèm", desc)
 
+    # --- Phase 2 Regression Tests ---
+
+    async def test_layer1_fatal_invariants_never_bypassable_on_repeat_chot(self):
+        from t2_harness import box as box_mod
+        from tests.test_desk_offline import FakeEnv
+        from t2_harness.trace import Trace
+
+        cases = [
+            ("safety_gate", "app/orig.csv", "overwrite", "An toàn dữ liệu gốc"),
+            ("broken_json", "app/output/answer.json", "{bad json", "JSON không hợp lệ"),
+            ("empty_json", "app/output/answer.json", "", "0 byte"),
+            ("empty_xlsx", "app/output/report.xlsx", "", "0 byte"),
+            ("placeholder", "app/output/answer.json", '{"x": "[... đã rút gọn ...]"}', "placeholder"),
+        ]
+        for label, rel, body, expected in cases:
+            with self.subTest(case=label):
+                stage = Path(decide.STAGE) / label
+                fp = stage / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body, encoding="utf-8")
+                fake_box = box_mod.Box(FakeEnv(self.root))
+                gw = self.gateway([])
+                trace = Trace(self.root / f"fatal_{label}.json", agent={}, secret="")
+                last = decide._Run(code="print(1)", ok=True, files=[str(fp)])
+                msg1 = await verify.verify_before_commit(
+                    fake_box, gw, trace, "Ghi /app/output/answer.json", "", last, [],
+                    self.clock.monotonic() + 300, stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+                )
+                msg2 = await verify.verify_before_commit(
+                    fake_box, gw, trace, "Ghi /app/output/answer.json", "", last, [],
+                    self.clock.monotonic() + 300, stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+                )
+                self.assertIsNotNone(msg1)
+                self.assertIsNotNone(msg2)
+                self.assertIn(expected, msg1)
+                self.assertIn(expected, msg2)
+                self.assertTrue(last.fixing)
+
+    async def test_layer1_catches_0byte_jsonl_as_soft_issue(self):
+        from t2_harness import box as box_mod
+        from tests.test_desk_offline import FakeEnv
+
+        stage = Path(decide.STAGE) / "empty_jsonl"
+        fp = stage / "app/output/out.jsonl"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text("", encoding="utf-8")
+        info = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS, code="print(1)",
+        )
+        self.assertIsNotNone(info)
+        self.assertFalse(info["fatal"])
+        self.assertTrue(any("JSONL rỗng" in x for x in info["soft_issues"]), info)
+
+    async def test_layer1_runs_on_stage2_chot_while_skipping_layer2(self):
+        self.web.doubt = "Đơn chưa có dòng hàng"
+        job1 = (
+            "import json; from pathlib import Path\n"
+            "p = Path('ra/app/output/answer.json'); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('{\"step\": 1}')\n"
+            "Path('viec.json').write_text(json.dumps([{'ma': 'A', 'method': 'POST', 'url': '/x', 'json': {'id': 1}}]))\n"
+        )
+        def job2_bad():
+            self.web.doubt = ""
+            return self._run_code(
+                "import json; from pathlib import Path\n"
+                "p = Path('ra/app/output/answer.json'); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('{broken')\n"
+                "Path('viec.json').write_text(json.dumps([{'ma': 'B', 'method': 'POST', 'url': '/x', 'json': {'id': 2}}]))\n"
+            )
+        job2_good = self._run_code(
+            "import json; from pathlib import Path\n"
+            "p = Path('ra/app/output/answer.json'); p.parent.mkdir(parents=True, exist_ok=True); p.write_text('{\"step\": 2}')\n"
+            "Path('viec.json').write_text(json.dumps([{'ma': 'B', 'method': 'POST', 'url': '/x', 'json': {'id': 2}}]))\n"
+        )
+        trace, _, results = await self._play_flow(
+            QUYET,
+            self._run_code(job1),
+            CHOT,
+            ok(_verdict_json(True)),  # Stage 1 Layer 2
+            ask("xem", command="echo web"),
+            job2_bad,
+            CHOT,                     # Stage 2 Layer 1 MUST block broken JSON!
+            job2_good,
+            CHOT,                     # Stage 2 commits without calling Layer 2 again
+        )
+        self.assertEqual(trace["extra"]["stopped_reason"], "finish")
+        self.assertTrue(any("JSON không hợp lệ" in r for r in results))
+        self.assertEqual(self._models().count("v-swift"), 1)
+        self.assertEqual(json.loads(self.out.read_text()), {"step": 2})
+
+    async def test_layer1_xlsx_preserves_formulas_and_last_rows_and_staging_doc(self):
+        try:
+            import openpyxl
+        except ImportError:
+            self.skipTest("cần openpyxl")
+        from t2_harness import box as box_mod
+        from tests.test_desk_offline import FakeEnv
+
+        self.assertIn("/tmp/t2/ra", verify.VERIFY_SYSTEM)
+        stage = Path(decide.STAGE) / "xlsx_formula"
+        fp = stage / "app/output/bao_cao.xlsx"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Ma", "Tien"])
+        for i in range(1, 9):
+            ws.append([f"M{i}", i * 100])
+        ws.append(["TONG", "=SUM(B2:B9)"])
+        wb.save(fp)
+        info = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS, code="print(1)",
+        )
+        self.assertIsNotNone(info)
+        self.assertEqual(info["hard_issues"], [])
+        self.assertIn("=SUM(B2:B9)", info["snapshot_text"])
+        self.assertIn("cuối=", info["snapshot_text"])
+
+    async def test_inspect_staged_writes_large_payload_via_box_write(self):
+        from t2_harness import box as box_mod
+        from tests.test_desk_offline import FakeEnv
+
+        stage = Path(decide.STAGE) / "big_payload"
+        fp = stage / "app/output/answer.json"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text('{"ok": true}', encoding="utf-8")
+        fake_box = box_mod.Box(FakeEnv(self.root))
+        wrote_paths = []
+        orig_write = fake_box.write
+
+        async def spy_write(path, content):
+            wrote_paths.append(path)
+            return await orig_write(path, content)
+
+        big_data = " ".join(f"CODE_{i:04d}_DATA_ABCDEF" for i in range(2500))
+        with patch.object(fake_box, "write", spy_write):
+            info = await verify._inspect_staged(
+                fake_box, stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+                code="print(1)", instruction="Ghi /app/output/answer.json", data=big_data,
+            )
+        self.assertIsNotNone(info)
+        self.assertTrue(wrote_paths, "Large inspect payload should be written via box.write()")
+        self.assertEqual(info["hard_issues"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

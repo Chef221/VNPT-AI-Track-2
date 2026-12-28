@@ -152,6 +152,7 @@ class GuiFinishGuardTest(unittest.IsolatedAsyncioTestCase):
         fake_screen = SimpleNamespace(
             act=mock.AsyncMock(return_value=Outcome("1 bam: đổi 5%", ok=True)),
             blocks=lambda cmd: None,
+            idle=0,
         )
         raw = json.dumps({"ghi_lai": "ok", "buoc": [{"loai": "bam", "x": 100, "y": 200, "chu": ""}]})
         out = await tools.execute(None, "man_hinh", raw, 60.0, screen=fake_screen, desk=d)

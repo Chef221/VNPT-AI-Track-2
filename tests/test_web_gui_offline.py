@@ -187,6 +187,42 @@ class Sending(WebCase):
             with self.assertRaises(ValueError):
                 self.w.hoi(*bad)
 
+    def test_ledger_distinct_headers_and_numeric_or_readonly_queue(self):
+        """Hai lệnh khác headers không trùng khóa; hàng chờ dùng hidden số thuần (pk) hoặc readonly không bị TRUNG oan."""
+        self.lib({"/api": {"ok": True}})
+        jobs = [
+            dict(ma="t1", url="/api", json={"v": 1}, headers={"X-Tenant": "A"}),
+            dict(ma="t2", url="/api", json={"v": 1}, headers={"X-Tenant": "B"}),
+        ]
+        self.assertEqual(self.states(jobs), ["DA_GUI", "DA_GUI"])
+        self.assertEqual(self.states(jobs), ["TRUNG", "TRUNG"])
+
+        for field_html in (
+            lambda v: f"<input type=hidden name=pk value={v}><input name=ok value=1>",
+            lambda v: f"<input name=pk readonly value={v}><input name=ok value=1>",
+        ):
+            queue = ["41", "42"]
+
+            def app(path, q, h):
+                if h.command == "POST":
+                    queue.pop(0)
+                    return "<p>Đã xử lý</p>"
+                return form(field_html(queue[0])) if queue else "<p>Hết</p>"
+
+            self.lib(app)
+            self.w.SO.unlink(missing_ok=True)
+            for ma in ("q1", "q2"):
+                self.assertEqual(self.states([dict(ma=ma, trang="/", action="/luu", truong={"ok": "1"})]), ["DA_GUI"])
+            self.assertEqual(len(self.posts()), 2)
+
+    def test_nested_partial_batch_rejection_and_empty_action_urldefrag(self):
+        """dang_ngo bắt lỗi lô lồng nhiều tầng (data.results); prepare_form khớp action='' trên URL có query và #fragment."""
+        self.lib({"/items": form("<input name=x value=1>", action="")})
+        nested = dict(json={"data": {"results": [{"id": 1, "ok": True}, {"id": 2, "ok": False, "status": "skipped"}]}})
+        self.assertTrue(self.w.dang_ngo(nested, ""))
+        self.assertTrue(self.check(trang="/items?tab=open", action="/items", truong={"x": "2"})["ok"])
+        self.assertTrue(self.check(trang="/items?tab=open", action="/items#sec", truong={"x": "2"})["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,6 +10,7 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -363,6 +364,111 @@ class HybridRemoteTest(unittest.TestCase):
         self.assertTrue(res_100["ok"], res_100["text"])
         self.assertEqual(state["top"], len(page) - 160, res_100["text"])
 
+    def test_zoom_coordinates_after_and_mutating_stepper_not_blocked(self):
+        """Ảnh phóng to ở cuối dùng ZOOM_COORDINATES; nút tăng/giảm thật đổi sang khung mới không bị _dead_hits chặn oan."""
+        step_n = {"v": 0}
+
+        def stepper_png():
+            # Mỗi bước đổi 1 mảng nhỏ 12x12 ở vị trí khác nhau (~0.15% < 0.5%, nhưng luôn là khung mới fresh=True)
+            def chunk(tag, data):
+                return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+            w, h = 320, 160
+            grid = [bytearray([250] * w) for _ in range(h)]
+            k = step_n["v"]
+            if k > 0:
+                x0 = 40 + (k * 20) % 200
+                for r in range(70, 82):
+                    for c in range(x0, x0 + 12):
+                        grid[r][c] = 10
+            raw = b"".join(b"\0" + bytes(r) for r in grid)
+            header = struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+        self.server.image_fn = stepper_png
+
+        def on_action(action):
+            if action["type"] == "click":
+                step_n["v"] += 1
+
+        self.server.on_action = on_action
+
+        async def check():
+            screen = await Screen.detect(self.box, f"Mở {self.goc}/app.")
+            first = await screen.first()
+            self.assertEqual(first.after, screen_mod.COORDINATES)
+            # 3 lần bấm liên tiếp tại cùng nút stepper mà mỗi lần ra khung mới -> KHÔNG bị chặn
+            for _ in range(3):
+                screen.seen = screen.count
+                out = await screen.act({"buoc": [step("bam", "", 500, 500)]}, 60)
+                self.assertTrue(out.ok, out.text)
+            # Trailing phong_to -> after là ZOOM_COORDINATES
+            screen.seen = screen.count
+            out_z = await screen.act({"buoc": [step("chup"), step("phong_to", "500,500", 200, 200)]}, 60)
+            self.assertEqual(out_z.after, screen_mod.ZOOM_COORDINATES)
+            # 3 lần bấm chết 0% cùng chỗ -> lần 3 bị chặn VÀ tăng screen.idle
+            self.server.on_action = None
+            screen.idle = 0
+            for _ in range(2):
+                screen.seen = screen.count
+                await screen.act({"buoc": [step("bam", "", 100, 100)]}, 60)
+            idle_before = screen.idle
+            blocked = await screen.act({"buoc": [step("bam", "", 100, 100)]}, 60)
+            self.assertFalse(blocked.ok)
+            self.assertIn("Bị từ chối", blocked.text)
+            self.assertEqual(screen.idle, idle_before + 1)
+            # cuon_toi với các mốc khác nhau có _dead_sig khác nhau; hai tọa độ cách 10/1000 thuộc bucket khác nhau
+            self.assertNotEqual(
+                screen_mod._dead_sig([step("cuon_toi", "25", 500, 500)]),
+                screen_mod._dead_sig([step("cuon_toi", "50", 500, 500)]),
+            )
+            self.assertNotEqual(
+                screen_mod._dead_sig([step("bam", "", 100, 100)]),
+                screen_mod._dead_sig([step("bam", "", 110, 100)]),
+            )
+
+        with patch.object(box, "OUT_DIR", str(self.root)):
+            asyncio.run(check())
+
+    def test_scrollbar_geom_large_thumb_thin_and_dark(self):
+        """Thanh cuộn có tay kéo >50% rãnh, thanh mảnh 5px và giao diện tối vẫn nhận đúng tay kéo."""
+        remote = {"__file__": str(self.root / "man_hinh.py"), "__name__": "thu"}
+        req_p = self.root / "sb.json"
+        req_p.write_text('{"limit": 60}')
+        with patch.object(sys, "argv", ["man_hinh.py", str(req_p)]):
+            exec(_REMOTE.rsplit("\ntry:\n", 1)[0], remote)
+
+        # 1) Tay kéo 65% rãnh trên thanh cuộn cổ điển (41..380 vs rãnh 381..499)
+        f_big = remote["Frame"](_draw_scrollbar_png(horiz_thumb_end=380, vert_thumb_end=220))
+        geom = remote["_scrollbar_geom"](f_big, 250, 150, True)
+        self.assertIsNotNone(geom)
+        _, t0, t1, th0, th1 = geom
+        self.assertLess(th0, 50)
+        self.assertGreater(th1, 350)  # chọn đúng tay kéo dài 65%, KHÔNG nhầm rãnh ngắn!
+
+        # 2) Thanh cuộn dọc mảnh 5px trên giao diện tối (bg=36, rãnh=44, tay kéo=72 dài 65%)
+        def make_dark_thin():
+            from PIL import Image, ImageDraw
+            img = Image.new("RGB", (320, 200), (36, 36, 36))
+            d = ImageDraw.Draw(img)
+            # Khung bảng bên trái thanh cuộn
+            d.rectangle([(10, 10), (299, 190)], fill=(30, 30, 30), outline=(55, 55, 55))
+            # Rãnh 5px (x=301..305, y=12..188), viền 1px xung quanh
+            d.rectangle([(300, 11), (306, 189)], fill=(20, 20, 20))
+            d.rectangle([(301, 12), (305, 188)], fill=(44, 44, 44))
+            # Tay kéo dài 65% (y=12..126), tone=72 (delta=28 so với rãnh, xa nền 30 hơn rãnh 44)
+            d.rectangle([(301, 12), (305, 126)], fill=(72, 72, 72))
+            buf = io.BytesIO()
+            img.save(buf, "PNG")
+            return buf.getvalue()
+
+        f_dark = remote["Frame"](make_dark_thin())
+        geom_d = remote["_scrollbar_geom"](f_dark, 150, 100, False)
+        self.assertIsNotNone(geom_d)
+        bar_pos, dt0, dt1, dth0, dth1 = geom_d
+        self.assertTrue(301 <= bar_pos <= 305, geom_d)
+        self.assertLess(dth0, 20)
+        self.assertGreater(dth1, 115)
+
 
 class PolicyOffloadTinhGateTest(unittest.TestCase):
     def _make_desk(self, instruction: str, *, remaining: float = 300.0, texts=(), web=None, reasoned=False):
@@ -398,3 +504,84 @@ class PolicyOffloadTinhGateTest(unittest.TestCase):
         # Ghi tệp nháp /tmp không bị chặn
         tmp_raw = json.dumps({"path": "/tmp/note.txt", "content": "abc"})
         self.assertIsNone(self._make_desk("Duyệt hồ sơ.", texts=["/tmp/t2/doc.txt"]).check("write_file", tmp_raw))
+
+
+class ToolsExecutionFixesTest(unittest.IsolatedAsyncioTestCase):
+    async def test_screen_blocks_before_desk_check(self):
+        from t2_harness.tools import execute
+        gw = SimpleNamespace(sibling=lambda m: SimpleNamespace())
+        trace = SimpleNamespace(add_reply=lambda *a, **kw: {"extra": {}})
+        desk = Desk(None, object(), gw, trace, "Xử lý", time.monotonic() + 300, decides=False, reasons=True)
+        scr = Screen(None, dict(kind="http", goc="http://screen:8080", token="/app/.token"))
+        out = await execute(None, "run", json.dumps({"command": "curl -X POST http://screen:8080/v1/action"}), 200, screen=scr, desk=desk)
+        self.assertFalse(out.ok)
+        self.assertIn("man_hinh", out.text)
+        self.assertNotIn("tinh", out.text)
+
+    async def test_unpack_arrays_bare_string_and_missing_type(self):
+        from t2_harness.tools import unpack_arrays
+        tools = [
+            {"function": {"name": "t1", "parameters": {"properties": {
+                "urls": {"type": "array", "items": {"type": "string"}},
+                "mixed": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            }}}}
+        ]
+        args = {"urls": "http://localhost:8000/items", "mixed": "ok"}
+        unpack_arrays(tools, "t1", args)
+        self.assertEqual(args["urls"], ["http://localhost:8000/items"])
+
+    async def test_gui_acted_after_tinh_gated_on_real_change(self):
+        from t2_harness.tools import execute
+        gw = SimpleNamespace(sibling=lambda m: SimpleNamespace())
+        trace = SimpleNamespace(add_reply=lambda *a, **kw: {"extra": {}})
+        desk = Desk(None, None, gw, trace, "Xử lý", time.monotonic() + 300, decides=False, reasons=True)
+        desk.reasoned = True
+        scr = Screen(None, dict(kind="http", goc="http://screen:8080", token="/app/.token"))
+
+        # 1) Bấm trượt (screen.idle = 1) -> KHÔNG mở gui_acted_after_tinh
+        async def miss_act(args, rem):
+            scr.idle = 1
+            return Outcome("1 bam: đổi 0%", ok=True)
+        scr.act = miss_act
+        await execute(None, "man_hinh", json.dumps({"ghi_lai": "", "buoc": [step("bam", "", 100, 100)]}), 200, screen=scr, desk=desk)
+        self.assertFalse(desk.gui_acted_after_tinh)
+
+        # 2) Phím điều hướng alt+Left (idle=0) -> KHÔNG mở gui_acted_after_tinh
+        async def ok_act(args, rem):
+            scr.idle = 0
+            return Outcome("1 phim: đổi 10%", ok=True)
+        scr.act = ok_act
+        await execute(None, "man_hinh", json.dumps({"ghi_lai": "", "buoc": [step("phim", "alt+Left")]}), 200, screen=scr, desk=desk)
+        self.assertFalse(desk.gui_acted_after_tinh)
+
+        # 3) Bấm duyệt thật sự làm màn hình đổi (idle=0) -> mở gui_acted_after_tinh
+        await execute(None, "man_hinh", json.dumps({"ghi_lai": "", "buoc": [step("bam", "", 200, 200)]}), 200, screen=scr, desk=desk)
+        self.assertTrue(desk.gui_acted_after_tinh)
+
+    async def test_run_getent_restricted_and_timeout_clamped(self):
+        from t2_harness.tools import execute
+        calls = []
+
+        class FakeBox:
+            async def run(self, command, timeout, inline=0):
+                calls.append((command, timeout))
+                if command.startswith("for h "):
+                    return box.Result(0, "example.com\n")
+                if "fail_curl" in command:
+                    return box.Result(6, "")
+                return box.Result(0, '{"url":"http://example.com"}\n')
+
+        scr = Screen(None, dict(kind="http", goc="http://screen:8080", token="/app/.token"))
+        # Lệnh echo JSON chứa URL thành công -> KHÔNG gọi getent, không báo cảnh báo sai
+        out1 = await execute(FakeBox(), "run", json.dumps({"command": "echo '{\"url\":\"http://example.com\"}'"}), 100, screen=scr)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("không tới được", out1.text)
+        # remaining=4 -> timeout bị kẹp <= 2 (không vượt remaining)
+        calls.clear()
+        await execute(FakeBox(), "run", json.dumps({"command": "echo hi", "timeout": 30}), 4, screen=scr)
+        self.assertLessEqual(calls[0][1], 2)
+        # curl lỗi -> CÓ chạy getent chẩn đoán
+        calls.clear()
+        out3 = await execute(FakeBox(), "run", json.dumps({"command": "curl -s http://fail_curl.local/a"}), 100, screen=scr)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("không tới được", out3.text)

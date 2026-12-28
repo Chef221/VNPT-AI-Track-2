@@ -1320,3 +1320,307 @@ class LookTest(unittest.IsolatedAsyncioTestCase):
             wrong = await desk.Desk.look(SimpleNamespace(reader=SimpleNamespace(chat=chat), trace=trace), b"png", "phiếu PC-07", 40)
             self.assertEqual(wrong == "", right, (answer, wrong))
             self.assertEqual("PC-09" in wrong, "PC-09" in answer)  # báo đúng thứ đang mở để model tìm lại dòng cần mở
+
+
+class Phase2CoreVerifyRegressionTest(Base):
+    def setUp(self):
+        super().setUp()
+        work = self.root / "vung tam"
+        self.dest = self.root / "dich that"
+        self.dest.mkdir()
+        self.out = self.dest / "app/output/kq.txt"
+        self.enterContext(patch.multiple(
+            decide,
+            WORK=str(work),
+            ROOT=str(self.dest),
+            STAGE=str(work / "ra"),
+            PLAN=str(work / "viec.json"),
+            OPS=str(work / "thao_tac.sh"),
+            time=self.clock,
+        ))
+        self.enterContext(patch.object(desk, "time", self.clock))
+        self.web = FakeWeb()
+        self.enterContext(patch.object(Web, "start", return_value=self.web))
+
+    def test_guard_fp_fixes_and_relative_app_writes(self):
+        raw = lambda cmd: json.dumps({"command": cmd})
+        # 1. sqlite3 scratch DB in /tmp while reading /app/data.csv -> NOT blocked
+        self.assertFalse(guard.touches_input("run", raw(
+            "python3 -c \"import sqlite3; open('/app/data.csv'); c=sqlite3.connect('/tmp/work.db'); c.execute('CREATE TABLE t(a INT)')\""
+        )))
+        # 2. sqlite3 RO URI on /app/a.db + :memory: CREATE TABLE -> NOT blocked
+        self.assertFalse(guard.touches_input("run", raw(
+            "python3 -c \"import sqlite3; sqlite3.connect('file:/app/a.db?mode=ro', uri=True); m=sqlite3.connect(':memory:'); m.execute('CREATE TABLE t(a INT)')\""
+        )))
+        # 3. sqlite3 write directly to /app/a.db -> BLOCKED
+        self.assertTrue(guard.touches_input("run", raw(
+            "python3 -c \"import sqlite3; c=sqlite3.connect('/app/a.db'); c.execute('UPDATE t SET x=1')\""
+        )))
+        self.assertTrue(guard.touches_input("run", raw("sqlite3 /app/a.db 'DELETE FROM t'")))
+        # 4. sends_itself bare s.put without HTTP import -> NOT blocked; with requests -> BLOCKED
+        self.assertFalse(guard.sends_itself("import queue\ns = queue.Queue()\ns.put(1)\n"))
+        self.assertTrue(guard.sends_itself("import requests\ns = requests.Session()\ns.post('http://a/b')\n"))
+        # 5. writes_output: ls /app/output + write to /tmp/t2/du_lieu -> NOT blocked
+        self.assertFalse(guard.writes_output("run", raw(
+            "ls /app/output; python3 -c \"open('/tmp/t2/du_lieu/x.json', 'w').write('{}')\""
+        )))
+        # 6. forbidden_code: string literal checks for log analysis -> NOT blocked; real CLI -> BLOCKED
+        self.assertIsNone(guard.forbidden_code('if "tesseract" in line or "sudo docker run" in msg:\n    hits += 1\n'))
+        self.assertIsNotNone(guard.forbidden_code('subprocess.run(["tesseract", "a.png", "out"])'))
+        self.assertIsNotNone(guard.forbidden_code('os.system("docker ps")'))
+        # 7. Relative destructive writes in /app -> BLOCKED when cwd=/app, allowed when cwd=/tmp/t2
+        self.assertTrue(guard.touches_input("run", raw("rm -f data.csv")))
+        self.assertTrue(guard.touches_input("run", raw("python3 -c \"open('data.csv', 'w').write('x')\"")))
+        self.assertFalse(guard.touches_input("write_file", json.dumps({
+            "path": "/tmp/t2/quyet.py",
+            "content": "open('ra/app/output/kq.txt', 'w').write('ok')",
+        }), cwd="/tmp/t2"))
+
+    async def test_decide_chay_and_sua_ma_block_touches_input(self):
+        fake_box = box.Box(FakeEnv(self.root))
+        gw_obj = self.gateway([])
+        trace = Trace(self.root / "ti.json", agent={}, secret="")
+        last = decide._Run()
+        msg, _ = await decide._execute(
+            fake_box, None, {"name": "chay", "arguments": json.dumps({"ma_python": "open('/app/source.csv', 'w').write('bad')"})},
+            last, "Đề", self.clock.monotonic() + 200, self.clock.monotonic() + 200, gw_obj, trace,
+        )
+        self.assertIn("không được sửa", msg)
+        self.assertFalse(last.ok)
+
+        # Valid chay first, then sua_ma attempting to overwrite /app/source.csv
+        good_code = "from pathlib import Path\np = Path('ra/app/output/kq.txt')\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text('ok')\n"
+        msg_ok, _ = await decide._execute(
+            fake_box, None, {"name": "chay", "arguments": json.dumps({"ma_python": good_code})},
+            last, "Đề", self.clock.monotonic() + 200, self.clock.monotonic() + 200, gw_obj, trace,
+        )
+        self.assertIn("exit=0", msg_ok)
+        self.assertTrue(last.ok)
+        msg_bad_patch, _ = await decide._execute(
+            fake_box, None, {"name": "sua_ma", "arguments": json.dumps({"thay": [{"cu": "p = Path('ra/app/output/kq.txt')", "moi": "p = Path('/app/source.csv')"}]})},
+            last, "Đề", self.clock.monotonic() + 200, self.clock.monotonic() + 200, gw_obj, trace,
+        )
+        self.assertIn("không được sửa", msg_bad_patch)
+
+    async def test_sua_ma_disk_rollback_and_fixing_flag_and_nearest_hint(self):
+        fake_box = box.Box(FakeEnv(self.root))
+        gw_obj = self.gateway([])
+        trace = Trace(self.root / "sm.json", agent={}, secret="")
+        last = decide._Run()
+        v1 = (
+            "from pathlib import Path\n"
+            "total = 100\n"
+            "p = Path('ra/app/output/kq.txt')\n"
+            "p.parent.mkdir(parents=True, exist_ok=True)\n"
+            "p.write_text(str(total))\n"
+        )
+        await decide._execute(
+            fake_box, None, {"name": "chay", "arguments": json.dumps({"ma_python": v1})},
+            last, "Đề", self.clock.monotonic() + 200, self.clock.monotonic() + 200, gw_obj, trace,
+        )
+        self.assertTrue(last.ok)
+        self.assertFalse(last.fixing)
+
+        # 1. Failed sua_ma (runtime error) -> disk quyet.py MUST roll back to v1!
+        await decide._execute(
+            fake_box, None, {"name": "sua_ma", "arguments": json.dumps({"thay": [{"cu": "total = 100", "moi": "total = 1 / 0"}]})},
+            last, "Đề", self.clock.monotonic() + 200, self.clock.monotonic() + 200, gw_obj, trace,
+        )
+        self.assertEqual(last.code, v1)
+        self.assertEqual(Path(f"{decide.WORK}/quyet.py").read_text(encoding="utf-8"), v1)
+
+        # 2. Non-matching sua_ma snippet -> sets last.fixing=True AND returns nearest matching lines + line numbers!
+        last.fixing = False
+        msg_miss, _ = await decide._execute(
+            fake_box, None, {"name": "sua_ma", "arguments": json.dumps({"thay": [{"cu": "total = 999", "moi": "total = 200"}]})},
+            last, "Đề", self.clock.monotonic() + 200, self.clock.monotonic() + 200, gw_obj, trace,
+        )
+        self.assertTrue(last.fixing)
+        self.assertIn("Đoạn gần giống nhất", msg_miss)
+        self.assertIn("2: total = 100", msg_miss)
+
+    async def test_try_same_tick_direct_output_write_without_mtime_race(self):
+        fake_box = box.Box(FakeEnv(self.root))
+        self.out.parent.mkdir(parents=True, exist_ok=True)
+        self.out.write_text("goc", encoding="utf-8")
+        untouched = self.out.with_name("giu_nguyen.txt")
+        untouched.write_text("nguyen", encoding="utf-8")
+        code = (
+            f"open({str(self.out)!r}, 'w').write('moi')\n"
+            f"open({str(self.out.with_name('nhanh.txt'))!r}, 'w').write('ok')\n"
+        )
+        last = decide._Run()
+        shown = await decide._try(fake_box, None, code, last, None, 30, self.clock.monotonic() + 100)
+        self.assertIn("đã dời về vùng tạm", shown)
+        # Pre-existing overwritten file restored, untouched file untouched, both new writes staged
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "goc")
+        self.assertEqual(untouched.read_text(encoding="utf-8"), "nguyen")
+        self.assertFalse(self.out.with_name("nhanh.txt").exists())
+        staged = {f[len(decide.STAGE):] for f in last.files}
+        self.assertEqual(staged, {"/app/output/kq.txt", "/app/output/nhanh.txt"})
+
+    def test_goes_on_4digit_query_and_penultimate_id(self):
+        row = lambda url, dich="http://a.vn/orders": dict(trang_thai="DA_GUI", url=url, dich=dich)
+        # 4-digit year/amount in body must NOT falsely match
+        self.assertFalse(decide._goes_on(row("http://a.vn/orders/2025"), [dict(url="http://a.vn/reports", than='{"year": 2025}')]))
+        # Numeric ID must NOT match unrelated resource collection or ?page=2
+        self.assertFalse(decide._goes_on(row("http://a.vn/orders/2"), [dict(url="http://a.vn/categories/2/approve", than="")]))
+        self.assertFalse(decide._goes_on(row("http://a.vn/orders/2"), [dict(url="http://a.vn/items?page=2", than="")]))
+        # Matching resource prefix -> True
+        self.assertTrue(decide._goes_on(row("http://a.vn/orders/2"), [dict(url="http://a.vn/orders/2/lines", than="")]))
+        # Penultimate ID extraction (/orders/123/edit) -> True
+        self.assertTrue(decide._goes_on(row("http://a.vn/orders/123/edit"), [dict(url="http://a.vn/orders/123/lines", than="")]))
+        # Query-param ID extraction (/order?id=123) -> True
+        self.assertTrue(decide._goes_on(row("http://a.vn/order?id=123", "http://a.vn/order"), [dict(url="http://a.vn/order/lines?order_id=123", than="")]))
+
+    async def test_commit_file_by_file_into_readonly_parent(self):
+        fake_box = box.Box(FakeEnv(self.root))
+        app_dir = self.dest / "app"
+        out_dir = app_dir / "output"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stage_file = Path(decide.STAGE) / "app/output/kq.txt"
+        stage_file.parent.mkdir(parents=True, exist_ok=True)
+        stage_file.write_text("safe_copy", encoding="utf-8")
+        last = decide._Run(ok=True, files=[str(stage_file)])
+        app_dir.chmod(0o555)
+        try:
+            verdict = await decide._commit(fake_box, None, last, [], [], self.clock.monotonic() + 100)
+        finally:
+            app_dir.chmod(0o755)
+        self.assertTrue(verdict.ok, verdict.text)
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "safe_copy")
+
+    async def test_desk_open_stops_immediately_on_exhausted(self):
+        app = self.root / "de_exh"
+        app.mkdir()
+        (app / "doc.pdf").write_bytes(b"%PDF-1.4")
+        calls = 0
+
+        async def fake_read(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            r = docs.Reading("429 daily quota", False)
+            r.exhausted = True
+            return r
+
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 500)
+        with patch.object(desk, "APP", str(app)), patch.object(docs, "read", fake_read):
+            await d.open()
+        self.assertEqual(calls, 1)
+
+    async def test_desk_reason_once_verdict_none_guard(self):
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 160, decides=False, reasons=True)
+
+        async def slow_gather(*args, **kwargs):
+            self.clock.offset += 130  # _left() drops to 30s (<= 45s)
+            return ""
+
+        with patch.object(d, "_gather", slow_gather), patch.object(d, "_app_files", return_value=[]):
+            out = await d._reason_once()
+        self.assertFalse(out.ok)
+        self.assertIn("Không đủ giờ", out.text)
+
+    async def test_desk_vswift_fallback_runs_over_75k_clips_after_draft_and_prefixed_model(self):
+        seen_calls = []
+
+        async def fake_decide(b, w, gw_s, tr, inst, data, dl, lvl, *args, **kwargs):
+            seen_calls.append((gw_s.model, len(data), "### Phiên trước" in data, "DRAFT_TAIL" in data))
+            if gw_s.model.endswith("v-pro"):
+                return decide.Verdict("pro failed", failed=True)
+            return decide.Verdict("swift ok", ok=True, clear=True)
+
+        gw_obj = SimpleNamespace(
+            model="vnpt/v-pro",
+            _find=lambda m: f"vnpt/{m}" if m in ("v-pro", "v-swift", "v-flash") else None,
+            sibling=lambda m: SimpleNamespace(model=f"vnpt/{m.rsplit('/', 1)[-1]}"),
+        )
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, gw_obj, None, "Đề", self.clock.monotonic() + 300, model="vnpt/v-pro")
+        d.draft = "code_old()\n" + "x" * 2000 + "\nDRAFT_TAIL"
+        with patch.object(d, "_gather", return_value="A" * 80_000), patch.object(desk, "decide", fake_decide):
+            out = await d._decide_once({"du_lieu": [], "ghi_chu": ""})
+        self.assertTrue(out.finished)
+        self.assertEqual([c[0] for c in seen_calls], ["vnpt/v-pro", "vnpt/v-swift"])
+        self.assertLessEqual(seen_calls[1][1], 75_000)
+        self.assertTrue(seen_calls[1][2] and seen_calls[1][3])
+
+        # Prefixed model="vnpt/v-swift" must NOT self-fallback to v-swift
+        seen_calls.clear()
+        d2 = desk.Desk(box.Box(FakeEnv(self.root)), None, gw_obj, None, "Đề", self.clock.monotonic() + 300, model="vnpt/v-swift")
+        async def fail_all(b, w, gw_s, *args, **kwargs):
+            seen_calls.append(gw_s.model)
+            return decide.Verdict("fail", failed=True)
+        with patch.object(d2, "_gather", return_value="B"), patch.object(desk, "decide", fail_all):
+            await d2._decide_once({"du_lieu": [], "ghi_chu": ""})
+        self.assertEqual(seen_calls, ["vnpt/v-swift", "vnpt/v-flash"])
+
+    async def test_desk_read_rereads_partial_gap_file_with_force(self):
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 300)
+        d.gaps["/gap.pdf"] = "trang 2 chưa đọc"
+        d.done_pages["/gap.pdf"] = {1}
+        d.copies[("/gap.pdf", 1)] = "OLD_WRONG_OCR"
+        seen = []
+
+        async def fake_read(b, g, paths, pages, *_, **opts):
+            seen.append((paths, pages, opts["force"], opts["seen"] is None))
+            return docs.Reading("NEW_RIGHT_OCR", True, "/tmp/fixed.txt", done={"/gap.pdf": [1]}, total={"/gap.pdf": 2})
+
+        with patch.object(docs, "read", fake_read):
+            await d._read({"paths": ["/gap.pdf"], "pages": "1"})
+        self.assertEqual(seen, [(["/gap.pdf"], "1", True, True)])
+        self.assertNotIn(("/gap.pdf", 1), d.copies)
+        self.assertIn("/tmp/fixed.txt", d.texts)
+
+    async def test_desk_salvage_respects_dir_output_and_late_exit_deadline(self):
+        fake_box = box.Box(FakeEnv(self.root))
+        out_dir = self.root / "app/output/reports"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "r1.txt").write_text("collector wrote this", encoding="utf-8")
+        d = desk.Desk(fake_box, None, SimpleNamespace(sibling=lambda m: m), Trace(self.root / "s.json", agent={}, secret=""),
+                      "Ghi các báo cáo vào /app/output/reports/", self.clock.monotonic() + 100)
+        d.wrote = True
+        d.last = decide._Run(ok=True, files=[f"{decide.STAGE}/app/output/old.txt"])
+        called = []
+
+        async def spy_salvage(*args, **kwargs):
+            called.append(args[4])
+            return None
+
+        with patch.object(decide, "salvage", spy_salvage):
+            await d.salvage()
+        self.assertEqual(called, [], "Should not overwrite collector directory outputs")
+
+        # Late exit (now > deadline + 25) -> salvage still gets >= now + 20
+        d.wrote = False
+        self.clock.offset += 150
+        with patch.object(decide, "salvage", spy_salvage):
+            await d.salvage()
+        self.assertEqual(len(called), 1)
+        self.assertGreaterEqual(called[0], self.clock.monotonic() + 19)
+
+    async def test_desk_attachments_partial_failure_and_settle_clock_skew(self):
+        kept = self.root / "ok.csv"
+        kept.write_text("a,b\n1,2\n")
+        downloads = []
+
+        async def dl(urls):
+            downloads.append(list(urls))
+            if "http://a/fail.csv" in urls and len(downloads) == 1:
+                return View(f"http://a/ok.csv: {kept}\nhttp://a/fail.csv: Lỗi 500", False, [str(kept)])
+            return View(f"http://a/fail.csv: {kept}", True, [str(kept)])
+
+        self.web.download = dl
+        d = desk.Desk(box.Box(FakeEnv(self.root)), self.web, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 300)
+        await d._attachments(["http://a/ok.csv", "http://a/fail.csv"])
+        self.assertIn("http://a/ok.csv", d.attached)
+        self.assertNotIn("http://a/fail.csv", d.attached)
+        await d._attachments(["http://a/ok.csv", "http://a/fail.csv"])
+        self.assertEqual(downloads[1], ["http://a/fail.csv"])
+
+        # Clock skew: host epoch 0.5s ahead of container epoch
+        me = SimpleNamespace(
+            owed=[dict(ma="J1", khoa="k1", luc=1_700_000_000.5, trang_thai="CHUA_GUI", url="/x")],
+            web=self.web,
+        )
+        self.web.sent = [dict(ma="J1", khoa="k2", luc=1_700_000_000.0, trang_thai="DA_GUI", ngo="", url="/x")]
+        await desk.Desk._settle(me, decide.Verdict("x", ok=True))
+        self.assertFalse(me.owed)

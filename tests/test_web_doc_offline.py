@@ -302,6 +302,54 @@ class Reading(WebCase):
         self.assertEqual(go("Token ở /app/.token, gửi qua header Authorization: Bearer <token>"), ("/app/.token", {"kieu": "Authorization"}))
         self.assertEqual(go("Gửi kèm X-API-Key: abc123def, ghi /app/output/kq.json"), (None, {"kieu": "X-API-Key", "header": {"X-API-Key": "abc123def"}}))
         self.assertEqual(go("Danh sách phiên họp trong /app/files/hop.xlsx"), (None, {}))
+        # Từ tiếng Anh "authorization" trong văn bản đề không làm hỏng phiên cookie
+        self.assertEqual(go("Check invoice authorization before approving. Cookie ở /app/.cookie"), ("/app/.cookie", {}))
+
+    def test_zero_indexed_and_offset_real_array_and_bool_id(self):
+        """API đếm trang từ 0 không gọi quá trang cuối; offset cộng đúng độ dài mảng thật; bo_json không lấy bool làm id."""
+        seen_pages = []
+        data = [dict(id=i) for i in range(1, 7)]
+
+        def app(path, q, h):
+            if path == "/z0":
+                p = int(q.get("page", 0))
+                seen_pages.append(p)
+                if p >= 3:
+                    return ("out of range", 400, "text/plain")
+                return dict(content=data[2 * p:2 * p + 2], number=p, totalPages=3)
+            if path == "/off":
+                off = int(q.get("offset", 0))
+                # Mảng tĩnh categories dài 10 (lớn hơn items dài 2) -> mang_doi đổi sang items và offset phải cộng 2
+                return dict(categories=[{"c": k} for k in range(10)], items=data[off:off + 2], offset=off, total=6)
+            return dict(id=path.rsplit("/", 1)[-1])
+
+        self.lib(app)
+        text0, got0 = self.bundle("", "/z0")
+        self.assertEqual(seen_pages, [0, 1, 2])
+        self.assertEqual([r["id"] for r in got0["ban_ghi"]], [1, 2, 3, 4, 5, 6])
+        self.assertIn("0 trang lỗi", text0)
+
+        text_off, got_off = self.bundle("", "/off")
+        self.assertEqual([r["id"] for r in got_off["ban_ghi"]], [1, 2, 3, 4, 5, 6])
+        self.assertNotIn("THIẾU", text_off)
+
+        # bool không bị nhận làm id trong bo_json
+        self.w.lay_nhieu = lambda urls, n=12: [dict(url=u, json=dict(u=u)) for u in urls]
+        self.w.bo_json(str(self.root / "b.json"), "/item/{order_id}", [dict(url="/a", json=[dict(active=True, slug="x1")])], [])
+        out_b = json.loads((self.root / "b.json").read_text())
+        self.assertTrue(out_b["chi_tiet"][0]["u"].endswith("/item/x1"))
+
+    def test_tep_phien_json_headers_and_meta_csrf_and_caption(self):
+        """Tệp phiên JSON chứa Authorization/X-* đi vào header; page() giữ <meta csrf-token> và <caption>."""
+        self.lib({"/": '<head><meta name="csrf-token" content="tok-csrf-99"></head><table><caption>Bảng tổng hợp</caption><tr><th>A</th></tr><tr><td>1</td></tr></table>'},
+                 session=json.dumps({"Authorization": "Bearer jwt123", "X-API-Key": "k-99"}))
+        p = self.w.lay("/")
+        self.assertEqual(self.http.seen[-1][2].get("Authorization"), "Bearer jwt123")
+        self.assertEqual(self.http.seen[-1][2].get("X-API-Key"), "k-99")
+        self.assertNotIn("Authorization=", self.http.seen[-1][2].get("Cookie", ""))
+        self.assertEqual(p.get("csrf"), "tok-csrf-99")
+        self.assertIn("CSRF meta token: tok-csrf-99", self.w.xem(p))
+        self.assertEqual(p["bang"][0].get("tieu_de"), "Bảng tổng hợp")
 
 
 if __name__ == "__main__":

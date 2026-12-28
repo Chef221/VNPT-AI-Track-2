@@ -280,6 +280,152 @@ class GomTest(Nen):
         text = self.gom(small, tran=6000, tai_lieu=[rule], goc=str(self.root / "de"))
         self.co(text, "goc_14.txt", "Không có hai tệp nào giống nhau từng byte.", "DỮ LIỆU QUAN TRỌNG CUỐI")
 
+    def test_xlsx_leading_zero_autofilter_va_cong_thuc_mot_luot(self):
+        try:
+            import openpyxl
+        except ImportError:
+            self.skipTest("máy này không có openpyxl")
+        os.environ.setdefault("PY", __import__("sys").executable)
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["CCCD", "Tiền", "Khu vực"])
+        ws.append([42, 100, "Bắc"])
+        ws.append([7, 200, "Nam"])
+        ws["A2"].number_format = "000000"
+        ws["A3"].number_format = "000000"
+        ws["B4"] = "=SUM(B2:B3)"
+        ws.auto_filter.ref = "A1:C3"
+        ws.auto_filter.add_filter_column(2, ["Bắc"])
+        ws.column_dimensions["AA"].hidden = True  # cột ẩn > 26 (trống) không gây ồn
+        p = self.root / "de" / "lz.xlsx"
+        wb.save(p)
+        wb.close()
+        text = self.gom(p)
+        self.co(text, "giữ số 0 đầu '000000'", "đang lọc A1:C3", "cột C=Bắc", "=SUM(B2:B3)")
+        self.assertNotIn("cột AA", text)
+
+    def test_docx_basedon_lvloverride_va_xoa_doan_so(self):
+        r = lambda t: f"<w:r><w:t>{t}</w:t></w:r>"
+        styles_xml = (
+            '<w:style w:type="paragraph" w:styleId="BaseClause"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr></w:style>'
+            '<w:style w:type="paragraph" w:styleId="ChildClause"><w:basedOn w:val="BaseClause"/></w:style>'
+        )
+        numbering_xml = (
+            '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="Điều %1."/></w:lvl></w:abstractNum>'
+            '<w:num w:numId="1"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="10"/></w:lvlOverride></w:num>'
+        )
+        body = (
+            f'<w:p><w:pPr><w:pStyle w:val="ChildClause"/></w:pPr>{r("Phạm vi")}</w:p>'
+            f'<w:p><w:pPr><w:pStyle w:val="ChildClause"/><w:rPr><w:del/></w:rPr></w:pPr><w:del><w:r><w:delText>Bỏ qua</w:delText></w:r></w:del></w:p>'
+            f'<w:p><w:pPr><w:pStyle w:val="ChildClause"/></w:pPr>{r("Hiệu lực")}</w:p>'
+            f'<w:tbl><w:tr><w:tc><w:p>{r("A")}</w:p></w:tc><w:ins><w:tc><w:p>{r("Ô mới")}</w:p></w:tc></w:ins></w:tr></w:tbl>'
+        )
+        import zipfile
+        path = self.root / "de" / "track.docx"
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("word/document.xml", f'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>')
+            z.writestr("word/styles.xml", f'<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{styles_xml}</w:styles>')
+            z.writestr("word/numbering.xml", f'<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{numbering_xml}</w:numbering>')
+        text = self.gom(path)
+        self.co(text, "Điều 10. Phạm vi", "[ĐÃ XÓA: Bỏ qua]", "Điều 11. Hiệu lực", "[THÊM: Ô mới]")
+        self.assertNotIn("Điều 12.", text)
+
+    def test_csv_unrounded_sep_va_nested_zip_va_listing_oserror(self):
+        # CSV >6KB phân tách ';' nhưng có nhiều dấu ',' trong địa chỉ -> không bị làm tròn tỉ lệ gây chọn nhầm ','
+        rows = "".join(f"NV{i};Số 1, Đường 2, Phường 3, Quận 4;{i * 100}\n" for i in range(200))
+        csv_text = self.gom(self.ghi("diachi.csv", "Ma;DiaChi;Tien\n" + rows))
+        self.co(csv_text, "dấu cách cột ';'")
+
+        # Nested zip 4 cấp phải dừng sạch theo giới hạn depth
+        import io, zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("leaf.txt", "cuối")
+        raw = buf.getvalue()
+        for lv in range(4):
+            b2 = io.BytesIO()
+            with zipfile.ZipFile(b2, "w") as z:
+                z.writestr(f"inner_{lv}.zip", raw)
+            raw = b2.getvalue()
+        zip_text = self.gom(self.ghi("nested.zip", raw))
+        self.co(zip_text, "Gói nén lồng quá sâu")
+
+        # Broken symlink trong thư mục gốc không làm sập gather
+        (self.root / "de" / "hong_link").symlink_to(self.root / "khong_ton_tai")
+        ok_text = self.gom(self.ghi("ok.txt", "van chay tot"), goc=str(self.root / "de"))
+        self.co(ok_text, "van chay tot")
+
+    def test_gather_sqlite_ro_uri_big_json_va_share_empty(self):
+        # SQLite mở read-only URI trực tiếp không cần chép (khi không có WAL)
+        mau.sqlite(self.root / "de" / "ro.db")
+        db_text = self.gom(str(self.root / "de" / "ro.db"))
+        self.co(db_text, "bảng kho: 40 dòng")
+
+        # share() không lãng phí chỗ cho chuỗi rỗng
+        script, job = self.root / "ma" / "gom2.py", self.root / "ma" / "gom2.json"
+        script.write_text(gather._GATHER)
+        r1 = self.ghi("empty1.txt", "")
+        r2 = self.ghi("empty2.txt", "")
+        r3 = self.ghi("full.txt", "A" * 2000)
+        job.write_text(json.dumps(dict(tai_lieu=[r1, r2, r3], du_lieu=[], tran=2600, goc="")))
+        done = subprocess.run([os.environ.get("PY", "python3"), script, job], capture_output=True, check=True)
+        self.assertIn("A" * 1800, done.stdout.decode())
+
+        # big JSON không báo sai "KHÔNG ĐÚNG ĐỊNH DẠNG json"
+        ns = {"job": {"goc": ""}}
+        exec(compile(gather._GATHER.split("\njob = json.load(", 1)[0], "gom", "exec"), ns)
+        ns["TMP"] = str(self.root / "gom")
+        p_json = Path(self.ghi("big_arr.json", "[\n" + '{"a": 1},\n' * 100 + '{"a": 2}\n]'))
+        real_big = ns["BIG"]
+        ns["BIG"] = 100
+        try:
+            out = ns["variants"](str(p_json))
+        finally:
+            ns["BIG"] = real_big
+        self.assertIn("Tệp JSON lớn", out[0])
+        self.assertNotIn("KHÔNG ĐÚNG ĐỊNH DẠNG", out[0])
+
+        # UTF-16 > BIG cắt ở biên 2 byte không bị vỡ ký tự tiếng Việt ở tail
+        p_u16 = Path(self.ghi("u16.txt", ("Dòng đầu tiếng Việt\n" * 40 + "Dòng cuối ĐẶC BIỆT\n").encode("utf-16-le")))
+        p_u16.write_bytes(b"\xff\xfe" + p_u16.read_bytes())
+        ns["BIG"] = 100
+        try:
+            text, note, tail, big = ns["load"](str(p_u16))
+        finally:
+            ns["BIG"] = real_big
+        self.assertIn("utf-16", note)
+        self.assertIn("ĐẶC BIỆT", tail)
+        self.assertNotIn("\ufffd", tail)
+
+        # Py3.10-safe tarfile extraction bỏ qua đường dẫn nguy hiểm ../
+        import io, tarfile
+        tbuf = io.BytesIO()
+        with tarfile.open(fileobj=tbuf, mode="w") as tf:
+            for name, data in (("safe.txt", b"an toan"), ("../evil.txt", b"xau")):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        tp = self.ghi("arc.tar", tbuf.getvalue())
+        t_out = ns["unpack"](tp, "tar")
+        self.assertIn("safe.txt", t_out)
+        self.assertNotIn("evil.txt", t_out)
+
+    def test_xlsx_cached_formulas_va_filter_desc_khong_can_openpyxl(self):
+        import types, zipfile
+        ns = {"job": {"goc": ""}}
+        exec(compile(gather._GATHER.split("\njob = json.load(", 1)[0], "gom", "exec"), ns)
+        ns["TMP"] = str(self.root / "gom")
+        p = self.root / "de" / "formula_only.xlsx"
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>')
+            z.writestr("xl/sharedStrings.xml", '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>OK_STR</t></si></sst>')
+            z.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><f>SUM(1,2)</f><v>3</v></c><c r="B1" t="b"><f>1=1</f><v>1</v></c><c r="C1" t="s"><f>INDEX()</f><v>0</v></c></row></sheetData></worksheet>')
+        self.assertEqual(ns["_cached_formulas"](str(p)), {"S1": {"A1": "3", "B1": True, "C1": "OK_STR"}})
+        fc = types.SimpleNamespace(colId=2, filters=types.SimpleNamespace(filter=["Bac"], blank=True), customFilters=None)
+        af = types.SimpleNamespace(ref="A1:C10", filterColumn=[fc])
+        self.assertEqual(ns["_filter_desc"](af, lambda i: chr(64 + i)), ", đang lọc A1:C10 (cột C=Bac,(trống))")
+
 
 if __name__ == "__main__":
     unittest.main()

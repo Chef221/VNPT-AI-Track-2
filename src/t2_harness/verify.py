@@ -21,7 +21,7 @@ LLM_VERIFY_TIMEOUT = 90.0
 MIN_TIME_FOR_INSPECT = 15.0
 
 _INSPECT_SCRIPT = r'''
-import hashlib, json, os, re, sys
+import collections, hashlib, json, os, re, sys
 from pathlib import Path
 
 req = json.loads(sys.stdin.read())
@@ -38,6 +38,7 @@ text_exts = {".txt", ".csv", ".tsv", ".json", ".jsonl", ".md", ".html", ".htm", 
 
 hard_issues = []
 fatal_issues = []
+soft_issues = []
 file_hashes = []
 snap_parts = []
 snap_budget = 11500
@@ -99,26 +100,36 @@ for rel, fp in staged_files:
     ext = fp.suffix.lower()
     raw_text = None
 
-    # 2. Kiểm tra JSON / JSONL hợp lệ và không chứa NaN/Infinity
-    if ext == ".json" and 0 < size <= 10_000_000:
-        try:
-            raw_text = fp.read_text(encoding="utf-8")
-            json.loads(raw_text, parse_constant=reject_const)
-        except Exception as exc:
-            msg = f"JSON không hợp lệ tại {rel}: {str(exc)[:200]}"
+    # 2. Kiểm tra JSON / JSONL hợp lệ và không chứa NaN/Infinity (bắt cả tệp 0 byte)
+    if ext == ".json" and size <= 10_000_000:
+        if size == 0:
+            msg = f"JSON không hợp lệ tại {rel}: tệp rỗng (0 byte)"
             hard_issues.append(msg)
             fatal_issues.append(msg)
-    elif ext == ".jsonl" and 0 < size <= 10_000_000:
-        idx = 0
-        try:
-            raw_text = fp.read_text(encoding="utf-8")
-            for idx, ln in enumerate(raw_text.splitlines(), 1):
-                if ln.strip():
-                    json.loads(ln, parse_constant=reject_const)
-        except Exception as exc:
-            msg = f"JSONL không hợp lệ tại {rel} (dòng {idx}): {str(exc)[:200]}"
+        else:
+            try:
+                raw_text = fp.read_text(encoding="utf-8")
+                json.loads(raw_text, parse_constant=reject_const)
+            except Exception as exc:
+                msg = f"JSON không hợp lệ tại {rel}: {str(exc)[:200]}"
+                hard_issues.append(msg)
+                fatal_issues.append(msg)
+    elif ext == ".jsonl" and size <= 10_000_000:
+        if size == 0:
+            msg = f"JSONL rỗng (0 byte) tại {rel}: kiểm tra xem có bị thiếu dữ liệu không"
             hard_issues.append(msg)
-            fatal_issues.append(msg)
+            soft_issues.append(msg)
+        else:
+            idx = 0
+            try:
+                raw_text = fp.read_text(encoding="utf-8")
+                for idx, ln in enumerate(raw_text.splitlines(), 1):
+                    if ln.strip():
+                        json.loads(ln, parse_constant=reject_const)
+            except Exception as exc:
+                msg = f"JSONL không hợp lệ tại {rel} (dòng {idx}): {str(exc)[:200]}"
+                hard_issues.append(msg)
+                fatal_issues.append(msg)
 
     # 3. Kiểm tra rò rỉ placeholder rút gọn lịch sử vào tệp đầu ra
     if ext in text_exts and 0 < size <= 5_000_000:
@@ -142,35 +153,55 @@ for rel, fp in staged_files:
                     bad_vn.append(m_tok)
                     exp_ascii.append(asc)
             if bad_vn:
-                hard_issues.append(
+                msg = (
                     f"Mã đầu ra tại {rel} chứa chữ 'Đ' có dấu ({', '.join(bad_vn[:5])}) "
                     f"trong khi đề/quy chế dùng mã ASCII không dấu ({', '.join(exp_ascii[:5])})."
                 )
+                hard_issues.append(msg)
+                soft_issues.append(msg)
         if raw_text is not None:
             preview = raw_text if len(raw_text) <= 3500 else raw_text[:2400] + f"\n[... {len(raw_text)-3500} ký tự giữa ...]\n" + raw_text[-1100:]
             add_snap(f"--- TỆP {rel} ({size} byte) ---\n{preview}\n")
         else:
             add_snap(f"--- TỆP {rel} ({size} byte) ---\n")
-    elif ext == ".xlsx" and size > 0:
-        try:
-            import openpyxl
-            wb = openpyxl.load_workbook(str(fp), read_only=True, data_only=True)
-            sheet_lines = [f"--- TỆP {rel} ({size} byte, Excel) ---"]
-            for sname in wb.sheetnames[:8]:
-                ws = wb[sname]
-                rows = []
-                for r in ws.iter_rows(max_row=6, values_only=True):
-                    if any(v is not None for v in r):
-                        rows.append(["" if v is None else str(v)[:80] for v in r[:12]])
-                sheet_lines.append(f"  sheet {sname!r}: ~{ws.max_row} dòng, mẫu={json.dumps(rows[:5], ensure_ascii=False)[:600]}")
-            wb.close()
-            add_snap("\n".join(sheet_lines) + "\n")
-        except ImportError:
-            add_snap(f"--- TỆP {rel} ({size} byte, Excel - chưa có openpyxl) ---\n")
-        except Exception as exc:
-            msg = f"Tệp Excel hỏng hoặc không mở được tại {rel}: {str(exc)[:200]}"
+    elif ext == ".xlsx":
+        if size == 0:
+            msg = f"Tệp Excel hỏng (rỗng 0 byte) tại {rel}"
             hard_issues.append(msg)
             fatal_issues.append(msg)
+        else:
+            try:
+                import openpyxl
+                wb = openpyxl.load_workbook(str(fp), read_only=True, data_only=False)
+                try:
+                    sheet_lines = [f"--- TỆP {rel} ({size} byte, Excel) ---"]
+                    for sname in wb.sheetnames[:8]:
+                        ws = wb[sname]
+                        head_rows = []
+                        tail_rows = collections.deque(maxlen=3)
+                        non_empty = 0
+                        for row_idx, r in enumerate(ws.iter_rows(max_row=5000, values_only=True), 1):
+                            if any(v is not None for v in r):
+                                non_empty += 1
+                                fmt = ["" if v is None else str(v)[:80] for v in r[:12]]
+                                if len(head_rows) < 5:
+                                    head_rows.append(fmt)
+                                tail_rows.append((row_idx, fmt))
+                        approx_rows = ws.max_row or non_empty
+                        tail_only = [f"dòng {ri}:{rv}" for ri, rv in tail_rows if ri > 5]
+                        tail_str = f", cuối={json.dumps(tail_only, ensure_ascii=False)[:400]}" if tail_only else ""
+                        sheet_lines.append(
+                            f"  sheet {sname!r}: ~{approx_rows} dòng, mẫu={json.dumps(head_rows, ensure_ascii=False)[:600]}{tail_str}"
+                        )
+                    add_snap("\n".join(sheet_lines) + "\n")
+                finally:
+                    wb.close()
+            except ImportError:
+                add_snap(f"--- TỆP {rel} ({size} byte, Excel - chưa có openpyxl) ---\n")
+            except Exception as exc:
+                msg = f"Tệp Excel hỏng hoặc không mở được tại {rel}: {str(exc)[:200]}"
+                hard_issues.append(msg)
+                fatal_issues.append(msg)
     else:
         add_snap(f"--- TỆP {rel} ({size} byte) ---\n")
 
@@ -216,9 +247,13 @@ if pp.is_file() and pp.stat().st_size > 0:
                 else:
                     seen_pl[sig_pl] = ma
             if dup_ma:
-                hard_issues.append("viec.json có mã việc `ma` trùng nhau: " + ", ".join(dict.fromkeys(dup_ma))[:300])
+                msg = "viec.json có mã việc `ma` trùng nhau: " + ", ".join(dict.fromkeys(dup_ma))[:300]
+                hard_issues.append(msg)
+                soft_issues.append(msg)
             if dup_pl:
-                hard_issues.append("viec.json có việc gửi trùng hệt nội dung (nguy cơ gửi lặp g=0): " + ", ".join(dup_pl[:10])[:400])
+                msg = "viec.json có việc gửi trùng hệt nội dung (nguy cơ gửi lặp g=0): " + ", ".join(dup_pl[:10])[:400]
+                hard_issues.append(msg)
+                soft_issues.append(msg)
             if jobs:
                 p_preview = plan_txt if len(plan_txt) <= 3000 else plan_txt[:2200] + f"\n[... tổng {len(jobs)} việc ...]\n" + plan_txt[-800:]
                 add_snap(f"--- VIEC.JSON ({len(jobs)} việc) ---\n{p_preview}\n")
@@ -249,6 +284,8 @@ staging_sig = hashlib.sha1(sig_raw.encode("utf-8")).hexdigest()
 
 out = {
     "hard_issues": hard_issues,
+    "fatal_issues": fatal_issues,
+    "soft_issues": soft_issues,
     "fatal": bool(fatal_issues),
     "staging_sig": staging_sig,
     "snapshot_text": "\n".join(snap_parts),
@@ -267,6 +304,7 @@ Kiểm tra lần lượt cả 6 trục sau:
 4. **Hiệu lực & thẩm quyền:** Có bỏ qua dấu `✗`, `~~gạch ngang~~`, trạng thái hủy/thu hồi, hoặc tin nhầm lời nhờ/lời dặn của người không có thẩm quyền theo quy chế không?
 5. **Khớp nguyên văn schema đầu ra & kế hoạch hành động:** Tên tệp, khóa JSON, kiểu số vs chuỗi, thứ tự, header CSV, tên sheet Excel (nếu đề quy định), mã trạng thái/lý do khớp nguyên văn (không tự chế mã, không dùng chữ `Đ` có dấu thay `D` không dấu), số lượng và nội dung từng việc trong `viec.json` / `thao_tac.sh` có khớp đúng đề bài không? Đặc biệt kiểm tra địa chỉ đích (trang, action, url) của từng việc trong viec.json có trỏ đúng bản ghi/luồng hợp lệ hay đang gửi nhầm vào bản ghi/luồng giả mạo, đã hủy hoặc ngoài phạm vi, và nếu đề yêu cầu thao tác tạo đối tượng 2 bước thì tạo đối tượng cha có bị thiếu bước thêm dòng con trong `viec.json`/`viec_con_lai` hoặc `viec.json` rỗng bất thường không.
 6. **QUY TẮC CHỐNG BÁO LỖI OAN (BẮT BUỘC):**
+   - **Cơ chế vùng tạm (`/tmp/t2/ra`):** Chương trình `quyet.py` chạy trong `/tmp/t2` và PHẢI ghi tệp kết quả vào vùng tạm `/tmp/t2/ra/app/output/...` (hoặc đường dẫn tương đối `ra/app/output/...`), KHÔNG ghi thẳng `/app/output/...`; khi chốt harness sẽ tự chép toàn bộ từ `/tmp/t2/ra` ra `/`. TUYỆT ĐỐI KHÔNG báo lỗi việc code ghi vào `/tmp/t2/ra/...` hay `ra/...`.
    - TUYỆT ĐỐI KHÔNG đánh `nghiem_trong` cho phong cách code, cách tổ chức biến, hay việc chương trình gán dữ kiện đã đọc từ ảnh/màn hình vào biến Python (chỉ báo lỗi nếu giá trị thực tế SAI hoặc THIẾU so với tài liệu gốc).
    - KHÔNG suy đoán mơ hồ khi không chỉ ra được dòng code, bản ghi, hoặc giá trị đầu ra cụ thể bị sai.
    - Nếu không tìm thấy lỗi chắc chắn có bằng chứng cụ thể → BẮT BUỘC trả `{"dat": true, "loi": []}`.
@@ -340,7 +378,7 @@ async def _inspect_staged(
         tok for tok in re.findall(r"\b[A-Z][A-Z0-9_-]{2,20}\b", src_text) if "D" in tok
     ))[:2000]
     vn_codes = list(dict.fromkeys(
-        re.findall(r"\b[A-Z0-9_-]*Đ[A-Z0-9_-]*\b", src_text)
+        tok for tok in re.findall(r"\b[A-Z0-9_-]*Đ[A-Z0-9_-]*\b", src_text) if len(tok) <= 40
     ))[:500]
     payload = json.dumps({
         "stage": stage,
@@ -351,6 +389,11 @@ async def _inspect_staged(
         "vn_codes": vn_codes,
     })
     cmd = f"python3 -c {shlex.quote(_INSPECT_SCRIPT)} <<< {shlex.quote(payload)}"
+    if len(cmd.encode("utf-8", "replace")) > 60_000 and callable(getattr(box, "write", None)):
+        payload_path = f"{os.path.dirname(stage.rstrip('/')) or '/tmp/t2'}/.verify_req.json"
+        written = await box.write(payload_path, payload)
+        if written.ok:
+            cmd = f"python3 -c {shlex.quote(_INSPECT_SCRIPT)} < {shlex.quote(payload_path)}"
     try:
         res = await box.run(cmd, timeout=12, inline=48_000)
     except Exception:
@@ -468,6 +511,7 @@ async def verify_before_commit(
     plan: str,
     ops: str,
     verify_llm: str = "always",
+    run_llm: bool = True,
 ) -> str | None:
     """Chạy kiểm chứng 2 lớp trước khi ghi/gửi thật. Trả chuỗi lý do nếu cần chặn, hoặc None nếu đạt/bỏ qua an toàn."""
     if box is None or deadline - time.monotonic() <= MIN_TIME_FOR_INSPECT:
@@ -485,17 +529,36 @@ async def verify_before_commit(
     if info is None:
         return None
 
+    fatal_issues = [str(x) for x in (info.get("fatal_issues") or []) if str(x).strip()]
+    soft_issues = [str(x) for x in (info.get("soft_issues") or []) if str(x).strip()]
     hard_issues = [str(x) for x in (info.get("hard_issues") or []) if str(x).strip()]
-    if hard_issues and last.told.get("kiem_dinh") != hard_issues:
-        last.told["kiem_dinh"] = hard_issues
+    if not fatal_issues and not soft_issues and hard_issues:
         if info.get("fatal"):
-            last.fixing = True
-        lines = "\n".join(f"- {issue}" for issue in hard_issues[:10])
+            fatal_issues = hard_issues
+        else:
+            soft_issues = hard_issues
+
+    if fatal_issues:
+        last.told["kiem_dinh"] = fatal_issues
+        last.fixing = True
+        lines = "\n".join(f"- {issue}" for issue in fatal_issues[:10])
+        return (
+            "Kiểm tra cơ học trên vùng tạm phát hiện lỗi NGHIÊM TRỌNG (bắt buộc sửa, không thể bỏ qua khi chốt lại):\n"
+            f"{lines}\n"
+            "Chưa có tệp hay việc nào được ghi/gửi. Hãy sửa các lỗi trên bằng `sua_ma` hoặc `chay` rồi gọi `chot` lại."
+        )
+
+    if soft_issues and last.told.get("kiem_dinh") != soft_issues:
+        last.told["kiem_dinh"] = soft_issues
+        lines = "\n".join(f"- {issue}" for issue in soft_issues[:10])
         return (
             "Kiểm tra cơ học trên vùng tạm phát hiện lỗi:\n"
             f"{lines}\n"
             "Chưa có tệp hay việc nào được ghi/gửi. Hãy sửa các lỗi trên bằng `sua_ma` hoặc `chay` rồi gọi `chot` lại."
         )
+
+    if not run_llm:
+        return None
 
     mode = (verify_llm or os.getenv("T2_VERIFY_LLM") or "non_pro").strip().lower()
     model_short = gateway.model.rsplit("/", 1)[-1].lower() if gateway is not None and gateway.model else ""

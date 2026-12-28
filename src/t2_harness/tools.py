@@ -24,17 +24,20 @@ def make_tool(name: str, description: str, properties: dict[str, Any], required:
 
 
 def unpack_arrays(tools: list[dict[str, Any]], name: str, args: dict[str, Any]) -> None:
-    """Cả hai model đôi khi gói danh sách trong một chuỗi JSON."""
+    """Cả hai model đôi khi gói danh sách trong một chuỗi JSON, hoặc truyền chuỗi đơn cho mảng chuỗi."""
     properties = next((t["function"]["parameters"]["properties"] for t in tools if t["function"]["name"] == name), {})
     for key, spec in properties.items():
-        if spec["type"] != "array" or not isinstance(args.get(key), str):
+        if spec.get("type") != "array" or not isinstance(args.get(key), str):
             continue
+        raw = args[key]
         try:
-            value = json.loads(args[key])
+            value = json.loads(raw)
         except (ValueError, RecursionError):
-            continue
+            value = None
         if isinstance(value, list):
             args[key] = value
+        elif isinstance(spec.get("items"), dict) and spec["items"].get("type") == "string" and raw.strip():
+            args[key] = [raw]
 
 
 TOOLS = [
@@ -110,6 +113,34 @@ class Outcome:
         return parts
 
 
+_NAV_KEYS = {
+    "escape", "esc", "left", "right", "up", "down", "pageup", "pagedown", "page_up", "page_down",
+    "prior", "next", "home", "end", "alt+left", "alt+right", "tab",
+}
+_NET_CMD = re.compile(r"\b(?:curl|wget|http|fetch|nc|ncat|requests|urllib|httpx|aiohttp|socket)\b", re.I)
+
+
+def _has_real_gui_action(buoc: Any) -> bool:
+    if isinstance(buoc, str):
+        try:
+            buoc = json.loads(buoc)
+        except ValueError:
+            return False
+    if not isinstance(buoc, list):
+        return False
+    for b in buoc:
+        if not isinstance(b, dict):
+            continue
+        loai = b.get("loai")
+        if loai in ("bam", "bam_dup", "go", "go_tiep", "keo"):
+            return True
+        if loai == "phim":
+            key = re.sub(r"\s+", "", str(b.get("chu") or "")).lower()
+            if key and key not in _NAV_KEYS:
+                return True
+    return False
+
+
 async def execute(box: Box, name: str, raw_arguments: str, remaining: float, inline: int = MAX_INLINE,
                   screen: Screen | None = None, desk: Desk | None = None) -> Outcome:
     try:
@@ -118,37 +149,28 @@ async def execute(box: Box, name: str, raw_arguments: str, remaining: float, inl
         return Outcome(f"Tham số không phải JSON hợp lệ ({exc}). Lệnh chưa chạy, hãy gọi lại.", ok=False)
     if not isinstance(args, dict):
         return Outcome("Tham số phải là một object JSON. Lệnh chưa chạy.", ok=False)
+    unpack_arrays(SCREEN_TOOLS if screen is not None else TOOLS, name, args)
     if reason := forbidden_tool(name, raw_arguments):
         return Outcome(reason, ok=False)
+    if screen is not None and name in ("run", "write_file"):
+        for key in {"run": ("command",), "write_file": ("content", "then_run", "path")}[name]:
+            value = args.get(key)
+            if isinstance(value, str) and (reason := screen.blocks(value)):
+                return Outcome(reason, ok=False)
     if desk is not None:
         if reason := desk.check(name, raw_arguments):
             return Outcome(reason, ok=False)
         if outcome := await desk.execute(name, args):
             return outcome
-    if screen is not None:
-        if name == "man_hinh":
-            if desk is not None and str(args.get("ghi_lai") or "").strip():
-                desk.notes.append(str(args["ghi_lai"]).strip())
-            outcome = await screen.act(args, remaining)
-            if desk is not None and outcome.ok:
-                buoc = args.get("buoc")
-                if isinstance(buoc, str):
-                    try:
-                        buoc = json.loads(buoc)
-                    except ValueError:
-                        buoc = []
-                if isinstance(buoc, list) and any(
-                    isinstance(b, dict) and b.get("loai") in ("bam", "bam_dup", "go", "go_tiep", "phim", "keo")
-                    for b in buoc
-                ):
-                    desk.gui_acted = True
-                    if desk.reasoned:
-                        desk.gui_acted_after_tinh = True
-            return outcome
-        for key in {"run": ("command",), "write_file": ("content", "then_run", "path")}.get(name, ()):
-            value = args.get(key)
-            if isinstance(value, str) and (reason := screen.blocks(value)):
-                return Outcome(reason, ok=False)
+    if screen is not None and name == "man_hinh":
+        if desk is not None and str(args.get("ghi_lai") or "").strip():
+            desk.notes.append(str(args["ghi_lai"]).strip())
+        outcome = await screen.act(args, remaining)
+        if desk is not None and outcome.ok and screen.idle == 0 and _has_real_gui_action(args.get("buoc")):
+            desk.gui_acted = True
+            if desk.reasoned:
+                desk.gui_acted_after_tinh = True
+        return outcome
     if name == "run":
         return await _run(box, args, remaining, inline, screen)
     if name == "write_file":
@@ -168,9 +190,11 @@ async def _run(box: Box, args: dict[str, Any], remaining: float, inline: int, sc
         timeout = int(args.get("timeout") or DEFAULT_TIMEOUT)
     except (TypeError, ValueError):
         timeout = DEFAULT_TIMEOUT
-    result = await box.run(command, max(1, min(timeout, MAX_TIMEOUT, max(5, int(remaining) - 20))), inline)
+    cap = max(1, int(remaining) - 20) if remaining > 25 else max(1, int(remaining) - 2)
+    result = await box.run(command, max(1, min(timeout, MAX_TIMEOUT, cap)), inline)
     text = f"exit={result.code}\n{result.output or '(không in gì)'}"
-    if screen and (hosts := " ".join(dict.fromkeys(re.findall(r"https?://(?:[^/\s@]*@)?([\w.-]*\w)(?![\w.{$-])", command)))):  # curl -s hỏng thì im lặng
+    if (screen and _NET_CMD.search(command) and (not result.ok or not result.output.strip())
+            and (hosts := " ".join(dict.fromkeys(re.findall(r"https?://(?:[^/\s@]*@)?([\w.-]*\w)(?![\w.{$-])", command))))):  # curl -s hỏng thì im lặng
         lost = await box.run(f"for h in {hosts}; do getent ahosts $h >/dev/null 2>&1; [ $? = 2 ] && echo $h; done; true", 5)
         if lost.ok and lost.output.strip():
             text += (f"\nMáy chạy lệnh này không tới được {', '.join(lost.output.split())}. "

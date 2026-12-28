@@ -121,6 +121,54 @@ class BoxPortTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pip_calls), 1)
         self.assertIn("Không cài được", out)
 
+    async def test_vendor_core_survives_pil_failure_and_describe_pip_always_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vendor_dir = Path(tmp) / "vendor"
+            vendor_dir.mkdir()
+            calls = []
+
+            class VendorEnv(FakeEnv):
+                async def upload_dir(self, local: Path, remote: str) -> None:
+                    pass
+
+            box = box_mod.Box(VendorEnv(Path(tmp)))
+
+            async def fake_run(cmd, timeout, inline=box_mod.MAX_INLINE):
+                calls.append(cmd)
+                if "import openpyxl, requests, bs4, pypdf" in cmd:
+                    return box_mod.Result(0, "")
+                if "import PIL.Image" in cmd:
+                    return box_mod.Result(1, "ImportError: PIL ABI mismatch")
+                if "lib.hong" in cmd:
+                    self.fail("Không được cách ly vendor lib khi lõi pure-Python import thành công")
+                if "pip list" in cmd:
+                    return box_mod.Result(0, "python3\nGói Python ngoài thư viện chuẩn: python-docx lxml")
+                return box_mod.Result(0, "")
+
+            with mock.patch.dict(os.environ, {"T2_VENDOR_DIR": str(vendor_dir)}), \
+                    mock.patch.object(box, "run", side_effect=fake_run):
+                card = await box.prepare()
+            self.assertIn("openpyxl, requests, bs4, pypdf", card)
+            self.assertIn("python-docx", card)
+            self.assertIn("không dùng được PIL.Image", card)
+
+    async def test_fetch_parses_last_line_when_stderr_has_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "f.bin"
+            src.write_bytes(b"hello")
+            box = box_mod.Box(FakeEnv(Path(tmp)))
+
+            async def fake_run(cmd, timeout, inline=box_mod.MAX_INLINE):
+                return box_mod.Result(0, "bash: warning: locale\n5")
+
+            with mock.patch.object(box, "run", side_effect=fake_run):
+                data = await box.fetch(str(src), 100)
+            self.assertEqual(data, b"hello")
+
+    def test_wrapper_has_setsid_alpine_fallback(self):
+        self.assertIn('setsid -w true', box_mod._WRAPPER)
+        self.assertIn('$_RUN timeout -k 5', box_mod._WRAPPER)
+
 
 class WebPortTest(unittest.IsolatedAsyncioTestCase):
     async def test_deadline_caps_and_blocks_read_commands(self):
@@ -197,12 +245,15 @@ class DocsAndDeskPortTest(unittest.IsolatedAsyncioTestCase):
         end = src.index("\n\ndef pdf(")
         exec("import math\n" + src[start:end], ns)
         render_dpi = ns["render_dpi"]
-        # Trang quét nhỏ được lên 300 DPI, trang có chữ giữ 200 DPI
-        self.assertEqual(render_dpi("anh", 300, (300, 400)), 300)
-        self.assertEqual(render_dpi("chu+nhin", 300, (300, 400)), 200)
-        # Trang vuông lớn bị giới hạn theo diện tích <= 2600*1840
-        sq_dpi = render_dpi("anh", 300, (1000, 1000))
+        # Mặc định tiết kiệm token: anh <= 200 DPI, chu+nhin <= 160 DPI; force=True mới lên 300 DPI / 2600x1840
+        self.assertEqual(render_dpi("anh", 300, (300, 400)), 200)
+        self.assertEqual(render_dpi("chu+nhin", 300, (300, 400)), 160)
+        self.assertEqual(render_dpi("anh", 300, (300, 400), force=True), 300)
+        self.assertEqual(render_dpi("chu+nhin", 300, (300, 400), force=True), 220)
+        # Trang vuông lớn bị giới hạn theo diện tích <= 2600*1840 (khi force=True) và <= 1600*1150 (mặc định)
+        sq_dpi = render_dpi("anh", 300, (1000, 1000), force=True)
         self.assertLessEqual(sq_dpi * 1000 / 72, 2600)
+        self.assertLessEqual(render_dpi("anh", 300, (1000, 1000)) * 1000 / 72, 1600)
         self.assertEqual(docs_mod.pages_text([1, 2, 3, 5, 7, 8, 8]), "1-3,5,7-8")
         self.assertFalse(docs_mod.Reading("x", True, saved="/tmp/a.txt").seen)
         self.assertTrue(docs_mod.Reading("x", True, saved="/tmp/a.txt", done={"/a.pdf": [1]}).seen)
@@ -287,7 +338,8 @@ class GuardAndSalvagePortTest(unittest.IsolatedAsyncioTestCase):
             return "exit=0", None
 
         try:
-            with mock.patch.object(desk_mod, "gather", fake_gather), mock.patch.object(decide_mod, "_execute", fake_exec):
+            with mock.patch.object(gw.asyncio, "sleep", return_value=None), \
+                    mock.patch.object(desk_mod, "gather", fake_gather), mock.patch.object(decide_mod, "_execute", fake_exec):
                 out = await d._decide_once({"du_lieu": []})
         finally:
             await g.close()
@@ -321,7 +373,11 @@ class ScreenPortTest(unittest.IsolatedAsyncioTestCase):
         exec(src[s1:e1], ns)
         fast_step = ns["fast_step"]
         self.assertTrue(fast_step("go", "abc"))
-        self.assertTrue(fast_step("phim", "tab"))
+        self.assertTrue(fast_step("phim", "down"))
+        self.assertFalse(fast_step("phim", "tab"))
+        self.assertFalse(fast_step("phim", "space"))
+        self.assertFalse(fast_step("phim", "escape"))
+        self.assertFalse(fast_step("phim", "ctrl+w"))
         self.assertTrue(fast_step("phim", "ctrl+a"))
         self.assertTrue(fast_step("cuon_xuong", "3"))
         self.assertFalse(fast_step("bam", ""))

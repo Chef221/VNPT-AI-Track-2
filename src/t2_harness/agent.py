@@ -179,7 +179,7 @@ class T2Agent(BaseAgent):
                           "verify_llm": self.verify_llm,
                           **({"pacer_mode": self.pacer_mode} if self.pacer_mode else {})}})
             desk = Desk(box, web, gateway, trace, instruction, deadline,
-                        model=self.decide_model, level="on" if self.decide_model != "v-pro" else "low",
+                        model=self.decide_model, level="on" if self.decide_model.rsplit("/", 1)[-1] != "v-pro" else "low",
                         reader=self.reader_model,
                         decides=not screen and self.flow == "quyet",
                         reasons=bool(screen), blocks=screen and screen.blocks,
@@ -271,36 +271,50 @@ class T2Agent(BaseAgent):
             if screen and screen.idle > 1:  # đang lặp một thao tác vô ích, cho nghĩ kỹ một lượt để đổi cách
                 options["think"], screen.idle = min(5 * THINK, history.room() // 2), 0
             if screen is not None:
-                fallbacks = tuple(m for name in ("v-swift", "v-flash") if (m := gateway._find(name)) and m != gateway.model)
+                fallbacks = tuple(m for name in ("v-swift",) if (m := gateway._find(name)) and m != gateway.model)
                 if fallbacks:
                     options["fallback_models"] = fallbacks
                     options["emergency_after_429"] = 2
                     options["infra_fallbacks"] = fallbacks
+                    options["fallback_thinking"] = "off"
+                gui_temp_raw = os.getenv("T2_GUI_TEMP", "").strip()
+                if gui_temp_raw:
+                    try:
+                        options["temperature"] = float(gui_temp_raw)
+                    except ValueError:
+                        pass
             else:
                 infra_names = ("v-swift", "v-pro", "v-flash")
                 est = history.estimate()
                 infra_fbs = tuple(
                     m for name in infra_names
-                    if (name != "v-swift" or est < 48_000) and (m := gateway._find(name)) and m != gateway.model
+                    if (name not in ("v-swift", "v-pro") or est < 48_000) and (m := gateway._find(name)) and m != gateway.model
                 )
                 if infra_fbs:
                     options["infra_fallbacks"] = infra_fbs
             try:
-                try:
-                    reply = await gateway.chat(history.messages, available, max_tokens=history.room(), **options)
-                except BadRequestError as exc:
-                    reason = bad_request_reason(exc)
-                    if reason == "content":
-                        if not accepted and not has_initial_data:
-                            raise  # Không có dữ liệu bổ sung để bỏ mà vẫn giữ được yêu cầu ban đầu.
-                        _drop_rejected_turn(history, accepted, instruction)
-                        tell(SAFE_CONTINUATION)
-                    else:
-                        # Thường là vượt ngữ cảnh vì ước lượng thiếu. Rút gọn mạnh rồi thử đúng một lần.
-                        if reason != "context" or not history.squeeze():
+                content_retried = False
+                context_retries = 0
+                while True:
+                    try:
+                        reply = await gateway.chat(history.messages, available, max_tokens=history.room(), **options)
+                        break
+                    except BadRequestError as exc:
+                        reason = bad_request_reason(exc)
+                        if reason == "content":
+                            if content_retried or (not accepted and not has_initial_data):
+                                raise  # Không có dữ liệu bổ sung để bỏ mà vẫn giữ được yêu cầu ban đầu.
+                            content_retried = True
+                            _drop_rejected_turn(history, accepted, instruction)
+                            tell(SAFE_CONTINUATION)
+                        elif reason == "context":
+                            # Thường là vượt ngữ cảnh vì ước lượng thiếu. Rút gọn dần tối đa 5 lần.
+                            if context_retries >= 5 or not history.squeeze():
+                                raise
+                            context_retries += 1
+                            compacted = True
+                        else:
                             raise
-                        compacted = True
-                    reply = await gateway.chat(history.messages, available, max_tokens=history.room(), **options)
             except TimeoutError:
                 return "time_budget"
             except (APIError, RuntimeError) as exc:

@@ -18,7 +18,8 @@ MAX_INLINE, MIN_INLINE = 16_000, 4_000  # byte kết quả đưa thẳng cho mod
 # Kết quả ghi ra tệp trước, nên tiến trình nền do lệnh để lại không giữ exec chờ mãi.
 _WRAPPER = """mkdir -p {dir}; cd /app 2>/dev/null
 export PYTHONPATH="{dir}/lib${{PYTHONPATH:+:$PYTHONPATH}}"
-setsid -w timeout -k 5 {timeout} bash -c {command} > {out} 2>&1 < /dev/null; rc=$?
+_RUN=""; setsid -w true >/dev/null 2>&1 && _RUN="setsid -w"
+$_RUN timeout -k 5 {timeout} bash -c {command} > {out} 2>&1 < /dev/null; rc=$?
 size=$(stat -c %s {out}); echo "$rc $size"
 if [ "$size" -le {limit} ]; then cat {out}; else
 seen={dir}/.$(cksum < {out} | tr ' ' _); at=$({onward} && cat $seen 2>/dev/null || echo 0); [ "$at" -ge "$size" ] && at=0
@@ -61,6 +62,7 @@ class Box:
         self.env = environment
         self.count = 0
         self._dirs: set[str] = set()
+        self._vendor_pil: bool = True
 
     async def run(self, command: str, timeout: int, inline: int = MAX_INLINE) -> Result:
         if len(command.encode("utf-8", "replace")) > MAX_COMMAND_BYTES:
@@ -95,10 +97,13 @@ class Box:
                 if installed_ok or any(reason in installed.output.casefold() for reason in _INSTALL_STOP):
                     break
         describe = _DESCRIBE.replace("@OUT", OUT_DIR)
-        card = await self.run(describe if vendor else f"{describe}\n{_DESCRIBE_PIP}", 30)
+        card = await self.run(f"{describe}\n{_DESCRIBE_PIP}", 30)
         text = card.output.strip() if card.ok else "Không dò được máy làm việc."
         if vendor:
-            return f"{text}\nGói Python từ thư viện cục bộ: openpyxl, requests, bs4, pypdf"
+            extra = "Gói Python từ thư viện cục bộ: openpyxl, requests, bs4, pypdf"
+            if not self._vendor_pil:
+                extra += " (không dùng được PIL.Image từ thư viện cục bộ)"
+            return f"{text}\n{extra}"
         return text if installed_ok else f"{text}\nKhông cài được openpyxl, requests, beautifulsoup4 (có thể không có mạng)."
 
     async def _load_vendor(self) -> bool:
@@ -117,9 +122,17 @@ class Box:
             return False
         try:
             await upload(path.resolve(), remote)
-            imports = "import openpyxl, requests, bs4, pypdf, shutil\nif not shutil.which('convert'):\n    import PIL.Image"
-            probe = await self.run(f"cd {folder} && PYTHONPATH={library} python3 -BS -c {shlex.quote(imports)}", 10)
-            if probe.ok:
+            core_probe = await self.run(
+                f"cd {folder} && PYTHONPATH={library} python3 -BS -c {shlex.quote('import openpyxl, requests, bs4, pypdf')}",
+                10,
+            )
+            if core_probe.ok:
+                pil_probe = await self.run(
+                    f"cd {folder} && PYTHONPATH={library} python3 -BS -c "
+                    f"{shlex.quote('import shutil\nif not shutil.which(\"convert\"):\n    import PIL.Image')}",
+                    10,
+                )
+                self._vendor_pil = pil_probe.ok
                 return True
         except Exception:
             pass
@@ -162,8 +175,13 @@ class Box:
         info = await self.run(f"test -f {quoted} && stat -Lc %s {quoted}", 20)
         if not info.ok:
             raise ValueError(f"Không thấy tệp {path}")
-        if int(info.output.strip()) > max_bytes:
-            raise ValueError(f"Tệp {path} nặng {info.output.strip()} byte, quá mức {max_bytes} byte")
+        lines = [ln.strip() for ln in info.output.splitlines() if ln.strip()]
+        try:
+            size = int(lines[-1])
+        except (IndexError, ValueError):
+            raise ValueError(f"Không đọc được kích thước tệp {path}: {info.output.strip()[:200]}")
+        if size > max_bytes:
+            raise ValueError(f"Tệp {path} nặng {size} byte, quá mức {max_bytes} byte")
         with tempfile.TemporaryDirectory(prefix="t2_") as folder:
             local = Path(folder) / "file"
             await self.env.download_file(path, local)

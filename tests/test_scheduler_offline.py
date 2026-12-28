@@ -183,6 +183,180 @@ class PacerSchedulerTest(Base):
         self.assertNotIn("enable_thinking", json.dumps(swift_req))
         self.assertNotIn("reasoning_effort", swift_req)
 
+    async def test_daily_429_regex_marks_exhausted_without_global_block(self):
+        """429 mang thông điệp hết quota ngày đánh dấu exhausted ngay mà không khóa model khác."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        swift_name = "vnptai-hackathon-2026/v-swift"
+        daily_err = httpx.Response(429, json={"error": {"message": "Daily token quota exceeded", "code": "429"}})
+        pro = self.gateway([daily_err, ok("swift_ok")], model=pro_name)
+
+        r = await pro.chat(
+            [{"role": "user", "content": "x"}],
+            agent_mod.TOOLS,
+            deadline=self.clock.monotonic() + 300,
+            fallback_models=(swift_name,),
+            emergency_after_429=2,
+            fallback_thinking="off",
+        )
+        self.assertEqual(r.waited, 0.0)
+        self.assertTrue(pro.pacer.is_exhausted(pro_name, self.clock.time()))
+        self.assertFalse(pro.pacer.is_exhausted(swift_name, self.clock.time()))
+        self.assertEqual(pro.pacer.blocked_until, 0.0)
+        self.assertEqual(self.requests[-1][1]["model"], swift_name)
+
+    async def test_per_minute_exceeded_text_is_not_daily_exhausted(self):
+        """Thông điệp 'Rate limit exceeded per minute' không bị nhận nhầm thành hết quota ngày."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        rpm_err = httpx.Response(429, json={"error": {"message": "Rate limit exceeded per minute", "code": "429"}})
+        pro = self.gateway([rpm_err, ok("recovered")], model=pro_name)
+        r = await self._chat(pro)
+        self.assertEqual(r.retries, ["429"])
+        self.assertFalse(pro.pacer.is_exhausted(pro_name, self.clock.time()))
+
+    async def test_retry_after_gt_120_preserved_and_marks_exhausted(self):
+        """Retry-After > 120s được giữ nguyên giá trị và đánh dấu exhausted mà không chờ ngủ 60s từng phút."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        swift_name = "vnptai-hackathon-2026/v-swift"
+        ra_err = err(429, {"retry-after": "3600"})
+        pro = self.gateway([ra_err], model=pro_name)
+
+        with self.assertRaises(gw.openai.RateLimitError):
+            await self._chat(pro, seconds=300.0)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertTrue(pro.pacer.is_exhausted(pro_name, self.clock.time()))
+        self.assertFalse(pro.pacer.is_exhausted(swift_name, self.clock.time()))
+        self.assertEqual(pro.pacer.blocked_until, 0.0)
+
+    def test_distinct_clock_minutes_429_trips_exhausted_and_resets_on_success(self):
+        """3 phút đồng hồ xác nhận liên tiếp dính 429 trên cùng model -> exhausted không khóa toàn gateway; thành công thì xóa."""
+        pacer = gw.Pacer()
+        pro = "vnptai-hackathon-2026/v-pro"
+        swift = "vnptai-hackathon-2026/v-swift"
+        t0 = 1_800_000_030.0
+        pacer.block(t0, model=pro)
+        self.assertFalse(pacer.is_exhausted(pro, t0))
+        # Probe đầu phút (<4s) không tính là phút mới xác nhận
+        pacer.block(t0 + 31.0, model=pro)
+        self.assertFalse(pacer.is_exhausted(pro, t0 + 31.0))
+        pacer.block(t0 + 40.0, model=pro)  # phút thứ 2 xác nhận
+        self.assertFalse(pacer.is_exhausted(pro, t0 + 40.0))
+        pacer.block(t0 + 100.0, model=pro)  # phút thứ 3 xác nhận -> exhausted
+        self.assertTrue(pacer.is_exhausted(pro, t0 + 100.0))
+        self.assertEqual(pacer.blocked_until, 0.0)
+        self.assertEqual(pacer.blocked_for(swift), 0.0)
+        pacer.record_tokens(pro, 500, t0 + 101.0)
+        self.assertFalse(pacer.is_exhausted(pro, t0 + 101.0))
+
+    async def test_record_tokens_uses_sent_at_across_minute_boundary(self):
+        """Lời gọi gửi cuối phút M và trả xong đầu phút M+1 tính token vào phút M, không gây ngủ oan phút M+1."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        self.clock.offset += 20.0  # :50 của phút M
+        clock = self.clock
+
+        class SlowReplyGateway(gw.Gateway):
+            async def _receive(self, params, first, deadline):
+                await clock.sleep(20.0)  # trả xong ở :10 của phút M+1
+                return gw.Reply("ok", [], "stop", "id", params["model"], 48_000, 4_000, None, 20.0, 0.0)
+
+        g = SlowReplyGateway(gw.URL if hasattr(gw, "URL") else "https://gateway.invalid/v1", "k", pro_name,
+                             http_client=self.client([ok("x")]))
+        await g.chat([{"role": "user", "content": "1"}], None, deadline=self.clock.monotonic() + 300)
+        # Hiện đang ở :10 của phút M+1: token của lời gọi phút M phải được prune, chờ = 0s
+        self.assertEqual(g.pacer.wait_seconds(pro_name, self.clock.time()), 0.0)
+        await g.close()
+
+    async def test_failed_429_does_not_inflate_rpm_escalation(self):
+        """Request bị 429 từ chối bị gỡ khỏi bộ đếm RPM nên không kích hoạt khóa chung oan."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        swift_name = "vnptai-hackathon-2026/v-swift"
+        pro = self.gateway([err(429), ok("p")], model=pro_name)
+        now = self.clock.time()
+        for _ in range(gw.RPM_SOFT_LIMIT - 1):
+            pro.pacer.record_request(now)
+        # Bị 429 ở đúng lượt thứ RPM_SOFT_LIMIT -> unrecord -> không khóa toàn gateway
+        r = await self._chat(pro)
+        self.assertEqual(r.retries, ["429"])
+        self.assertEqual(pro.pacer.blocked_until, 0.0)
+        self.assertEqual(pro.pacer.blocked_for(swift_name), 0.0)
+
+    async def test_semaphore_post_acquire_rechecks_block(self):
+        """Coroutine chờ trên semaphore phải kiểm lại blocked_for sau khi acquire để không bắn vào cửa sổ đã bị 429."""
+        import asyncio as real_asyncio
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        seen_after_block = []
+        started = real_asyncio.Event()
+        release_first = real_asyncio.Event()
+
+        class RaceGateway(gw.Gateway):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self._sem = gw.Semaphore(1)
+                self.n = 0
+
+            async def _receive(self, params, first, deadline):
+                self.n += 1
+                if self.n == 1:
+                    started.set()
+                    await release_first.wait()
+                    raise gw.openai.RateLimitError(
+                        "429", response=httpx.Response(429, request=httpx.Request("POST", "https://gateway.invalid/v1")), body=None,
+                    )
+                seen_after_block.append(gw.time.time())
+                return gw.Reply("ok", [], "stop", "id", params["model"], 10, 5, None, 0.0, 0.0)
+
+        g = RaceGateway("https://gateway.invalid/v1", "k", pro_name, http_client=self.client([ok("x")]))
+        dl = self.clock.monotonic() + 300
+        t1 = real_asyncio.create_task(g.chat([{"role": "user", "content": "1"}], None, deadline=dl))
+        await started.wait()
+        t2 = real_asyncio.create_task(g.chat([{"role": "user", "content": "2"}], None, deadline=dl))
+        await real_asyncio.sleep(0)  # t2 đã qua ready() và đang đứng chờ _sem.acquire()
+        block_edge = self.clock.time() - (self.clock.time() % 60.0) + 60.0
+        release_first.set()
+        r1, r2 = await real_asyncio.gather(t1, t2)
+        self.assertEqual((r1.content, r2.content), ("ok", "ok"))
+        self.assertTrue(all(ts >= block_edge for ts in seen_after_block), seen_after_block)
+        await g.close()
+
+    async def test_infra_fallback_paces_and_cascades_on_429_and_honors_thinking(self):
+        """Infra fallback sang v-swift: (1) giữ thinking='on' dù có think budget khi fallback_thinking=None; (2) 429 tạm thì chờ, 429 daily thì nhảy tiếp sang v-flash."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        swift_name = "vnptai-hackathon-2026/v-swift"
+        flash_name = "vnptai-hackathon-2026/v-flash"
+        daily_err = httpx.Response(429, json={"error": {"message": "Daily quota exceeded", "code": "429"}})
+
+        # Case 1: v-pro 503 x5 -> v-swift (thinking=on!) gặp 1 lần 429 tạm -> chờ phút sau thành công
+        pro = self.gateway([*[err(503)] * gw.MAX_SERVER_ERRORS, err(429), ok("swift_ok")], model=pro_name)
+        r1 = await pro.chat(
+            [{"role": "user", "content": "x"}],
+            agent_mod.TOOLS,
+            deadline=self.clock.monotonic() + 300,
+            thinking="low",
+            think=8000,
+            infra_fallbacks=(swift_name, flash_name),
+        )
+        self.assertEqual(r1.content, "swift_ok")
+        self.assertEqual(self.requests[-1][1]["model"], swift_name)
+        self.assertEqual(self.requests[-1][1].get("chat_template_kwargs"), {"enable_thinking": True})
+
+        # Case 2: v-pro 503 x5 -> v-swift dính daily 429 -> nhảy tiếp sang v-flash
+        self.requests.clear()
+        gw._PACERS.clear()
+        pro2 = self.gateway([*[err(503)] * gw.MAX_SERVER_ERRORS, daily_err, ok("flash_ok")], model=pro_name)
+        r2 = await pro2.chat(
+            [{"role": "user", "content": "x"}],
+            agent_mod.TOOLS,
+            deadline=self.clock.monotonic() + 300,
+            thinking="low",
+            think=8000,
+            infra_fallbacks=(swift_name, flash_name),
+            fallback_thinking="off",
+        )
+        self.assertEqual(r2.content, "flash_ok")
+        self.assertEqual(self.requests[-1][1]["model"], flash_name)
+        self.assertEqual(self.requests[-1][1]["temperature"], 0.7)
+        self.assertNotIn("chat_template_kwargs", self.requests[-1][1])
+
 
 class DeskThreeTierRoutingTest(Base):
     def setUp(self):
@@ -261,10 +435,10 @@ class DeskThreeTierRoutingTest(Base):
         self.assertGreaterEqual(len(swift_reqs), 1)
         self.assertEqual(swift_reqs[0].get("chat_template_kwargs"), {"enable_thinking": True})
 
-        # Case B: both v-pro and v-swift fail -> v-flash succeeds with enable_thinking=True
+        # Case B: both v-pro (5x + 1 infra_fallback) and v-swift (5x) fail -> v-flash succeeds with enable_thinking=True
         self.requests.clear()
         trace_b, _ = await self.play(
-            [QUYET, *[err(503)] * (gw.MAX_SERVER_ERRORS * 2), self._run_code(), CHOT],
+            [QUYET, *[err(503)] * (gw.MAX_SERVER_ERRORS * 2 + 1), self._run_code(), CHOT],
             "/app/output/kq.txt",
             flow="quyet",
             max_steps=12,
@@ -278,23 +452,24 @@ class DeskThreeTierRoutingTest(Base):
         self.assertGreaterEqual(len(flash_quyet), 1)
         self.assertEqual(flash_quyet[0].get("chat_template_kwargs"), {"enable_thinking": True})
 
-    async def test_long_data_skips_vswift_to_vflash(self):
-        """Dữ liệu > 75,000 ký tự phải bỏ qua v-swift (64K ctx) và rơi thẳng xuống v-flash (128K ctx)."""
+    async def test_long_data_clips_for_vswift_fallback(self):
+        """Dữ liệu > 75,000 ký tự khi rơi sang tầng 2 v-swift trong Desk._ask được cắt gọn <= 75,000 ký tự."""
         async def huge_gather(*args, **kwargs):
             return "A" * 80_000
 
         with mock.patch.object(desk, "gather", huge_gather):
             trace, _ = await self.play(
-                [QUYET, *[err(503)] * gw.MAX_SERVER_ERRORS, self._run_code(), CHOT],
+                [QUYET, *[err(503)] * (gw.MAX_SERVER_ERRORS + 1), self._run_code(), CHOT],
                 "/app/output/kq.txt",
                 flow="quyet",
                 max_steps=12,
                 time_budget=500,
             )
         self.assertEqual(trace["extra"]["stopped_reason"], "finish")
-        models = [b["model"].split("/")[-1] for _, b in self.requests]
-        self.assertNotIn("v-swift", models)
-        self.assertTrue(models[-1] == "v-flash")
+        swift_reqs = [b for _, b in self.requests if b["model"].endswith("/v-swift")]
+        self.assertGreaterEqual(len(swift_reqs), 2)
+        swift_user = swift_reqs[-1]["messages"][1]["content"]
+        self.assertLess(len(swift_user), 76_000)
 
     async def test_verify_uses_max_tokens_16384(self):
         g = self.gateway([ok(json.dumps({"dat": True, "loi": []}))], model="vnptai-hackathon-2026/v-flash")

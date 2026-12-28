@@ -1045,3 +1045,137 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
             h.fit()
         self.assertLess(h.estimate(), h.context - h.max_tokens)
         self.assertEqual([h.messages[1]["content"].count(f"kết luận {i} " + "y" * 3_000) for i in range(11)], [1] * 11)
+
+    def test_mark_pillow_without_imagemagick(self):
+        """mark() chạy thuần Pillow khi container không cài ImageMagick convert."""
+        remote = {"__file__": "/tmp/man_hinh.py", "__name__": "thu"}
+        with tempfile.TemporaryDirectory() as tmp:
+            req_p = Path(tmp) / "req.json"
+            req_p.write_text('{"limit": 60}')
+            with patch.object(sys, "argv", ["man_hinh.py", str(req_p)]):
+                exec(_REMOTE.rsplit("\ntry:\n", 1)[0], remote)
+            frame = remote["Frame"](png(250, 320, 160))
+            with patch.object(remote["shutil"], "which", lambda _: None):
+                out = remote["mark"](frame, 80, 60, [375])
+            self.assertIsNotNone(out)
+            self.assertTrue(out.startswith(b"\x89PNG\r\n\x1a\n"))
+            marked = remote["Frame"](out)
+            self.assertGreater(len(marked.spots(frame)), 20)
+
+    def test_key_names_capitalized_and_fast_step(self):
+        remote = {"__file__": "/tmp/man_hinh.py", "__name__": "thu"}
+        with tempfile.TemporaryDirectory() as tmp:
+            req_p = Path(tmp) / "req.json"
+            req_p.write_text('{"limit": 60}')
+            with patch.object(sys, "argv", ["man_hinh.py", str(req_p)]):
+                exec(_REMOTE.rsplit("\ntry:\n", 1)[0], remote)
+            remote["http_mode"] = True
+            self.assertEqual(remote["key_names"]("Ctrl+a"), ["ctrl", "a"])
+            self.assertEqual(remote["key_names"]("Alt+Left"), ["alt", "Left"])
+            self.assertEqual(remote["key_names"]("Control + Shift+end"), ["ctrl", "Shift", "End"])
+            remote["http_mode"] = False
+            self.assertEqual(remote["key_names"]("Ctrl+a"), ["ctrl", "a"])
+            self.assertEqual(remote["key_names"]("Alt+Left"), ["alt", "Left"])
+            self.assertEqual(remote["key_names"]("Shift+Tab"), ["shift", "Tab"])
+            self.assertEqual(remote["key_names"]("Control + Shift+end"), ["ctrl", "shift", "End"])
+            for k in ("space", "tab", "escape", "ctrl+w"):
+                self.assertFalse(remote["fast_step"]("phim", k), k)
+            for k in ("down", "pagedown", "ctrl+c"):
+                self.assertTrue(remote["fast_step"]("phim", k), k)
+
+    async def test_invoke_stderr_noise_and_16mb_fetch(self):
+        fetched_limits = []
+
+        class NoisyBox(box.Box):
+            def __init__(self):
+                pass
+
+            async def write(self, path, content):
+                return box.Result(0, "")
+
+            async def run(self, command, timeout, inline=0):
+                if "--b64" in command:
+                    return box.Result(0, 'DeprecationWarning: pillow\n\nT2:{"ok":true,"xong":1}')
+                return box.Result(0, "truncated", saved="/tmp/big.out")
+
+            async def fetch(self, path, max_bytes):
+                fetched_limits.append(max_bytes)
+                return b'warning\n\nT2:{"ok":true,"xong":2}'
+
+        nb = NoisyBox()
+        got = await screen_mod._invoke(nb, {"buoc": []}, 10)
+        self.assertEqual(got, {"ok": True, "xong": 1})
+        big_req = {"buoc": [{"loai": "go", "x": 1, "y": 1, "chu": "a" * 9000}]}
+        got2 = await screen_mod._invoke(nb, big_req, 10)
+        self.assertEqual(got2, {"ok": True, "xong": 2})
+        self.assertEqual(fetched_limits, [16_000_000])
+
+    def test_blocks_common_word_hostname_no_false_positive(self):
+        for host in ("gui", "web", "app"):
+            scr = Screen(None, dict(kind="http", goc=f"http://{host}:8080", token="/app/.token"))
+            self.assertIsNone(scr.blocks(f"python3 -c 'import {host}; {host} = 1; print({host})'"), host)
+            self.assertIn("man_hinh", scr.blocks(f"curl http://{host}:8080/v1/screenshot"), host)
+            self.assertIn("man_hinh", scr.blocks(f"curl {host}"), host)
+            self.assertIn("man_hinh", scr.blocks(f"python3 -c \"import requests; requests.get('http://{host}:8080')\""), host)
+
+    def test_x11_go_aborts_on_scroll_and_xdotool_type_fallback(self):
+        remote = {"__file__": "/tmp/man_hinh.py", "__name__": "thu"}
+        with tempfile.TemporaryDirectory() as tmp:
+            req_p = Path(tmp) / "req.json"
+            req_p.write_text('{"limit": 60}')
+            with patch.object(sys, "argv", ["man_hinh.py", str(req_p)]):
+                exec(_REMOTE.rsplit("\ntry:\n", 1)[0], remote)
+            remote["http_mode"] = False
+            remote["sent"] = 0
+            ran = []
+            remote["run"] = lambda *cmd, data=b"", capture=False: ran.append(cmd) or b""
+            # Không có xclip -> fallback xdotool type
+            with patch.object(remote["shutil"], "which", lambda name: None if name == "xclip" else "/usr/bin/" + name):
+                remote["send"]("type", text="hello 123")
+            self.assertEqual(ran[-1], ("xdotool", "type", "--clearmodifiers", "--delay", "5", "--", "hello 123"))
+            # ctrl+End làm cuộn cả bảng tính -> quay lại ctrl+Home, không BackSpace
+            ran.clear()
+            frames = iter([remote["Frame"](png(0, 320, 160)), remote["Frame"](png(255, 320, 160)), remote["Frame"](png(0, 320, 160))])
+            remote["shot"] = lambda: next(frames)
+            note = remote["perform"]("go", (80, 80), "", remote["Frame"](png(0, 320, 160)))
+            self.assertIn("không xóa gì", note)
+            self.assertIn(("xdotool", "key", "ctrl+Home"), ran)
+            self.assertNotIn(("xdotool", "key", "BackSpace"), ran)
+
+    def test_request_plain_text_2xx_and_read_down_blank_margin(self):
+        remote = {"__file__": "/tmp/man_hinh.py", "__name__": "thu"}
+        with tempfile.TemporaryDirectory() as tmp:
+            req_p = Path(tmp) / "req.json"
+            req_p.write_text('{"limit": 60}')
+            with patch.object(sys, "argv", ["man_hinh.py", str(req_p)]):
+                exec(_REMOTE.rsplit("\ntry:\n", 1)[0], remote)
+            remote["http_mode"] = True
+            remote["origin"] = SimpleNamespace(scheme="http", hostname="127.0.0.1", port=8080)
+            remote["headers"] = {}
+
+            class FakeResp:
+                def __init__(self, body):
+                    self.status, self.will_close, self._body = 200, False, body
+
+                def read(self):
+                    return self._body
+
+            class FakeConn:
+                def __init__(self, body):
+                    self.sock = SimpleNamespace(settimeout=lambda t: None)
+                    self._body = body
+
+                def request(self, *a):
+                    pass
+
+                def getresponse(self):
+                    return FakeResp(self._body)
+
+                def close(self):
+                    pass
+
+            remote["conn"] = FakeConn(b"done")
+            self.assertIsNone(remote["request"]({"type": "click", "x": 1, "y": 1}))
+            remote["conn"] = FakeConn(b"error: bad coords")
+            with self.assertRaises(ValueError):
+                remote["request"]({"type": "click", "x": 1, "y": 1})

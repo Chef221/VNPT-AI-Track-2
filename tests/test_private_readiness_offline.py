@@ -857,6 +857,253 @@ class PrivateReadinessOfflineTest(Base):
         )
         self.assertIn("JSON không hợp lệ", obs_all)
 
+    # 14. Tích hợp liên tầng: Daily-429 circuit breaker (gateway -> docs -> desk.open -> decide)
+    async def test_unseen_14_daily_429_cross_layer_cascade_docs_desk_decide(self):
+        from t2_harness import docs as docs_mod
+        from tests.test_t2_offline import PNG as SAMPLE_PNG, httpx as _httpx
+
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        swift_name = "vnptai-hackathon-2026/v-swift"
+
+        def daily_429(model_lbl: str):
+            return _httpx.Response(429, json={"error": {"message": f"Daily quota exceeded for {model_lbl}"}})
+
+        # (A) docs.transcribe: v-pro dính daily-429 -> is_exhausted=True, KHÔNG khóa global,
+        # fallback tức thì sang v-swift (thinking="off") và chép được trang.
+        g_ocr = self.gateway([
+            daily_429("v-pro"),
+            ok(json.dumps({"trang": [{"so": 1, "noi_dung": "HD-901 OK"}]})),
+        ], model=pro_name)
+        state_ocr: dict = {}
+        res_ocr = await docs_mod.transcribe(
+            g_ocr, [(1, SAMPLE_PNG)], self.clock.monotonic() + 120,
+            state=state_ocr,
+        )
+        self.assertEqual(res_ocr, {1: "HD-901 OK"})
+        self.assertTrue(g_ocr.pacer.is_exhausted(pro_name))
+        self.assertEqual(g_ocr.pacer.blocked_until, 0.0)
+        self.assertFalse(state_ocr.get("exhausted"))
+        self.assertEqual(self.requests[-1][1]["model"], swift_name)
+        self.assertNotIn("enable_thinking", json.dumps(self.requests[-1][1]))
+
+        # (B) desk.open: khi docs.read trả Reading(exhausted=True), dừng ngay sau 1 lượt (không lặp 3x100s)
+        open_calls = 0
+
+        async def fake_find(*args, **kwargs):
+            return (["/app/scan.pdf"], [])
+
+        async def fake_read(*args, **kwargs):
+            nonlocal open_calls
+            open_calls += 1
+            return docs_mod.Reading("Hết hạn mức ngày", False, exhausted=True)
+
+        fake_box = box.Box(FakeEnv(self.root))
+        trace_open = Trace(self.root / "open_exh.json", agent={}, secret="")
+        d_open = desk.Desk(fake_box, None, g_ocr, trace_open, "Đọc /app/scan.pdf", self.clock.monotonic() + 500)
+        with patch.object(docs_mod, "find", fake_find), patch.object(docs_mod, "read", fake_read):
+            await d_open.open()
+        self.assertEqual(open_calls, 1)
+
+        # (C) decide cascade: v-pro đã is_exhausted -> _decide_once bỏ qua v-pro, đi thẳng sang v-swift (thinking=on)
+        self.requests.clear()
+        good_code = ask(
+            "chay",
+            ma_python=(
+                "from pathlib import Path\n"
+                "p = Path('ra/app/output/answer.json')\n"
+                "p.parent.mkdir(parents=True, exist_ok=True)\n"
+                "p.write_text('{\"cascade\": \"swift\"}')\n"
+            ),
+        )
+        g_dec = self.gateway([good_code, CHOT, ok('{"dat": true, "loi": []}')], model="vnptai-hackathon-2026/v-flash")
+        g_dec.pacer.block(self.clock.time(), model=pro_name, exhausted=True)
+        trace_dec = Trace(self.root / "dec_exh.json", agent={}, secret="")
+        d_dec = desk.Desk(fake_box, None, g_dec, trace_dec, "Ghi /app/output/answer.json", self.clock.monotonic() + 500, verify_llm="non_pro")
+        out_dec = await d_dec._decide_once({"du_lieu": []})
+        self.assertTrue(out_dec.finished, out_dec.text)
+        models_used = [b["model"].split("/")[-1] for _, b in self.requests]
+        self.assertNotIn("v-pro", models_used)
+        self.assertIn("v-swift", models_used)
+        swift_req = next(b for _, b in self.requests if b["model"].endswith("/v-swift"))
+        self.assertEqual(swift_req.get("chat_template_kwargs"), {"enable_thinking": True})
+        self.assertEqual(json.loads(self.out.read_text()), {"cascade": "swift"})
+
+    # 15. Tích hợp liên tầng: Stage-2 chot luôn chạy Layer 1 và lỗi fatal KHÔNG thể vượt qua bằng gọi chot lặp lại
+    async def test_unseen_15_stage2_chot_layer1_and_non_bypassable_fatal_invariant(self):
+        fake_box = box.Box(FakeEnv(self.root))
+        trace = Trace(self.root / "stage2.json", agent={}, secret="")
+        g = self.gateway([], model="vnptai-hackathon-2026/v-pro")
+        stage_dir = Path(decide.STAGE)
+        bad_out = stage_dir / "app" / "output" / "answer.json"
+        bad_out.parent.mkdir(parents=True, exist_ok=True)
+        bad_out.write_text("{broken json", encoding="utf-8")
+        # Thêm vi phạm Safety Gate ghi đè tệp ngoài /app/output
+        bad_orig = stage_dir / "app" / "orig.csv"
+        bad_orig.write_text("corrupt", encoding="utf-8")
+
+        last = decide._Run(
+            ok=True,
+            code="print(1)",
+            files=[str(bad_out), str(bad_orig)],
+            settled=decide.Verdict("Stage 1 xong", ok=True, sent=True, review=True),
+        )
+        chot_call = {"id": "c1", "name": "chot", "arguments": json.dumps({"viec_con_lai": []})}
+        # Lần 1: Stage-2 chot PHẢI bị Layer 1 chặn (dù before/settled != None)
+        msg1, v1 = await decide._execute(
+            fake_box, None, chot_call, last, "Ghi /app/output/answer.json",
+            self.clock.monotonic() + 200, self.clock.monotonic() + 200, g, trace, verify_llm="always",
+        )
+        self.assertIsNone(v1)
+        self.assertIn("NGHIÊM TRỌNG", msg1)
+        self.assertIn("orig.csv", msg1)
+        # Lần 2: Gọi chot lặp lại KHÔNG sửa -> chạm cảnh báo dang_sua (do fatal bật last.fixing=True)
+        msg2, v2 = await decide._execute(
+            fake_box, None, chot_call, last, "Ghi /app/output/answer.json",
+            self.clock.monotonic() + 200, self.clock.monotonic() + 200, g, trace, verify_llm="always",
+        )
+        self.assertIsNone(v2)
+        self.assertIn("sửa", msg2)
+        # Lần 3: Tiếp tục lặp chot sau khi bỏ qua dang_sua -> VẪN bị Layer 1 chặn cứng (fatal không bypassable)
+        msg3, v3_blk = await decide._execute(
+            fake_box, None, chot_call, last, "Ghi /app/output/answer.json",
+            self.clock.monotonic() + 200, self.clock.monotonic() + 200, g, trace, verify_llm="always",
+        )
+        self.assertIsNone(v3_blk)
+        self.assertIn("NGHIÊM TRỌNG", msg3)
+        # Không gọi v-swift Layer 2 trên Stage-2 (run_llm=not before)
+        self.assertEqual(len(self.requests), 0)
+
+        # Sửa sạch qua chay -> Stage-2 chot thành công và vẫn 0 call Layer 2
+        fix_call = {
+            "id": "c2",
+            "name": "chay",
+            "arguments": json.dumps({
+                "quy_tac": ["Xuất JSON hợp lệ vào /app/output/answer.json"],
+                "ma_python": (
+                    "from pathlib import Path\n"
+                    "p = Path('ra/app/output/answer.json')\n"
+                    "p.parent.mkdir(parents=True, exist_ok=True)\n"
+                    "p.write_text('{\"stage\": 2}')\n"
+                ),
+            }),
+        }
+        await decide._execute(
+            fake_box, None, fix_call, last, "Ghi /app/output/answer.json",
+            self.clock.monotonic() + 200, self.clock.monotonic() + 200, g, trace, verify_llm="always",
+        )
+        _, v3 = await decide._execute(
+            fake_box, None, chot_call, last, "Ghi /app/output/answer.json",
+            self.clock.monotonic() + 200, self.clock.monotonic() + 200, g, trace, verify_llm="always",
+        )
+        self.assertIsNotNone(v3)
+        self.assertTrue(v3.ok)
+        self.assertEqual(len(self.requests), 0)
+        self.assertEqual(json.loads(self.out.read_text()), {"stage": 2})
+
+    # 16. Tích hợp OCR: chặn phình 3.37x độ phân giải mặc định + kiểm chứng chữ Đ->D bằng v-flash
+    async def test_unseen_16_ocr_pixel_budget_guard_and_vflash_d_code_verification(self):
+        from t2_harness import docs as docs_mod
+
+        ns: dict = {}
+        src = docs_mod._REMOTE
+        exec("import math\n" + src[src.index("def render_dpi("):src.index("\n\ndef pdf(")], ns)
+        render_dpi = ns["render_dpi"]
+        dpi_anh = render_dpi("anh", 300, (595.0, 842.0), False)
+        dpi_mix = render_dpi("chu+nhin", 300, (595.0, 842.0), False)
+        dpi_force = render_dpi("anh", 300, (595.0, 842.0), True)
+        self.assertLessEqual(dpi_anh, 200)
+        self.assertLessEqual(dpi_mix, 160)
+        self.assertGreater(dpi_force, dpi_anh)
+        # Kiểm diện tích điểm ảnh mặc định <= 1600*1150 (tránh phình 3.37x như v13)
+        self.assertLessEqual((595.0 * dpi_anh / 72.0) * (842.0 * dpi_anh / 72.0), 1600 * 1150 * 1.05)
+
+        # Kiểm chứng Đ->D bằng v-flash: sửa đúng HĐLĐ-001 -> HDLD-001, từ chối rewrite bịa không phải Đ->D
+        from tests.test_t2_offline import PNG as SAMPLE_PNG
+        g = self.gateway([
+            ok(json.dumps({"trang": [{"so": 1, "noi_dung": "Mã HĐLĐ-001 và HĐTT-02"}]})),
+            ok(json.dumps({"trang": [{"so": 1, "sua": [
+                {"cu": "HĐLĐ-001", "moi": "HDLD-001"},
+                {"cu": "HĐTT-02", "moi": "BOGUS-99"},
+            ]}]})),
+        ], model="vnptai-hackathon-2026/v-pro")
+        out = await docs_mod.transcribe(g, [(1, SAMPLE_PNG)], self.clock.monotonic() + 60)
+        self.assertIn("HDLD-001", out[1])
+        self.assertNotIn("HĐLĐ-001", out[1])
+        self.assertIn("HĐTT-02", out[1])  # rewrite bịa BOGUS-99 bị chặn
+        self.assertNotIn("BOGUS-99", out[1])
+        self.assertEqual([b["model"].split("/")[-1] for _, b in self.requests], ["v-pro", "v-flash"])
+
+    # 17. Tích hợp GUI: cắt gọn lịch sử sau tinh (giữ KẾT LUẬN) + vòng lặp multimodal squeeze() trên BadRequestError(context)
+    async def test_unseen_17_post_tinh_gui_compaction_and_multimodal_squeeze_loop(self):
+        from t2_harness.history import History
+
+        # (A) Post-tinh compaction trong History._fold()
+        h = History("vnptai-hackathon-2026/v-pro", 4096, tools.SCREEN_TOOLS, screen=True)
+        h.add({"role": "system", "content": "sys"})
+        h.add({"role": "user", "content": [{"type": "text", "text": "Đề GUI.\nẢnh 1:"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]})
+        for i in range(4):
+            h.add({"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"m{i}", "type": "function",
+                "function": {"name": "man_hinh", "arguments": json.dumps({"ghi_lai": f"GHI_LAI_CU_{i} " + ("X" * 500), "buoc": [{"loai": "bam", "x": 100, "y": 100, "chu": ""}]})},
+            }]})
+            h.add({"role": "tool", "tool_call_id": f"m{i}", "content": [
+                {"type": "text", "text": f"1 bam ok {i}\nẢnh {i + 2}:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            ]})
+        # Gọi tinh trả về KẾT LUẬN + CHƯƠNG TRÌNH IN RA rất dài
+        h.add({"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "tinh", "arguments": "{}"}}]})
+        h.add({"role": "tool", "tool_call_id": "t1", "content": (
+            "Đồng nghiệp đã tính xong.\nKẾT LUẬN\n- Duyệt PC-01, từ chối PC-02.\n\n"
+            "CHƯƠNG TRÌNH IN RA\n" + ("LOG_DAI_THUA " * 300)
+        )})
+        # Thêm 1 lượt man_hinh sau tinh để kích hoạt _fold()
+        h.add({"role": "assistant", "content": "", "tool_calls": [{
+            "id": "m_post", "type": "function",
+            "function": {"name": "man_hinh", "arguments": json.dumps({"ghi_lai": "sau tinh", "buoc": [{"loai": "bam", "x": 200, "y": 200, "chu": ""}]})},
+        }]})
+        h.add({"role": "tool", "tool_call_id": "m_post", "content": [
+            {"type": "text", "text": "1 bam sau tinh\nẢnh 6:"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ]})
+        folded = str(h.messages[1]["content"])
+        self.assertIn("KẾT LUẬN", folded)
+        self.assertIn("Duyệt PC-01", folded)
+        self.assertNotIn("LOG_DAI_THUA", folded)
+        self.assertNotIn("GHI_LAI_CU_0", folded)
+
+        # (B) Multimodal squeeze() trong agent._loop(): 2 lần BadRequestError(context) -> cắt ảnh cũ và thành công ở lần 3
+        from tests.test_t2_offline import httpx as _httpx
+        ctx_err = _httpx.Response(400, json={"error": {"message": "maximum context length exceeded"}})
+
+        async def first_multi():
+            return Outcome(
+                "Ảnh mở đầu",
+                images=["data:image/png;base64,AA==", "data:image/png;base64,BB==", "data:image/png;base64,CC=="],
+                labels=["Ảnh 1:", "Ảnh 2:", "Ảnh 3:"],
+            )
+
+        fake_screen = SimpleNamespace(
+            count=3, shots=[], seen=0, idle=0, channel={}, keep_dir=None,
+            first=first_multi, act=AsyncMock(return_value=Outcome("ok")), blocks=lambda text: None,
+        )
+        with patch.object(agent_mod.Screen, "detect", return_value=fake_screen), patch.object(Web, "start", return_value=None):
+            trace, _ = await self.play(
+                [ctx_err, ctx_err, FINISH],
+                instruction="Xử lý trên màn hình.",
+                flow="quyet",
+                max_steps=6,
+                time_budget=300,
+            )
+        self.assertEqual(trace["extra"]["stopped_reason"], "finish")
+        # Lần gọi 1 có 3 ảnh, lần gọi 3 sau 2 vòng squeeze còn 1 ảnh cuối
+        def count_imgs(req_body):
+            return sum(
+                1 for m in req_body["messages"] if isinstance(m.get("content"), list)
+                for p in m["content"] if p.get("type") == "image_url"
+            )
+        self.assertEqual(count_imgs(self.requests[0][1]), 3)
+        self.assertEqual(count_imgs(self.requests[2][1]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

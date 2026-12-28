@@ -248,5 +248,46 @@ class BoxVendorTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("pip install" in c for c in cmds))
 
 
+class TraceMetricsTest(unittest.TestCase):
+    def test_trace_final_metrics_per_model_reasoning_and_aborted_attempts(self):
+        """final_metrics.extra ghi đủ tổng theo từng model, total_reasoning_tokens và số lượt hủy/timeout, hợp chuẩn ATIF."""
+        from harbor.models.trajectories import Trajectory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trajectory.json"
+            tr = Trace(path, agent={"name": "t2-harness", "version": "1.0.0", "model_name": PRO}, secret=KEY)
+            tr.add_reply(
+                gw.Reply(
+                    "ok1", [], "stop", "r1", PRO, 1000, 400, 0, 5.0, 1.0,
+                    retries=["APITimeoutError", "429"],
+                    usage={"prompt_tokens": 1000, "completion_tokens": 400, "completion_tokens_details": {"reasoning_tokens": 350}},
+                ),
+                "low",
+            )
+            tr.add_reply(
+                gw.Reply(
+                    "ok2", [], "stop", "r2", SWIFT, 2000, 1300, None, 8.0, 0.0,
+                    retries=[],
+                    usage={"prompt_tokens": 2000, "completion_tokens": 1300, "completion_tokens_details": {"reasoning_tokens": 1200}},
+                ),
+                "on",
+            )
+            tr.record_abort("APIConnectionError")
+            tr.save()
+
+            raw = path.read_text(encoding="utf-8")
+            Trajectory.model_validate_json(raw)
+            data = json.loads(raw)
+            extra = data["final_metrics"]["extra"]
+            self.assertEqual(extra["total_tokens"], 4700)
+            self.assertEqual(extra["total_reasoning_tokens"], 1550)
+            self.assertEqual(extra["by_model"]["v-pro"]["calls"], 1)
+            self.assertEqual(extra["by_model"]["v-pro"]["reasoning_tokens"], 350)
+            self.assertEqual(extra["by_model"]["v-pro"]["total_tokens"], 1400)
+            self.assertEqual(extra["by_model"]["v-swift"]["total_tokens"], 3300)
+            self.assertEqual(extra["aborted_attempts"], {"APITimeoutError": 1, "429": 1, "APIConnectionError": 1})
+            self.assertEqual(extra["total_aborted_attempts"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -36,12 +36,17 @@ WEB = LIB.parent / "web"
 SO = LIB.parent / "so_gui.jsonl"
 KIEM = LIB.parent / "kiem_gui.json"
 TIMEOUT = 10
+MAX_WEB_BYTES = 64 * 1024 * 1024
 BAT_DAU, HAN = time.monotonic(), {'do':40,'xem':45,'tai':45,'bo':100}  # giây dành cho mỗi lệnh đọc, harness cắt muộn hơn một chút
+_HAN_CAP = float(os.environ['T2_WEB_HAN']) if re.fullmatch(r'\d+(?:\.\d+)?', os.environ.get('T2_WEB_HAN', '')) else None
 
 
 def con_gio(ty_le=1):
     """Lệnh đọc đang chạy còn giờ không. Gọi từ chương trình của model thì không có hạn."""
-    return time.monotonic()-BAT_DAU < ty_le*HAN.get(sys.argv[1] if __name__=='__main__' and len(sys.argv)>1 else '',1e9)
+    cmd = sys.argv[1] if __name__=='__main__' and len(sys.argv)>1 else ''
+    base = HAN.get(cmd, 1e9)
+    cap = min(base, _HAN_CAP) if _HAN_CAP is not None and cmd in HAN else base
+    return time.monotonic()-BAT_DAU < ty_le*cap
 
 
 def config():
@@ -356,13 +361,20 @@ def page(h, visible=False, url=''):
                       re.search(r'\b(menu|navbar)\b',p.a.get('class','')) for p in up(n))
             nhan = clean(text(n)) or n.a.get('aria-label') or n.a.get('title') or next((x for m in walk(n) for x in (m.a.get('aria-label'),m.a.get('title')) if x),'')
             (menu if nav else links).append([nhan if n.t in ('a','area','button') else nhan[:80].replace('\n',' '),to])
+    def _table_with_cap(t_node, rs):
+        out = table(rs)
+        cap_txt = next((clean(text(c)) for c in walk(t_node) if c.t=='caption' and owner(c,'table') is t_node and clean(text(c))), '')
+        if cap_txt:
+            out['tieu_de'] = cap_txt
+        return out
+    csrf_meta = next((n.a.get('content','').strip() for n in nodes if n.t=='meta' and re.fullmatch(r'csrf[-_]?token|xsrf[-_]?token|_?csrf', n.a.get('name',''), re.I) and n.a.get('content','').strip()), '')
     result = dict(tieu_de=next((clean(text(n)) for n in nodes if n.t=='title'),''),
                   chu=clean(text(tree.r, ('table','nav','title','select','textarea','button'))),
-                  bang=[table(rs) for rs in rows.values()], form=list(forms.values()), link=links, menu=menu)
+                  bang=[_table_with_cap(tn, rs) for tn, rs in rows.items()], form=list(forms.values()), link=links, menu=menu)
     if visible:
         result['chu'] = clean(text(tree.r, ('title','select','textarea','button')))
     nhung, ma = json_nhung(nodes)
-    for k,v in (('tiep',tiep),('o_nhap',gom(o_nhap+o_ngoai)),('o_ngoai',gom(o_ngoai)),('anh',anh),('khung',khung),('cap',gom(cap)),('json_nhung',nhung),('ma',ma)):
+    for k,v in (('tiep',tiep),('o_nhap',gom(o_nhap+o_ngoai)),('o_ngoai',gom(o_ngoai)),('anh',anh),('khung',khung),('cap',gom(cap)),('json_nhung',nhung),('ma',ma),('csrf',csrf_meta)):
         if v:
             result[k if k!='ma' else 'ma_nhung'] = v
     warnings, tho = [], re.sub(r'(?is)<(script|template|noscript)\b.*?</\1\s*>|<!--.*?-->','',h)
@@ -395,9 +407,15 @@ def tep_phien():
     raw, cookie = Path(c['phien']).read_text('utf8').strip(), {}
     try:
         data = json.loads(raw)
+        if isinstance(data,dict) and 'cookies' not in data:
+            hdrs = {str(k):str(v) for k,v in data.items() if isinstance(v,(str,int)) and not isinstance(v,bool) and re.fullmatch(r'Authorization|X-[\w-]+',str(k),re.I)}
+            if hdrs:
+                dau.update(hdrs)
+                cookie = {str(k):str(v) for k,v in data.items() if str(k) not in hdrs and k and isinstance(v,(str,int)) and not isinstance(v,bool)}
+                return cookie, dau
         data = data.get('cookies',data) if isinstance(data,dict) else data
         cap = [(x.get('name'),x.get('value')) for x in data if isinstance(x,dict)] if isinstance(data,list) else list(data.items()) if isinstance(data,dict) else []
-        cookie = {str(k):str(v) for k,v in cap if k and isinstance(v,(str,int))}
+        cookie = {str(k):str(v) for k,v in cap if k and isinstance(v,(str,int)) and not isinstance(v,bool)}
     except ValueError:
         pass
     for line in [] if cookie else raw.splitlines():
@@ -440,8 +458,13 @@ def hop_cookie(doi=None):
             f.flush()
 
 
+def norm_origin(url):
+    scheme, host, port = origin(url)
+    return scheme, ('localhost' if host in ('localhost','127.0.0.1','::1') else host), port
+
+
 def ten_goc(url):
-    return '%s://%s:%s'%origin(url)
+    return '%s://%s:%s'%norm_origin(url)
 
 
 def phien_dang_nhap(url):
@@ -520,10 +543,17 @@ def giai_ma(data, khai=''):
 def decode(url, ma, headers, data, visible):
     kind, kem = headers.get_content_type(), headers.get('Content-Disposition') or ''
     if (headers.get('Content-Encoding') or '').lower() in ('gzip','x-gzip','deflate'):
-        try:
-            data = zlib.decompress(data,47)
-        except zlib.error:
-            data = zlib.decompress(data,-15)
+        for wbits in (47, -15):
+            try:
+                dec = zlib.decompressobj(wbits)
+                out = dec.decompress(data, MAX_WEB_BYTES + 1)
+                if len(out) > MAX_WEB_BYTES or dec.unconsumed_tail:
+                    raise ValueError(f'Phản hồi nén vượt quá giới hạn {MAX_WEB_BYTES // (1024 * 1024)}MB')
+                data = out + dec.flush()
+                break
+            except zlib.error:
+                if wbits == -15:
+                    raise
     result = dict(url=url, ma=ma)
     meta = re.search(br'<meta[^>]+charset\s*=\s*["\x27]?([\w.-]+)',data[:4096],re.I) if not headers.get_content_charset() else None
     doc = lambda: giai_ma(data,headers.get_content_charset() or (meta[1].decode() if meta else ''))
@@ -556,14 +586,15 @@ DUOI = {'text/csv':'.csv','application/vnd.openxmlformats-officedocument.spreads
 
 
 def request(url, method='GET', body=None, kind=None, probe=False, visible=False, dau=None):
-    allowed = {origin(u) for u in config()['goc']}
+    allowed = {norm_origin(u) for u in config()['goc']}
     thu_lai = 0
     for _ in range(14):
         scheme, host, port = origin(url)
+        cur_orig = norm_origin(url)
         headers = {'Content-Type':kind} if kind else {}
         if method!='GET':
             headers |= {'Origin':f'{scheme}://{urlsplit(url).netloc}'}|(dau or {})
-        if (scheme,host,port) in allowed:
+        if cur_orig in allowed:
             headers = phien_dang_nhap(url)|headers
         p = urlsplit(url)
         path = quote(re.sub(r'%(?![0-9A-Fa-f]{2})','%25',(p.path or '/') + ('?'+p.query if p.query else '')), safe="/?%&=+;:@,$!~*'()-._[]")
@@ -573,11 +604,11 @@ def request(url, method='GET', body=None, kind=None, probe=False, visible=False,
             conn.request(method,path,body,headers)
             with conn.getresponse() as response:
                 ma = response.status
-                if (scheme,host,port) in allowed:
+                if cur_orig in allowed:
                     nho_cookie(url,response.headers)
                 if ma in (301,302,303,307,308) and response.getheader('Location'):
                     dest = urldefrag(urljoin(url,response.getheader('Location'))).url
-                    if origin(dest) not in allowed|{origin(url)} or (probe and unsafe(dest)):
+                    if norm_origin(dest) not in allowed|{cur_orig} or (probe and unsafe(dest)):
                         raise ValueError(f'Từ chối chuyển hướng tới {dest[:200]}')
                     if ma not in (307,308):  # hai mã này giữ nguyên lệnh gửi, các mã khác thì mở trang kết quả
                         method, body, kind = 'GET', None, None
@@ -588,7 +619,10 @@ def request(url, method='GET', body=None, kind=None, probe=False, visible=False,
                     cho = response.getheader('Retry-After') or ''
                     time.sleep(min(5,float(cho)) if re.fullmatch(r'\d+(?:\.\d+)?',cho) else .5*thu_lai)
                     continue
-                return decode(url,ma,response.headers,response.read(),visible)
+                raw = response.read(MAX_WEB_BYTES + 1)
+                if len(raw) > MAX_WEB_BYTES:
+                    raise ValueError(f'Phản hồi vượt quá giới hạn {MAX_WEB_BYTES // (1024 * 1024)}MB')
+                return decode(url,ma,response.headers,raw,visible)
         except (ConnectionError,http.client.RemoteDisconnected,http.client.BadStatusLine):
             # Máy chủ nhỏ hay rớt kết nối khi bị hỏi dồn. Chỉ lệnh đọc mới được hỏi lại.
             if method!='GET' or thu_lai>=3:
@@ -810,7 +844,7 @@ def doi_tham_so(url, name, value):
     return urlunsplit((u.scheme,u.netloc,u.path,urlencode(q),''))
 
 
-def trang_sau(url, data, n=None):
+def trang_sau(url, data, n=None, zero_based=False):
     # Địa chỉ trang kế của danh sách JSON: khóa next..., số trang, hoặc offset và total.
     if not isinstance(data,dict):
         return None
@@ -836,13 +870,15 @@ def trang_sau(url, data, n=None):
     page, pages, total, offset = (so_phan_trang(data,k) for k in ('page','pages','total','offset'))
     q = dict(parse_qsl(urlsplit(url).query))
     ten = next((k for k in q if k.lower() in ('page','trang','p','pg','pageindex','pagenumber')),'trang' if any(k.lower()=='trang' for k in data) else 'page')
-    if page is not None and pages is not None and page<pages-(page==0 and ten not in q):  # số trang đếm từ 0 thì trang cuối là pages-1
-        return doi_tham_so(url,ten,page+1)
+    if page is not None and pages is not None:
+        is_zero = zero_based or (page==0 and (ten not in q or q.get(ten)=='0'))
+        if page<pages-int(is_zero):  # số trang đếm từ 0 thì trang cuối là pages-1
+            return doi_tham_so(url,ten,page+1)
     n = len(ban_ghi(data)) if n is None else n
     if offset is not None and n and (offset+n<total if total is not None else con_nua is True):
         return doi_tham_so(url,'offset' if any(k.lower()=='offset' for k in data) else 'skip',offset+n)
     for k,v in data.items():
-        if isinstance(v,dict) and NOI_PHAN_TRANG.fullmatch(k) and (to := trang_sau(url,v,n)):
+        if isinstance(v,dict) and NOI_PHAN_TRANG.fullmatch(k) and (to := trang_sau(url,v,n,zero_based)):
             return to
     # Máy chủ nói còn nữa mà không nói cách lấy: thử số trang. Trang trùng nội dung bị bỏ ở nơi gọi.
     now = page if page is not None else int(q[ten]) if q.get(ten,'').isdigit() else 1
@@ -1012,7 +1048,7 @@ def bo_json(ra, theo, lists, left, canh_bao=()):
         shape = theo if '{' in theo else theo.rstrip('/')+'/{id}'
         for x in rows:
             x = x if isinstance(x,dict) else {'id':x}
-            first = next((v for v in x.values() if isinstance(v,(str,int))),'')
+            first = next((v for v in x.values() if isinstance(v,(str,int)) and not isinstance(v,bool)),'')
             fill = lambda m: quote(str(next((x[k] for k in (m[1],'id','ma','code') if x.get(k) is not None),first)),safe='')
             wanted.append(absolute(re.sub(r'\{(\w*)\}',fill,shape)))
         wanted = list(dict.fromkeys(wanted))
@@ -1048,6 +1084,7 @@ def lay_chi_tiet(urls, canh_bao):
     co = cu|dict(zip(lay_moi,lay_ky(lay_moi)))
     pages = [co[u] for u in urls if co[u].get('loi')!=HET_GIO]
     if len(pages)<len(urls):
+        DO_DANG.parent.mkdir(parents=True,exist_ok=True)
         DO_DANG.write_text(dump({u:p for u,p in co.items() if 'loi' not in p}),'utf8')
         canh_bao.append(f'MỚI TẢI {len(pages)}/{len(urls)} trang chi tiết vì hết giờ. Gọi lại y hệt để tải tiếp phần còn lại.')
     return pages
@@ -1237,7 +1274,7 @@ def khac_han(pages):
 
 def tai_bo(ra, theo, *urls):
     """Tải các trang danh sách kèm trang tiếp theo, rồi mọi trang chi tiết có đường dẫn chứa `theo`. Ghi một tệp JSON."""
-    lists, seen, queue, details, looks, quen, ngo, dung, chan = [], set(), [absolute(u) for u in urls], {}, set(), set(), {}, {}, {}
+    lists, seen, queue, details, looks, quen, ngo, dung, chan, tu_khong = [], set(), [absolute(u) for u in urls], {}, set(), set(), {}, {}, {}, set()
     goc = {u:u for u in queue}  # trang nào thuộc danh sách nào
     while queue and len(seen)<300:
         queue = [u for u in dict.fromkeys(queue) if u not in seen]
@@ -1268,8 +1305,11 @@ def tai_bo(ra, theo, *urls):
                 looks.add(look)
             lists.append(p)
             ngo.update(dict.fromkeys(nghi))
-            if 'json' in p and (to := trang_sau(p['url'],p['json'])):
-                ke.append(to)
+            if 'json' in p:
+                if any(so_phan_trang(d,'page')==0 for d in noi_khai(p['json'])):
+                    tu_khong.add(p['goc'])
+                if to := trang_sau(p['url'],p['json'],len(ban_ghi(p['json'],p.get('khoa'))),p['goc'] in tu_khong):
+                    ke.append(to)
             for url in ke:
                 goc.setdefault(url,p['goc'])
             queue += ke
@@ -1423,6 +1463,8 @@ def xem(trang, dai=2500):
             vals = list(dict.fromkeys(r[col] for r in rows if r.get(col)))
             if 0 < len(vals) <= 12 and any(re.search(r'[^\W\d_]',v) for v in vals):
                 lines.append(col+': '+', '.join(vals))
+    if p.get('csrf'):
+        lines.append('CSRF meta token: '+p['csrf'])
     for f in p.get('form',[]):
         lines.append(f"Form {f['method'].upper()} {f['action']}")
         lines.extend(map(dump,f['truong']+f['nut']))
@@ -1458,7 +1500,11 @@ def prepare_form(job, req, errors):
         if f['method'] != 'post':
             continue
         if 'action' in job:
-            if urljoin(base,job['action']) not in {urljoin(base,f['action']),*(urljoin(base,d['formaction']) for d in buttons(f) if d.get('formaction'))}:
+            want = urldefrag(urljoin(base,job['action'])).url
+            targets = {urldefrag(urljoin(base,f['action'])).url,*(urldefrag(urljoin(base,d['formaction'])).url for d in buttons(f) if d.get('formaction'))}
+            if f['action']=='':
+                targets.add(urldefrag(urljoin(base,urlsplit(base).path or '/')).url)
+            if want not in targets:
                 continue
         elif not du(f):
             continue
@@ -1478,10 +1524,10 @@ def prepare_form(job, req, errors):
     f = candidates[0]
     for d in f['truong']:  # trang đã đổi: biểu mẫu còn lại là của đối tượng khác
         ten, cu = d['ten'] or '', values(d['gia_tri'])
-        if d['loai']!='hidden' or not any(cu) or MOT_LAN.search(ten) or ten in dong or not (
-                DINH_DANH.search(ten) or MA_SO.fullmatch(cu[0]) and not THEM_KHI_HOI.search(ten)):
+        if (d['loai']!='hidden' and not d.get('readonly')) or not any(cu) or MOT_LAN.search(ten) or ten in dong or not (
+                DINH_DANH.search(ten) or (MA_SO.fullmatch(cu[0]) or re.fullmatch(r'\d{1,12}',cu[0])) and not THEM_KHI_HOI.search(ten)):
             continue
-        if ten not in data:
+        if ten not in data or d.get('readonly'):
             req['danh'][ten] = cu
         elif cu!=values(data[ten]) and not any(e['ten']==ten and e['loai'] in ('checkbox','radio') for e in f['truong']):
             errors.append(f'{ten}: trang đang là {cu[0]}, việc này nêu {(values(data[ten]) or [""])[0]}. Biểu mẫu này là của đối tượng khác, xem lại trang. '
@@ -1493,7 +1539,9 @@ def prepare_form(job, req, errors):
         nut = [d for d in nut if goi(job['nut']) in (goi(d.get('chu')),goi(d['gia_tri']),goi(d['nhan']))]
     else:
         if nut and 'action' in job:
-            nut = [d for d in nut if toi(d)==urldefrag(urljoin(base,job['action'])).url]
+            want_act = urldefrag(urljoin(base,job['action'])).url
+            base_path = urldefrag(urljoin(base,urlsplit(base).path or '/')).url
+            nut = [d for d in nut if toi(d)==want_act or not d.get('formaction') and f['action']=='' and want_act==base_path]
         nut = [d for d in nut if d['ten'] in data and d['gia_tri'] in values(data[d['ten']])] or nut
     # Hai nút khác đích, khác trường gửi kèm là hai quyết định khác nhau: phải nói rõ bấm nút nào, không gửi thiếu.
     if buttons(f) and (not nut or len({(toi(d),d['ten'] and (d['ten'],d['gia_tri'])) for d in nut})>1):
@@ -1623,7 +1671,7 @@ def khoa_khai(job, r):
 def khoa_neu(job, r):
     """Khóa theo những gì việc nêu ra và đối tượng mà trang đang mở. Số phiên bản, giờ do trang tự điền đổi sau mỗi lần tải nên không tính."""
     return digest(dump([r['method'],r['url'],job.get('trang'),job.get('nut'),r.get('json'),{k:r['truong'].get(k) for k in sorted(job.get('truong') or {})},
-                        r['danh'],bam_tep(r),job['ma'] if job.get('lap_lai') else '']).encode())
+                        r['danh'],sorted(r.get('dau',{}).items()),bam_tep(r),job['ma'] if job.get('lap_lai') else '']).encode())
 
 
 def chi_muc(rows):
@@ -1698,7 +1746,7 @@ def encode(r, job=()):
     stable = {k:v for k,v in fields.items() if k not in r['an'] or k in r['neu']}
     p = urlsplit(r['url'])
     target = [origin(r['url']),p.path or '/',p.query]
-    key = digest(dump([r['method'],target,'json' in r,r.get('json'),stable,bam_tep(r),job['ma'] if job and job.get('lap_lai') else '']).encode())
+    key = digest(dump([r['method'],target,'json' in r,r.get('json'),stable,sorted(r.get('dau',{}).items()),bam_tep(r),job['ma'] if job and job.get('lap_lai') else '']).encode())
     if 'json' in r:
         return key,dump(r['json']).encode(),'application/json'
     if not fields and not files and 'enctype' not in r:  # API không cần thân
@@ -1817,6 +1865,18 @@ def bieu_mau_hoi(p, r):
         yield f, nut, data, bool(sent) and all(k in data and (k in r['an'] or data[k]==v) for k,v in sent.items())
 
 
+def _xau_lo(obj, gui, sau=4):
+    if not sau:
+        return []
+    if isinstance(obj,list):
+        if bad := [x for x in obj if tu_choi(x,gui)]:
+            return bad
+        return [y for x in obj if isinstance(x,(dict,list)) for y in _xau_lo(x,gui,sau-1)]
+    if isinstance(obj,dict):
+        return [y for v in obj.values() if isinstance(v,(dict,list)) for y in _xau_lo(v,gui,sau-1)]
+    return []
+
+
 def dang_ngo(p, moi, gui='', r=None):
     """Dấu hiệu ứng dụng có thể chưa nhận việc dù mã HTTP là 200. Chuỗi rỗng là không có. gui là chữ của việc vừa gửi."""
     data = p.get('json')
@@ -1826,9 +1886,8 @@ def dang_ngo(p, moi, gui='', r=None):
         if isinstance(v,str) and re.fullmatch(r'status|state|result|outcome|trang_?thai|ket_?qua',k,re.I) and TU_CHOI.search(v) and not TU_CHOI.search(gui):
             return f'{k} = {dump(v)[:150]}'
     if isinstance(data,(dict,list)):
-        for v in data.values() if isinstance(data,dict) else [data]:  # làm theo lô: có dòng được dòng không
-            if xau := [x for x in v if tu_choi(x,gui)] if isinstance(v,list) else []:
-                return dump(xau)[:300]
+        if xau := _xau_lo(data,gui):  # làm theo lô: có dòng được dòng không, kể cả lồng nhiều tầng
+            return dump(xau)[:300]
         moi = '\n'.join(chuoi(data))  # tên khóa như "error": null không phải là lỗi
     for m in TROUBLE.finditer(moi):
         if re.sub(r'(?<=\w{4})ed$','',m[0].lower()) not in gui:
@@ -2158,6 +2217,9 @@ def main(cmd,*args):
 
 if __name__=='__main__':
     try:
+        if len(sys.argv)>=3 and sys.argv[1]=='--han' and re.fullmatch(r'\d+(?:\.\d+)?',sys.argv[2]):
+            _HAN_CAP = float(sys.argv[2])
+            del sys.argv[1:3]
         output = main(*sys.argv[1:])
         if isinstance(output,int):
             sys.exit(output)
@@ -2183,8 +2245,10 @@ def find_targets(instruction):
             for p in paths for t in re.finditer(r"cookie|phiên(?! họp)|session|token|api[ _-]?key|bearer", instruction, re.I)]
     session = min((x for x in near if x[0] <= (80 if named(x[1]) else 30)), key=lambda x: (not named(x[1]), x[0]), default=(0, None))[1]
     more = {}
-    if header := re.search(r"\b(X-[\w-]*(?:Key|Token|Auth)[\w-]*|Authorization)\b|\b(Bearer)\b", instruction, re.I):
-        more["kieu"] = header[1] or "Authorization"  # tệp phiên chỉ chứa một mã thì mã đó đi trong header này
+    if header := re.search(r"\b(X-[\w-]*(?:Key|Token|Auth)[\w-]*)\b|(?:header\s+|:\s*)?\b(Authorization)\s*:|\bheader\s+(Authorization)\b|\b(Bearer)\s+(?:<|\S)", instruction, re.I):
+        more["kieu"] = header[1] or ("Authorization" if (header[2] or header[3] or header[4]) else None)  # tệp phiên chỉ chứa một mã thì mã đó đi trong header này
+        if not more["kieu"]:
+            more.pop("kieu", None)
     if given := re.search(r"\b(Authorization)\s*:\s*((?:Bearer|Basic|Token)\s+[\w.~+/=-]{6,})|\b(X-[\w-]*(?:Key|Token)[\w-]*)\s*:\s*([\w.~+/=-]{6,})", instruction, re.I):
         more["header"] = {given[1] or given[3]: given[2] or given[4]}
     return [u for u in urls if origin(u) not in screens], session, more
@@ -2271,13 +2335,14 @@ class Web:
         try:
             if hasattr(self,"error"):
                 return View(self.error,False)
-            command = shlex.join(["python3",self.script,cmd,*map(str,args)])
             limit = limit or {"bo":120}.get(cmd,60)
             if self.deadline is not None and cmd in {"do", "xem", "bo", "tai", "form", "thu", "so"}:
                 left = self.deadline - time.monotonic()
                 if left <= 0:
                     return View("Hết giờ đọc dữ liệu web.", False)
                 limit = min(limit, max(1, int(left) - 5), left)
+            han_args = ["--han", str(max(1, int(limit) - 8))] if cmd in {"do", "xem", "bo", "tai"} else []
+            command = shlex.join(["python3", self.script, *han_args, cmd, *map(str, args)])
             done = await self.box.run(command,limit,1_000_000)
             return View(done.output.strip(),done.ok)
         except Exception as exc:

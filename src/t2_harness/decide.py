@@ -6,7 +6,9 @@ trước lúc chốt chưa có gì bị ghi, và mã, ngày, số tiền gửi �
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
+import inspect
 import json
 import re
 import shlex
@@ -216,6 +218,59 @@ async def decide(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction
     return verdict
 
 
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _nearest_snippet_hint(code: str, needle: str, hits: int) -> str:
+    """Trả đoạn khớp gần nhất kèm số dòng trong quyet.py để model vá lại ngay, tránh tốn lượt `xem`."""
+    lines = code.splitlines()
+    if not lines or not needle:
+        return ""
+    if hits > 1:
+        pos, shown = 0, []
+        while len(shown) < 5 and (idx := code.find(needle, pos)) != -1:
+            ln = code.count("\n", 0, idx) + 1
+            end_ln = min(len(lines), ln + max(1, needle.count("\n")) + 1)
+            start_ln = max(1, ln - 1)
+            block = "\n".join(f"{i:>4}: {lines[i - 1]}" for i in range(start_ln, end_ln + 1))
+            shown.append(f"Vị trí dòng {ln}:\n{block}")
+            pos = idx + max(1, len(needle))
+        return ("\nCác chỗ khớp trong quyet.py (thêm 1-2 dòng ngữ cảnh để khớp duy nhất):\n" + "\n---\n".join(shown))[:1200]
+    needle_lines = [ln for ln in needle.splitlines() if ln.strip()]
+    win = max(1, min(len(needle.splitlines()), 12))
+    target = "\n".join(ln.strip() for ln in (needle_lines or [needle.strip()]))
+    if not target:
+        return ""
+    scored: list[tuple[float, int, int]] = []
+    step = 1
+    for i in range(0, len(lines), step):
+        end = min(len(lines), i + win)
+        chunk = "\n".join(ln.strip() for ln in lines[i:end] if ln.strip())
+        if not chunk:
+            continue
+        ratio = difflib.SequenceMatcher(None, target[:400], chunk[:400]).ratio()
+        if ratio >= 0.45:
+            scored.append((ratio, i, end))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    picked: list[tuple[int, int]] = []
+    for _, s, e in scored:
+        if any(not (e <= ps or s >= pe) for ps, pe in picked):
+            continue
+        picked.append((s, e))
+        if len(picked) >= 2:
+            break
+    blocks = []
+    for s, e in picked:
+        lo, hi = max(0, s - 1), min(len(lines), e + 1)
+        blocks.append("\n".join(f"{i + 1:>4}: {lines[i]}" for i in range(lo, hi)))
+    return ("\nĐoạn gần giống nhất hiện có trong quyet.py:\n" + "\n---\n".join(blocks))[:1200]
 def _draft(last: _Run) -> str:
     return f"```python\n{last.code[:20_000]}\n```\nKết quả chạy:\n{last.shown[:6000]}"
 
@@ -320,9 +375,23 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
         # Chừa chỗ để viết trọn chương trình, và không nghĩ quá khoảng một phần tư thời gian còn lại (v-pro sinh chừng 90 token mỗi giây).
         room = max(minimum, history.room())
         think = max(1_000, min(room - 6_000, int(25 * (deadline - time.monotonic()))))
+        chat_opts: dict[str, Any] = {
+            "deadline": deadline,
+            "thinking": level,
+            "max_tokens": room,
+            "tool_choice": choice,
+            "think": think,
+            "temperature": 0.2,
+        }
+        finder = getattr(gateway, "_find", None)
+        if callable(finder) and (swift := finder("v-swift")) and swift != gateway.model and history.estimate() < 48_000:
+            chat_opts["infra_fallbacks"] = (swift,)
+            if _supports_kwarg(gateway.chat, "fallback_thinking"):
+                chat_opts["fallback_thinking"] = "on"
+        elif _supports_kwarg(gateway.chat, "fallback_thinking") and level != "off":
+            chat_opts["fallback_thinking"] = "on"
         try:
-            reply = await gateway.chat(messages, tools, deadline=deadline, thinking=level, max_tokens=room, tool_choice=choice,
-                                       think=think, temperature=0.2)
+            reply = await gateway.chat(messages, tools, **chat_opts)
         except BadRequestError as exc:
             reason = bad_request_reason(exc)
             if reason == "content":
@@ -424,10 +493,11 @@ async def _verify_before_commit(
     deadline: float,
     *,
     verify_llm: str = "always",
+    run_llm: bool = True,
 ) -> str | None:
     return await verify_mod.verify_before_commit(
         box, gateway, trace, instruction, data, last, matched, deadline,
-        stage=STAGE, plan=PLAN, ops=OPS, verify_llm=verify_llm,
+        stage=STAGE, plan=PLAN, ops=OPS, verify_llm=verify_llm, run_llm=run_llm,
     )
 
 
@@ -436,7 +506,7 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
                    blocks: Callable[[str], str | None] | None = None, data: str = "", *,
                    verify_llm: str = "always") -> tuple[str, Verdict | None]:
     before = replace(last) if last.ok else None
-    last.fixing = last.fixing or call["name"] == "chay" or "ma_python" in (call["arguments"] or "")  # bản sửa chưa chạy, kết quả đang giữ vẫn là bản trước
+    last.fixing = last.fixing or call["name"] in ("chay", "sua_ma") or "ma_python" in (call["arguments"] or "")  # bản sửa chưa chạy, kết quả đang giữ vẫn là bản trước
     try:
         args = json.loads(call["arguments"] or "{}")
     except ValueError as exc:
@@ -459,6 +529,9 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
         if sends_itself(args["ma_python"]):
             return (f"Chưa chạy: chương trình không được tự gửi lên ứng dụng. Ghi từng việc vào {PLAN}, harness gửi khi chốt. "
                     "POST chỉ để tra cứu hay đăng nhập thì dùng `web.hoi(url, than={...})`."), None
+        if touches_input("write_file", json.dumps({"path": f"{WORK}/quyet.py", "content": args["ma_python"]}), cwd=WORK):
+            return (f"Chưa chạy: chương trình không được sửa hay ghi đè tệp gốc trong /app (ngoài /app/output). "
+                    f"Ghi kết quả vào dưới {STAGE}/app/output hoặc lệnh đổi trạng thái vào {OPS}."), None
         last.code = args["ma_python"]
         shown = await _try(box, web, args["ma_python"], last, before, min(90, left), until)
         last.shown = f"{last.shown}\n\nChương trình kiểm chạy sau đó:\n{shown}" if last.code != args["ma_python"] else shown
@@ -477,7 +550,8 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             hits = new_code.count(e["cu"])
             if hits != 1:
                 why_hit = "không tìm thấy đoạn `cu`" if hits == 0 else f"đoạn `cu` khớp {hits} chỗ (cần đúng 1)"
-                return f"Không vá được mục {idx}: {why_hit} trong {WORK}/quyet.py. Dùng `xem` để kiểm lại hoặc gọi `chay`.", None
+                hint = _nearest_snippet_hint(new_code, e["cu"], hits)
+                return f"Không vá được mục {idx}: {why_hit} trong {WORK}/quyet.py.{hint}\nDùng `sua_ma` lại theo đúng dòng trên hoặc gọi `chay`.", None
             new_code = new_code.replace(e["cu"], e["moi"], 1)
         if reason := forbidden_code(new_code):
             return f"Chưa chạy: {reason}", None
@@ -488,6 +562,9 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
         if sends_itself(new_code):
             return (f"Chưa chạy: chương trình không được tự gửi lên ứng dụng. Ghi từng việc vào {PLAN}, harness gửi khi chốt. "
                     "POST chỉ để tra cứu hay đăng nhập thì dùng `web.hoi(url, than={...})`."), None
+        if touches_input("write_file", json.dumps({"path": f"{WORK}/quyet.py", "content": new_code}), cwd=WORK):
+            return (f"Chưa chạy: chương trình không được sửa hay ghi đè tệp gốc trong /app (ngoài /app/output). "
+                    f"Ghi kết quả vào dưới {STAGE}/app/output hoặc lệnh đổi trạng thái vào {OPS}."), None
         last.code = new_code
         shown = await _try(box, web, new_code, last, before, min(90, left), until)
         last.shown = f"{last.shown}\n\nChương trình kiểm chạy sau đó:\n{shown}" if last.code != new_code else shown
@@ -558,10 +635,9 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             whole = not todo
             return "Đã nhận.", replace(before, text=before.text + "\n\nĐã xem lại trạng thái." + _rest(todo), ok=True, pending=[], review=False,
                                        todo=todo, complete=whole, clear=whole)
-        if not before:
-            if verify_msg := await _verify_before_commit(box, gateway, trace, instruction, data, last, [], until, verify_llm=verify_llm):
-                last.notes.append(f"[kiem_chung]\n{verify_msg[:3000]}")
-                return verify_msg, None
+        if verify_msg := await _verify_before_commit(box, gateway, trace, instruction, data, last, [], until, verify_llm=verify_llm, run_llm=not before):
+            last.notes.append(f"[kiem_chung]\n{verify_msg[:3000]}")
+            return verify_msg, None
         verdict = _join(before, await _commit(box, web, last, todo, missing, until, gateway, trace))
         return verdict.text, verdict
     return "Công cụ hoặc tham số không đúng. Dùng: chay, sua_ma, xem, doc_anh, chot, tra_lai.", None
@@ -571,19 +647,52 @@ def _rest(todo: list[str]) -> str:
     return "\nViệc còn lại:\n" + "\n".join(f"- {t}" for t in todo) if todo else ""
 
 
+_ACTION_TAIL = frozenset({"edit", "view", "detail", "details", "show", "update", "items", "lines", "sua", "xem", "chi-tiet", "dong"})
+_ID_QUERY_RE = re.compile(r"(?:^|[?&])(?:[\w-]*_?id|don|ma|code|order|item|record|ticket|doc)=([\w.-]*\d[\w.-]*)(?=&|$)", re.I)
+
+
 def _goes_on(row: dict[str, Any], plan: list[dict[str, Any]]) -> bool:
     """Các việc trong plan có làm tiếp trên đối tượng mà việc này vừa tạo không, như thêm dòng vào đơn mới."""
     if row.get("trang_thai") != "DA_GUI":
         return False
     bare = lambda url: re.sub(r"^\w+://[^/?#]*", "", str(url or ""))  # tên máy và cổng không phải là mã
-    page, sent_to = (bare(row.get(k)).split("?")[0].rstrip("/") for k in ("url", "dich"))
+    raw_page, raw_sent = bare(row.get("url")), bare(row.get("dich"))
+    page, sent_to = (u.split("?")[0].rstrip("/") for u in (raw_page, raw_sent))
     found = re.search(r"\[mở lại ([\w.-]+):", str(row.get("moi")))
-    code = found[1] if found else page.rsplit("/", 1)[-1]
-    if not re.search(r"\d", code) or not found and code in sent_to.split("/"):
+    parent = ""
+    if found:
+        code = found[1]
+    else:
+        segs = [s for s in page.split("/") if s]
+        code = ""
+        if segs and re.search(r"\d", segs[-1]):
+            code = segs[-1]
+            parent = segs[-2] if len(segs) >= 2 else ""
+        elif len(segs) >= 2 and segs[-1].lower() in _ACTION_TAIL and re.search(r"\d", segs[-2]):
+            code = segs[-2]
+            parent = segs[-3] if len(segs) >= 3 else ""
+        elif qm := _ID_QUERY_RE.search(raw_page):
+            code = qm[1]
+    if not code or not re.search(r"\d", code):
+        return False
+    if not found and (code in sent_to.split("/") or any(m[1] == code for m in _ID_QUERY_RE.finditer(raw_sent))):
         return False  # trang danh sách, hoặc đối tượng đã có từ trước khi gửi việc này
-    # Mã chỉ gồm vài chữ số thì trong nội dung gửi đi nó thường là số lượng.
-    aimed = " ".join(f"{bare(p.get('url'))} {'' if re.fullmatch(r'[0-9]{1,3}', code) else p.get('than')}" for p in plan)
-    return bool(re.search(rf"(?<![\w.-]){re.escape(code)}(?![\w-]|\.\w)", aimed))
+    esc = re.escape(code)
+    # Mã chỉ gồm 1-4 chữ số dễ trùng năm (2025), số lượng, tiền (1000) hoặc ?page=2: yêu cầu khớp đúng ngữ cảnh tài nguyên.
+    if re.fullmatch(r"[0-9]{1,4}", code):
+        for p in plan:
+            target = bare(p.get("url"))
+            tpath, _, tquery = target.partition("?")
+            if parent:
+                if re.search(rf"(?<![\w.-])/{re.escape(parent)}/{esc}(?:/|$)", tpath):
+                    return True
+            elif re.search(rf"(?<![\w.-])/{esc}(?:/|$)", tpath):
+                return True
+            if tquery and any(m[1] == code for m in _ID_QUERY_RE.finditer("?" + tquery)):
+                return True
+        return False
+    aimed = " ".join(f"{bare(p.get('url'))} {p.get('than')}" for p in plan)
+    return bool(re.search(rf"(?<![\w.-]){esc}(?![\w-]|\.\w)", aimed))
 
 
 def _sees(last: _Run, text: str) -> bool:
@@ -609,8 +718,11 @@ async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, t
     old, real = shlex.quote(f"{WORK}/truoc"), f"{shlex.quote(ROOT)}/$o"
     # Chương trình lỡ ghi thẳng vào nơi thật thì dời tệp đó về vùng tạm rồi trả lại tệp cũ, để vẫn qua bước xem rồi mới chốt.
     ran = await box.run(f"o=app/output; rm -rf {old} && mkdir -p {old}/goc && {{ mv {stage} {old}/ra; mv {plan} {old}/viec.json; mv {ops} {old}/thao_tac.sh; }} 2>/dev/null; "
-                        f"test ! -d {real} || test $(du -sm {real} | cut -f1) -gt 50 || cp -a {real}/. {old}/goc; mkdir -p {stage}/$o && touch {old}/moc && cd {work} && python3 quyet.py; rc=$?; "
-                        f"cd {real} 2>/dev/null && find . -type f -newer {old}/moc | cut -c3- | while IFS= read -r f; do t={stage}/$o/\"$f\"; mkdir -p \"${{t%/*}}\"; "
+                        f"copied_goc=0; if test -d {real} && test $(du -sm {real} | cut -f1) -le 50; then cp -a {real}/. {old}/goc && copied_goc=1; fi; "
+                        f"mkdir -p {stage}/$o && touch {old}/moc && cd {work} && python3 quyet.py; rc=$?; "
+                        f"cd {real} 2>/dev/null && find . -type f | cut -c3- | while IFS= read -r f; do "
+                        f"if [ \"$copied_goc\" = 1 ]; then test -e {old}/goc/\"$f\" && cmp -s \"$f\" {old}/goc/\"$f\" && continue; else test \"$f\" -nt {old}/moc || continue; fi; "
+                        f"t={stage}/$o/\"$f\"; mkdir -p \"${{t%/*}}\"; "
                         f"if test -e \"$t\"; then rm -f \"$f\"; else mv \"$f\" \"$t\"; fi; test ! -e {old}/goc/\"$f\" || cp -p {old}/goc/\"$f\" \"$f\"; "
                         f"echo \"(chương trình ghi thẳng $f vào /app/output, đã dời về vùng tạm)\"; done; exit $rc", timeout, 9_000)
     parts = [f"exit={ran.code}\n{ran.output or '(không in gì)'}"]
@@ -660,6 +772,8 @@ async def _try(box: Box, web: Any, code: str, last: _Run, before: _Run | None, t
             last.fixing = before.fixing or not last.ok  # chạy kiểm đạt không có nghĩa là bản sửa đã xong
             last.ok, last.files, last.jobs, last.code, last.shown = True, before.files, before.jobs, before.code, before.shown
             last.ops, last.half, last.nothing, last.plan = before.ops, before.half, before.nothing, before.plan
+            if before.code:
+                await box.write(f"{WORK}/quyet.py", before.code)  # đồng bộ quyet.py trên đĩa với last.code
             parts.append("Chương trình lỗi hoặc không sinh kết quả. Kết quả của lần chạy trước được giữ nguyên, CHƯA có gì được sửa. "
                          f"Kết quả đó đúng rồi thì gọi `chot`. Muốn đọc lại tệp đã sinh thì dùng `xem` ở {STAGE}.")
             return "\n\n".join(parts)
@@ -740,9 +854,21 @@ async def _read_replies(gateway: Gateway, trace: Trace, results: list[dict[str, 
                            f"Ứng dụng trả về: {g[0].get('moi') or '(không có chữ mới)'}"
                            + (f"\nMáy dò từ khóa nghi chỗ: {g[0]['ngo']}" if g[0].get("ngo") else "") for i, g in enumerate(batch, 1))
         try:
-            reader_gw = gateway.sibling("v-swift") if (not gateway.model.endswith("v-pro") and gateway._find("v-swift")) else gateway.sibling("v-pro")
-            reply = await reader_gw.chat([{"role": "system", "content": READ}, {"role": "user", "content": text}], None,
-                                                          deadline=min(until - 20, time.monotonic() + 60), thinking="off", max_tokens=4096, response_format=_READ_FORMAT)
+            reader_gw = gateway.sibling("v-pro")
+            read_opts: dict[str, Any] = {
+                "deadline": min(until - 20, time.monotonic() + 60),
+                "thinking": "off",
+                "max_tokens": 4096,
+                "response_format": _READ_FORMAT,
+            }
+            finder = getattr(gateway, "_find", None)
+            if callable(finder) and (swift := finder("v-swift")) and swift != reader_gw.model:
+                read_opts["fallback_models"] = (swift,)
+                read_opts["emergency_after_429"] = 2
+                read_opts["infra_fallbacks"] = (swift,)
+                if _supports_kwarg(reader_gw.chat, "fallback_thinking"):
+                    read_opts["fallback_thinking"] = "off"
+            reply = await reader_gw.chat([{"role": "system", "content": READ}, {"role": "user", "content": text}], None, **read_opts)
             trace.add_reply(reply, "off")["extra"]["phase"] = "doc_tra_loi"
             found = {int(x["nhom"]): str(x["cau_ung_dung"]) or "ứng dụng chưa nhận" for x in json.loads(reply.content)["cac_nhom"] if x["ket_luan"] == "CHUA_NHAN"}
         except (APIError, TimeoutError, RuntimeError, ValueError, KeyError, TypeError):
@@ -809,8 +935,12 @@ async def _commit(box: Box, web: Any, last: _Run, todo: list[str], missing: list
         sums, root = shlex.quote(f"{WORK}/.da_chep"), shlex.quote(ROOT)
         again = f"test -e {shlex.quote(_mark(last.ops))}.xong" if last.ops else "false"
         copied = await box.run(
-            f"touch {sums} && cd {stage} && find . -type f -exec sha1sum {{}} + > {sums}.moi && if {again}; then grep -vxFf {sums} {sums}.moi | cut -c43- | "
-            f"while IFS= read -r f; do mkdir -p {root}/\"$(dirname \"$f\")\" && cp \"$f\" {root}/\"$f\" || exit 1; done; else cp -r . {root}; fi && "
+            f"touch {sums} && cd {stage} && find . -type f -exec sha1sum {{}} + > {sums}.moi && "
+            f"find . -type d -empty -path '*/output/*' | while IFS= read -r d; do test -d {root}/\"$d\" || mkdir -p {root}/\"$d\" || exit 1; done && "
+            f"{{ if {again}; then grep -vxFf {sums} {sums}.moi || true; else cat {sums}.moi; fi; }} | "
+            f"while IFS= read -r line; do f=\"${{line#*  }}\"; [ -z \"$f\" ] && continue; "
+            f"d={root}/\"$(dirname \"$f\")\"; test -d \"$d\" || mkdir -p \"$d\" || exit 1; "
+            f"test ! -d {root}/\"$f\" && cp \"$f\" {root}/\"$f\" || exit 1; done && "
             f"cat {sums}.moi >> {sums} && find . -type f -printf '/%P\\n' | head -30", max(5, left(30)))
         parts.append(("Đã chép tệp:\n" if copied.ok else "LỖI chép tệp:\n") + copied.output)
         stopped, broken = not copied.ok, "" if copied.ok else "chép tệp bị lỗi"

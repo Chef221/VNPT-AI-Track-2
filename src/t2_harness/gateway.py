@@ -86,8 +86,34 @@ GUI_FALLBACK_WAIT = 8.0      # chuyển sang model phụ (v-swift) khi model ch�
 GUI_FALLBACK_GAIN = 3.0      # model phụ phải sớm hơn ít nhất 3s mới đáng chuyển
 
 
+EXHAUSTED_COOLDOWN = 900.0   # 15 phút: vượt hạn mức 600s của đề để ngắt vòng lặp chờ từng phút khi hết quota ngày
+DAILY_QUOTA_429 = re.compile(r"\b(?:daily|day|quota|exceeded)\b|limit[^\n]{0,40}\bday\b", re.I)
+PER_MINUTE_429 = re.compile(r"\b(?:rpm|tpm|per[ _-]?min(?:ute)?|minute)\b", re.I)
+STRONG_DAILY_429 = re.compile(r"\b(?:daily|day|quota)\b", re.I)
+MIN_DISTINCT_429_MINUTES = 3  # 1 phút gốc + 2 phút mới liên tiếp xác nhận (bỏ qua probe <4s) -> coi như hết quota ngày
+
+
 def _short_model(model: str | None) -> str:
     return model.rsplit("/", 1)[-1].lower() if model else ""
+
+
+def _is_daily_429(exc: openai.RateLimitError, retry_after: float | None) -> bool:
+    if retry_after is not None and retry_after > 120:
+        return True
+    body = exc.body
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    parts = [str(exc)]
+    if isinstance(body, dict):
+        for key in ("message", "code", "type"):
+            if body.get(key):
+                parts.append(str(body[key]))
+    text = " ".join(parts)
+    if not DAILY_QUOTA_429.search(text):
+        return False
+    if PER_MINUTE_429.search(text) and not STRONG_DAILY_429.search(text):
+        return False
+    return True
 
 
 class Pacer:
@@ -107,6 +133,8 @@ class Pacer:
         self._req_times: deque[float] = deque()
         self._model_tokens: dict[str, deque[tuple[float, int]]] = {}
         self._model_429_streak: dict[str, int] = {}
+        self._model_429_minutes: dict[str, set[int]] = {}
+        self._model_exhausted: dict[str, float] = {}
         self.rpm_soft: int | None = None
         self.tpm_soft: dict[str, int] | None = None
         env_mode = os.getenv("T2_PACER_MODE", "").strip()
@@ -137,14 +165,20 @@ class Pacer:
     def streak_429(self, model: str | None) -> int:
         return self._model_429_streak.get(_short_model(model), 0) if model else 0
 
-    def _compute_until(self, sent_at: float, retry_after: float | None, prev_short_min: int) -> tuple[float, int]:
+    def is_exhausted(self, model: str, now: float | None = None) -> bool:
+        if not model:
+            return False
+        ts = time.time() if now is None else now
+        return self._model_exhausted.get(_short_model(model), 0.0) > ts
+
+    def _compute_until(self, sent_at: float, retry_after: float | None, prev_short_min: int) -> tuple[float, int, bool]:
         minute, second = divmod(sent_at, 60)
         if retry_after is not None:
-            return time.time() + retry_after, prev_short_min
+            return time.time() + retry_after, prev_short_min, False
         if second < 4 and minute > prev_short_min:
             # Đồng hồ máy có thể nhanh hơn gateway.
-            return sent_at + 4, int(minute)
-        return sent_at - second + 60, prev_short_min
+            return sent_at + 4, int(minute), True
+        return sent_at - second + 60, prev_short_min, False
 
     def _prune_reqs(self, now: float) -> None:
         cutoff = now - (now % 60.0)
@@ -163,7 +197,8 @@ class Pacer:
     def blocked_for(self, model: str | None = None) -> float:
         if not model:
             return self.blocked_until
-        return max(self.blocked_until, self._model_blocked.get(_short_model(model), 0.0))
+        key = _short_model(model)
+        return max(self.blocked_until, self._model_blocked.get(key, 0.0), self._model_exhausted.get(key, 0.0))
 
     def wait_seconds(self, model: str | None, now: float | None = None) -> float:
         """Số giây cần chờ trước khi model này sẵn sàng (0.0 nếu gọi được ngay)."""
@@ -176,12 +211,21 @@ class Pacer:
         self._prune_reqs(ts)
         self._req_times.append(ts)
 
+    def unrecord_request(self, sent_at: float) -> None:
+        """Bỏ ghi nhận một lượt gọi vừa bị 429 từ chối để không tính oan vào ngưỡng RPM chung."""
+        for idx in range(len(self._req_times) - 1, -1, -1):
+            if self._req_times[idx] == sent_at:
+                del self._req_times[idx]
+                break
+
     def record_tokens(self, model: str | None, tokens: int, now: float | None = None) -> None:
         if not model or tokens <= 0:
             return
         ts = time.time() if now is None else now
         key = _short_model(model)
         self._model_429_streak[key] = 0
+        self._model_429_minutes.pop(key, None)
+        self._model_exhausted.pop(key, None)
         q = self._model_tokens.setdefault(key, deque())
         self._prune_tokens(key, ts)
         q.append((ts, int(tokens)))
@@ -203,27 +247,44 @@ class Pacer:
                     until = max(until, next_min)
         return until
 
-    def block(self, sent_at: float, retry_after: float | None = None, *, model: str | None = None) -> None:
+    def block(self, sent_at: float, retry_after: float | None = None, *, model: str | None = None,
+              exhausted: bool = False) -> None:
         """sent_at là lúc gửi: lời gọi gửi cuối phút trước thì phút này đã là phút mới."""
         if model is None:
             if retry_after is None and sent_at < self.blocked_until:
                 return  # gửi trước khi có mốc chờ này, bị từ chối cùng một lý do nên không đẩy mốc xa thêm
-            until, new_sm = self._compute_until(sent_at, retry_after, self.short_minute)
+            until, new_sm, _ = self._compute_until(sent_at, retry_after, self.short_minute)
             self.short_minute = new_sm
             self.blocked_until = max(self.blocked_until, until)
             return
 
         key = _short_model(model)
+        cur_block = max(self.blocked_until, self._model_blocked.get(key, 0.0), self._model_exhausted.get(key, 0.0))
+        if retry_after is None and not exhausted and sent_at < cur_block:
+            return
+
+        until, new_sm, is_short = self._compute_until(sent_at, retry_after, self._model_short_minute.get(key, -1))
+        self._model_429_streak[key] = self._model_429_streak.get(key, 0) + 1
+        mins = self._model_429_minutes.setdefault(key, set())
+        if not is_short:
+            mins.add(int(sent_at // 60))
+
+        is_daily = exhausted or (retry_after is not None and retry_after > 120) or len(mins) >= MIN_DISTINCT_429_MINUTES
+        if is_daily:
+            now = time.time()
+            cooldown = max(EXHAUSTED_COOLDOWN, retry_after or 0.0)
+            exp = max(self._model_exhausted.get(key, 0.0), now + cooldown)
+            self._model_exhausted[key] = exp
+            self._model_blocked[key] = max(self._model_blocked.get(key, 0.0), exp)
+            self._model_short_minute[key] = new_sm
+            # Hết quota ngày là hạn mức riêng từng model — tuyệt đối không leo thang khóa toàn gateway.
+            return
+
         self._recent_429 = {k: ts for k, ts in self._recent_429.items() if sent_at - ts <= MULTI_MODEL_429_WINDOW}
         other_recent = any(k != key for k in self._recent_429)
         self._recent_429[key] = sent_at
         self._prune_reqs(sent_at)
 
-        cur_block = max(self.blocked_until, self._model_blocked.get(key, 0.0))
-        if retry_after is None and sent_at < cur_block:
-            return
-        self._model_429_streak[key] = self._model_429_streak.get(key, 0) + 1
-        until, new_sm = self._compute_until(sent_at, retry_after, self._model_short_minute.get(key, -1))
         self._model_short_minute[key] = new_sm
         self._model_blocked[key] = max(self._model_blocked.get(key, 0.0), until)
         rpm_limit = self.rpm_soft if self.rpm_soft is not None else RPM_SOFT_LIMIT
@@ -282,7 +343,7 @@ def _retry_after(exc: openai.APIStatusError) -> float | None:
         value = float(raw)
     except ValueError:
         return None
-    return value if 0 < value <= 120 else None
+    return min(value, 86_400.0) if value > 0 else None
 
 
 def thinking_params(model: str, thinking: str, think: int | None = None,
@@ -335,7 +396,8 @@ class Gateway:
                    temperature: float | None = None,
                    fallback_models: tuple[str, ...] = (),
                    emergency_after_429: int = 0,
-                   infra_fallbacks: tuple[str, ...] = ()) -> Reply:
+                   infra_fallbacks: tuple[str, ...] = (),
+                   fallback_thinking: str | None = None) -> Reply:
         """Gọi một lần, tự gửi lại khi gặp 429 hoặc lỗi hạ tầng.
 
         deadline tính theo time.monotonic(). Hết giờ khi gateway vẫn lỗi thì ném đúng lỗi gốc, vì
@@ -346,7 +408,9 @@ class Gateway:
         candidates = (origin, *(m for m in fallback_models if m and m != origin))
 
         def _infra_level(target: str) -> str:
-            if think is not None:
+            if fallback_thinking is not None:
+                return fallback_thinking
+            if thinking == "off":
                 return "off"
             short = _short_model(target)
             if short == "v-pro":
@@ -362,26 +426,34 @@ class Gateway:
         active_think = think
         while True:
             remaining = deadline - time.monotonic()
+            now_ts = time.time()
             if current_model == origin:
                 min_blocked = min(self.pacer.blocked_for(c) for c in candidates)
             else:
                 min_blocked = self.pacer.blocked_for(current_model)
-            if remaining <= 1 or time.time() + remaining <= min_blocked + 2:
+            if remaining <= 1 or now_ts + remaining <= min_blocked + 2:
                 raise original_error or last or TimeoutError("hết giờ của lượt chạy")
             active_model = current_model
             if current_model == origin and len(candidates) > 1:
-                now_ts = time.time()
                 primary_wait = self.pacer.wait_seconds(origin, now_ts)
-                best_c = min(candidates[1:], key=lambda c: self.pacer.wait_seconds(c, now_ts))
+                best_c = min(candidates[1:], key=lambda c: (self.pacer.is_exhausted(c, now_ts), self.pacer.wait_seconds(c, now_ts)))
                 best_wait = self.pacer.wait_seconds(best_c, now_ts)
-                if emergency_after_429 > 0:
+                if self.pacer.is_exhausted(origin, now_ts) and not self.pacer.is_exhausted(best_c, now_ts):
+                    active_model = best_c
+                elif emergency_after_429 > 0:
                     if self.pacer.streak_429(origin) >= emergency_after_429 and primary_wait > 0 and best_wait < primary_wait:
                         active_model = best_c
                 elif primary_wait >= GUI_FALLBACK_WAIT and best_wait + GUI_FALLBACK_GAIN < primary_wait:
                     active_model = best_c
-            # Khi tràn từ v-pro (thinking="low", think=600) sang v-swift, tắt thinking để v-swift phản hồi nhanh (~1-2s).
-            if active_model != origin and current_model == origin and active_think is not None:
-                eff_thinking, eff_think = "off", None
+            # Khi tràn từ model chính sang fallback: tôn trọng fallback_thinking; nếu không nêu thì giữ tắt khi GUI có think budget.
+            if active_model != origin and current_model == origin:
+                if fallback_thinking is not None:
+                    eff_thinking = fallback_thinking
+                elif active_think is not None:
+                    eff_thinking = "off"
+                else:
+                    eff_thinking = current_thinking
+                eff_think = None if _short_model(active_model) != "v-pro" else active_think
             else:
                 eff_thinking, eff_think = current_thinking, active_think
             params = thinking_params(active_model, eff_thinking, eff_think, temperature=temperature)
@@ -400,15 +472,30 @@ class Gateway:
                     raise original_error from exc
                 raise TimeoutError("hết giờ của lượt chạy") from exc
             try:
+                # Kiểm tra lại sau khi chờ hàng đợi semaphore phòng lời gọi khác vừa khóa model.
+                if deadline - time.monotonic() <= 1 or self.pacer.blocked_for(active_model) > time.time():
+                    continue
                 started, sent_at = time.monotonic(), time.time()
                 self.pacer.record_request(sent_at)
                 reply = await self._receive(params, FIRST if stalls < 2 else 2 * FIRST, deadline)
             except openai.RateLimitError as exc:
                 last = exc
                 retries.append("429")
-                self.pacer.block(sent_at, _retry_after(exc), model=active_model)
+                self.pacer.unrecord_request(sent_at)
+                ra = _retry_after(exc)
+                daily = _is_daily_429(exc, ra)
+                self.pacer.block(sent_at, ra, model=active_model, exhausted=daily)
                 if current_model != origin:
-                    raise
+                    if self.pacer.is_exhausted(active_model):
+                        candidate = next(siblings, None)
+                        if candidate is None:
+                            raise original_error or exc
+                        current_model, current_thinking = candidate
+                        if _short_model(current_model) != "v-pro":
+                            active_think = None
+                        stalls = 0
+                    errors = server_errors = stalls = 0
+                    continue
                 errors = server_errors = stalls = 0
                 continue
             except TimeoutError as exc:
@@ -429,7 +516,7 @@ class Gateway:
                 infra = isinstance(exc, openai.APIConnectionError) or 500 <= exc.status_code < 600
             else:
                 if reply is not None:
-                    self.pacer.record_tokens(active_model, reply.prompt_tokens + reply.completion_tokens, time.time())
+                    self.pacer.record_tokens(active_model, reply.prompt_tokens + reply.completion_tokens, sent_at)
                     reply.model = reply.model or active_model
                     reply.seconds, reply.waited = round(time.monotonic() - started, 2), round(waited, 2)
                     reply.retries = retries

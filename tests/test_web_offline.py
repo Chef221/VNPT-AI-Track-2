@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from t2_harness import box, decide, docs, gather, screen, web
 
@@ -775,3 +775,43 @@ class Offline(unittest.TestCase):
             self.assertEqual(await w.ledger(),sent)
         with patch.object(box,'OUT_DIR',str(self.root)):
             asyncio.run(run())
+
+    def test_han_cap_flushes_do_dang(self):
+        """Khi --han / T2_WEB_HAN hết trước timeout ngoài, lay_chi_tiet dừng êm và lưu DO_DANG."""
+        self.w._HAN_CAP = 0.05
+        self.w.BAT_DAU = time.monotonic() - 1.0
+        self.w.sys.argv = ['web.py', 'bo']
+        self.w.__dict__['__name__'] = '__main__'
+        canh_bao = []
+        pages = self.w.lay_chi_tiet([self.url + '/ds/1', self.url + '/ds/2'], canh_bao)
+        self.assertEqual(pages, [])
+        self.assertTrue(self.w.DO_DANG.exists())
+        self.assertTrue(any('MỚI TẢI 0/2' in c for c in canh_bao))
+
+    def test_response_size_and_gzip_bomb_cap(self):
+        """Phản hồi vượt MAX_WEB_BYTES (cả thô và sau giải nén gzip) bị từ chối thay vì OOM."""
+        import gzip as _gzip
+        old_cap = self.w.MAX_WEB_BYTES
+        self.w.MAX_WEB_BYTES = 128
+        try:
+            with self.assertRaises(ValueError):
+                self.w.request(self.url + '/')  # HTML > 128 bytes
+            big_gz = _gzip.compress(b'A' * 500)
+            with self.assertRaises(ValueError):
+                self.w.decode(self.url + '/gz', 200, types.SimpleNamespace(
+                    get_content_type=lambda: 'text/plain',
+                    get=lambda k: {'Content-Encoding': 'gzip'}.get(k),
+                    get_content_charset=lambda: 'utf-8',
+                    get_filename=lambda: None,
+                ), big_gz, False)
+        finally:
+            self.w.MAX_WEB_BYTES = old_cap
+
+    def test_localhost_127_redirect_and_cookie_equivalence(self):
+        """Chuyển hướng giữa localhost và 127.0.0.1 cùng cổng được chấp nhận và giữ nguyên cookie."""
+        port = urlsplit(self.url).port
+        self.assertEqual(self.w.norm_origin(f'http://localhost:{port}/a'), self.w.norm_origin(f'http://127.0.0.1:{port}/b'))
+        self.assertEqual(self.w.ten_goc(f'http://localhost:{port}/a'), self.w.ten_goc(f'http://127.0.0.1:{port}/b'))
+        self.http.other = f'http://localhost:{port}/echo'
+        got = self.w.lay('/other')
+        self.assertEqual(got['chu'], 'session=secret789')

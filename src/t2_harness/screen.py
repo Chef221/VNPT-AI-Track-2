@@ -128,9 +128,14 @@ def request(action=None):
     if action is None:
         return body
     if body.strip().lower() not in (b"", b"ok"):
-        result = json.loads(body)
-        if not isinstance(result, dict) or result.get("error") or any(result.get(k) is False for k in ("ok", "success")):
-            raise ValueError
+        try:
+            result = json.loads(body)
+        except ValueError:
+            if re.search(rb"\b(?:error|fail(?:ed)?)\b", body, re.I):
+                raise ValueError
+        else:
+            if not isinstance(result, dict) or result.get("error") or any(result.get(k) is False for k in ("ok", "success")):
+                raise ValueError
 
 
 class Stop(Exception):
@@ -498,13 +503,33 @@ def beside(frame, x, y, near):
 def mark(frame, x, y, near):
     """Ảnh có hai vạch đỏ trên và dưới chỗ vừa bấm và số y cạnh từng dòng chữ quanh đó, ghi vào chỗ trống gần nhất để không che chữ:
     trong bảng chữ nhỏ model hay đọc lệch một hai dòng rồi bấm lại y cũ."""
-    lines, numbers = f"line {x},{y-16} {x},{y-7} line {x},{y+7} {x},{y+16}", []
+    badges = []
     for n in near:
         top = max(0, n * frame.h // 1000 - 7)
         patch = lambda left: b"".join(frame.full[r * frame.w + left:r * frame.w + left + 25] for r in range(top, min(frame.h, top + 14)))
         left = next((c for d in range(24, 300, 6) for c in (x + d, x - d - 24) if 0 <= c < frame.w - 25 and max(patch(c)) - min(patch(c)) <= 16), None)
         if left is not None:
-            numbers += ["-fill", "white", "-draw", f"rectangle {left},{top} {left+24},{top+13}", "-fill", "red", "-draw", f"text {left+2},{top+11} '{n}'"]
+            badges.append((left, top, n))
+    if Image is not None:
+        try:
+            from PIL import ImageDraw
+            with Image.open(io.BytesIO(frame.png)) as src:
+                img = src.convert("RGB")
+            draw = ImageDraw.Draw(img)
+            draw.line([(x, max(0, y - 16)), (x, max(0, y - 7))], fill=(255, 0, 0), width=3)
+            draw.line([(x, min(frame.h - 1, y + 7)), (x, min(frame.h - 1, y + 16))], fill=(255, 0, 0), width=3)
+            for left, top, n in badges:
+                draw.rectangle([(left, top), (left + 24, min(frame.h - 1, top + 13))], fill=(255, 255, 255), outline=(220, 0, 0))
+                draw.text((left + 2, top + 1), str(n), fill=(220, 0, 0))
+            out = io.BytesIO()
+            img.save(out, "PNG")
+            return out.getvalue()
+        except Exception:
+            pass
+    lines = f"line {x},{y-16} {x},{y-7} line {x},{y+7} {x},{y+16}"
+    numbers = []
+    for left, top, n in badges:
+        numbers += ["-fill", "white", "-draw", f"rectangle {left},{top} {left+24},{top+13}", "-fill", "red", "-draw", f"text {left+2},{top+11} '{n}'"]
     try:
         return run("convert", "png:-", "-stroke", "red", "-strokewidth", "3", "-draw", lines, "-stroke", "none", *numbers, "png:-",
                    data=frame.png, capture=True)
@@ -632,9 +657,9 @@ def shot():
     return Frame(out.getvalue())
 
 
-_FAST_KEYS = {"tab", "down", "up", "left", "right", "home", "end", "pagedown", "pageup", "prior", "next",
-              "space", "backspace", "delete", "escape", "insert"}
-_FAST_COMBOS = {("ctrl", key) for key in ("a", "c", "v", "x", "z", "f", "w")}
+_FAST_KEYS = {"down", "up", "left", "right", "home", "end", "pagedown", "pageup", "prior", "next",
+              "backspace", "delete", "insert"}
+_FAST_COMBOS = {("ctrl", key) for key in ("a", "c", "v", "x", "z", "f")}
 
 
 def fast_step(kind, text):
@@ -674,8 +699,10 @@ KEYS = {"enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escap
         "backspace": "BackSpace", "delete": "Delete", "left": "Left", "right": "Right", "up": "Up",
         "down": "Down", "home": "Home", "end": "End", "space": "space",
         "pageup": "PageUp", "pagedown": "PageDown", "prior": "PageUp", "next": "PageDown", "insert": "Insert",
-        "control": "ctrl", "plus": "+", "minus": "-", **{f"f{i}": f"F{i}" for i in range(1, 13)}}
-SIGNS = {"+": "plus", "-": "minus", "=": "equal", "/": "slash", ".": "period", ",": "comma", "PageDown": "Next", "PageUp": "Prior"}
+        "control": "ctrl", "ctrl": "ctrl", "alt": "alt", "super": "super", "meta": "meta",
+        "plus": "+", "minus": "-", **{f"f{i}": f"F{i}" for i in range(1, 13)}}
+SIGNS = {"+": "plus", "-": "minus", "=": "equal", "/": "slash", ".": "period", ",": "comma",
+         "PageDown": "Next", "PageUp": "Prior", "Shift": "shift", "Ctrl": "ctrl", "Alt": "alt", "Super": "super", "Meta": "meta"}
 
 
 def key_names(text):
@@ -695,8 +722,11 @@ def send(kind, *args, **fields):
     if http_mode:
         request(dict(type=kind, **fields))
     elif kind == "type":
-        run("xclip", "-selection", "clipboard", data=fields["text"].encode())
-        send("key", keys=["ctrl", "v"])
+        if shutil.which("xclip"):
+            run("xclip", "-selection", "clipboard", data=fields["text"].encode())
+            send("key", keys=["ctrl", "v"])
+        else:
+            run("xdotool", "type", "--clearmodifiers", "--delay", "5", "--", fields["text"])
     elif kind == "key":
         run("xdotool", "key", "+".join(fields["keys"]))
     else:
@@ -720,7 +750,7 @@ def bar(frame, x, y, across):
             start = c
         elif not flat and start is not None:
             edges = [(start, lines[max(0, start - 3):start]), (c, lines[c + 1:c + 4])]
-            if 7 <= c - start <= 18 and all(near and share(lambda i: max(abs(line[i] - lines[at][i]) for line in near) > 8) >= 0.9 for at, near in edges):
+            if 4 <= c - start <= 22 and all(near and share(lambda i: max(abs(line[i] - lines[at][i]) for line in near) > 5) >= 0.9 for at, near in edges):
                 found.append((start + c) // 2)
             start = None
     return [(x, y + c) if across else (x + c, y) for c in found[:3]]
@@ -868,15 +898,32 @@ def _scrollbar_geom(frame, x, y, across):
         thumb = None
         if len(merged) == 2:
             a, b = merged
-            if abs(a[2] - b[2]) > 8:
-                thumb = min((a, b), key=lambda r: r[1] - r[0])
+            if abs(a[2] - b[2]) > 5:
+                def _span(seg):
+                    pm = (seg[0] + seg[1]) // 2
+                    t = seg[2]
+                    q0 = q1 = bar_pos
+                    while q0 > 0 and abs(val(pm, q0 - 1) - t) <= 4:
+                        q0 -= 1
+                    while q1 + 1 < other_len and abs(val(pm, q1 + 1) - t) <= 4:
+                        q1 += 1
+                    return q1 - q0 + 1
+                sa, sb = _span(a), _span(b)
+                if sa != sb:
+                    thumb = a if sa < sb else b
+                else:
+                    side = bar_pos - 20 if bar_pos >= 20 else min(other_len - 1, bar_pos + 20)
+                    bg = sorted(val(p, side) for p in range(t0, t1 + 1, max(1, track_len // 12)))
+                    bg_tone = bg[len(bg) // 2] if bg else 255
+                    da, db = abs(a[2] - bg_tone), abs(b[2] - bg_tone)
+                    thumb = (a if da > db else b) if da != db else min((a, b), key=lambda r: r[1] - r[0])
         elif len(merged) == 3:
             left_r, mid_r, right_r = merged
-            if abs(left_r[2] - right_r[2]) <= 4 and abs(mid_r[2] - left_r[2]) > 8:
+            if abs(left_r[2] - right_r[2]) <= 4 and abs(mid_r[2] - left_r[2]) > 5:
                 thumb = mid_r
         if thumb is None:
             dominant = max(merged, key=lambda r: r[1] - r[0])
-            cands = [r for r in merged if r is not dominant and abs(r[2] - dominant[2]) > 8]
+            cands = [r for r in merged if r is not dominant and abs(r[2] - dominant[2]) > 5]
             if cands:
                 thumb = max(cands, key=lambda r: r[1] - r[0])
         if thumb is None:
@@ -981,13 +1028,14 @@ def scroll(kind, n, point, before):
     return now
 
 
-def glide(kind, point, before, now=None, blind=1):
+def glide(kind, point, before, now=None, blind=1, return_measured=False):
     """Cuộn gần một khung mà vẫn còn phần chung: một nấc để đo (now là khung sau nấc đó nếu đã cuộn) rồi trôi nốt.
     Trả khung mới và số nấc. Không đo được thì dùng blind nấc."""
     now = now or scroll(kind, 1, point, before)
     shift, height = slide(before, now, point[0])
     n = max(1, min(40, int(0.85 * height / abs(shift)))) if shift else blind
-    return (scroll(kind, n - 1, point, now) if n > 1 and rolled(before, now) else now), n
+    res = scroll(kind, n - 1, point, now) if n > 1 and rolled(before, now) else now
+    return (res, n, bool(shift)) if return_measured else (res, n)
 
 
 def rolled(a, b):
@@ -1019,10 +1067,18 @@ def perform(kind, point, text, frame):
             click()
         if kind == "go" and point:
             before = shot()
-            for keys in ([["ctrl", "a"]] if http_mode else [["ctrl", "End"], ["ctrl", "shift", "Home"]]):  # ctrl+a ở Tk là về đầu dòng
-                send("key", keys=keys)
+            jumped = False
+            if http_mode:
+                send("key", keys=["ctrl", "a"])
+            else:
+                send("key", keys=["ctrl", "End"])
+                if rolled(before, shot()):
+                    jumped = True
+                    send("key", keys=["ctrl", "Home"])
+                else:
+                    send("key", keys=["ctrl", "shift", "Home"])
             time.sleep(timeout(0 if http_mode else 0.1))
-            if spread(before, shot(), x, y):
+            if jumped or spread(before, shot(), x, y):
                 click()  # xóa lúc này là mất cả trang
                 note = ", chỗ này không phải ô nhập riêng nên chỉ gõ tại chỗ bấm, không xóa gì"
             else:
@@ -1166,18 +1222,26 @@ def sequence():
             current = scroll("cuon_xuong", 1, point, current)
             lines.append(label + ": đã tới cuối")
             return
-        above, n = not onward, 0
+        above, n, moved_once = not onward, 0, False
         while above:  # khung hay mở ra ở giữa hoặc giữ chỗ cuộn của mục trước
             before = current
             current = scroll("cuon_len", 10 if http_mode else 40, point, before)  # HTTP nhận tối đa 10 nấc mỗi lệnh, mỗi lệnh gần một giây
             above = rolled(before, current) and not current.still(start)
         if onward:
-            current, n = glide("cuon_xuong", point, before, current)
+            current, step_n, measured = glide("cuon_xuong", point, before, current, blind=3, return_measured=True)
+            n = step_n if measured else 0
+            moved_once = True
         while len(kept) < room - 1:
-            if n or ref is None or not current.still(ref):  # đầu tài liệu mà model vừa xem thì không gửi lại
+            if moved_once or n or ref is None or not current.still(ref):  # đầu tài liệu mà model vừa xem thì không gửi lại
                 keep(current, label)
             before = current  # đo ở đầu tài liệu, vì nấc dò gần cuối có khi chỉ trôi một phần
-            current, n = (scroll("cuon_xuong", n, point, before), n) if n else glide("cuon_xuong", point, before)
+            if n:
+                current = scroll("cuon_xuong", n, point, before)
+            else:
+                current, step_n, measured = glide("cuon_xuong", point, before, blind=3, return_measured=True)
+                if measured:
+                    n = step_n
+            moved_once = True
             if not rolled(before, current):
                 lines.append(label + ": đã tới cuối")
                 return
@@ -1293,7 +1357,7 @@ def sequence():
             lines.append(f"{label}: đổi {percent(len(spots) if changed else 0)}%" + note)
             i += 1
             sent = 0
-            if i == len(steps) and not (fast and changed and current.settled):
+            if i == len(steps) and not (fast and kind != "go" and changed and current.settled):
                 settle()
             if stuck and kind in SCROLL:
                 j, last = i, None
@@ -1417,9 +1481,11 @@ def main():
 
 
 try:
-    print(json.dumps(main(), ensure_ascii=False))
+    _out = json.dumps(main(), ensure_ascii=False)
+    print(("\nT2:" + _out) if req.get("mark_out") else _out)
 except Exception:
-    print('{"ok":false,"text":"Không rõ kết quả, không gửi lại","paths":[]}')
+    _err = '{"ok":false,"text":"Không rõ kết quả, không gửi lại","paths":[]}'
+    print(("\nT2:" + _err) if req.get("mark_out") else _err)
 finally:
     close_connection()
 '''
@@ -1435,9 +1501,13 @@ done"""
 
 # Đặt ngay sau ảnh: thử trên cùng một lượt mở đầu, có câu này v-pro bấm trúng 3/3, không có thì lệch cả 4/4.
 COORDINATES = "Ảnh ngay trên là toàn màn hình hiện tại, cỡ 1000x1000. Tọa độ x, y của man_hinh là điểm ảnh trên ảnh này."
+ZOOM_COORDINATES = ("Ảnh ngay trên là ảnh phóng to kèm lưới tọa độ quy về hệ 0..1000 toàn màn hình "
+                    "(ảnh toàn màn hình 1000x1000 nằm ngay trước nó). Tọa độ x, y của man_hinh luôn theo hệ 0..1000 toàn màn hình.")
 MAX_SHOTS = 8  # số ảnh mỗi lần gọi
 _INLINE_ARG_LIMIT = 8_000  # chừa chỗ cho lớp bọc lệnh
 _INLINE_OUTPUT_LIMIT = 4_000_000
+_FETCH_OUTPUT_LIMIT = 16_000_000
+_NET_CLIENT_RE = re.compile(r"\b(?:curl|wget|nc|ncat|http|fetch|requests|urllib|httpx|aiohttp|socket)\b", re.I)
 
 Look = Callable[[bytes, str, float], Awaitable[str]]  # ảnh, điều cần kiểm -> chỗ sai, chuỗi rỗng khi đúng
 
@@ -1484,10 +1554,25 @@ class Screen:
     def blocks(self, command: str) -> str | None:
         goc = urlsplit(self.channel.get("goc", ""))
         # Trên chính máy này thì cổng mới phân biệt được màn hình với cơ sở dữ liệu hay dịch vụ khác.
-        local = goc.hostname in ("localhost", "127.0.0.1", "::1")
-        host = rf"(?:localhost|127\.0\.0\.1|\[?::1\]?):{goc.port or 80}\b" if local else re.escape(goc.hostname or "") + r"(?![\w.-])"
+        hostname = goc.hostname or ""
+        local = hostname in ("localhost", "127.0.0.1", "::1")
+        host_hit = False
+        if hostname:
+            if local:
+                host = rf"(?:localhost|127\.0\.0\.1|\[?::1\]?):{goc.port or 80}\b"
+                host_hit = bool(re.search(rf"(?<![\w.-])(?<![^/]/)(?<!^/){host}", command, re.I))
+            elif "." in hostname:
+                host = re.escape(hostname) + r"(?![\w.-])"
+                host_hit = bool(re.search(rf"(?<![\w.-])(?<![^/]/)(?<!^/){host}", command, re.I))
+            else:
+                esc = re.escape(hostname)
+                port_pat = rf"(?:https?://|(?<![\w.-])(?<![^/]/)(?<!^/)){esc}:{goc.port or 80}\b"
+                url_pat = rf"https?://{esc}(?![\w.-])"
+                word_pat = rf"(?<![\w.-])(?<![^/]/)(?<!^/){esc}(?![\w.-])"
+                host_hit = bool(re.search(port_pat, command, re.I) or re.search(url_pat, command, re.I)
+                                or (_NET_CLIENT_RE.search(command) and re.search(word_pat, command, re.I)))
         token = self.channel.get("token")
-        if (_COMMAND.search(command) or (goc.hostname and re.search(rf"(?<![\w.-])(?<![^/]/)(?<!^/){host}", command, re.I))  # /app/… là thư mục, không phải máy tên app
+        if (_COMMAND.search(command) or host_hit
                 or (token and (token in command or re.search(rf"(?<![\w./]){re.escape(token.removeprefix('/app/'))}(?![\w.])", command)
                                and token.removeprefix("/app/").startswith(".")))):
             return "Chỉ thao tác với màn hình bằng công cụ man_hinh."
@@ -1505,6 +1590,7 @@ class Screen:
             return Outcome("Hết giờ. Chưa gửi bước nào.", ok=False)
         sig = _dead_sig(steps)
         if sig and self._dead_hits.get(sig, 0) >= 2:
+            self.idle += 1
             return Outcome(
                 "Bị từ chối (chưa gửi bước nào): bạn vừa lặp lại đúng thao tác/tọa độ đã không làm màn hình thay đổi nhiều lần. "
                 "BẮT BUỘC đổi sang tọa độ khác (đọc lại theo vạch đỏ/số y) hoặc dùng thao tác khác "
@@ -1576,10 +1662,15 @@ class Screen:
         is_micro = bool(acted and ok and not wrong and sig and moved and max_pct is not None and max_pct < 0.5)
         if is_micro:
             if sig == self._micro_sig:
-                self._micro_streak += 1
+                if not fresh:
+                    self._micro_streak += 1
+                    self._dead_hits[sig] = self._dead_hits.get(sig, 0) + 1
+                else:
+                    self._micro_sig, self._micro_streak = (), 0
+                    self._dead_hits.pop(sig, None)
             else:
                 self._micro_sig, self._micro_streak = sig, 1
-            self._dead_hits[sig] = self._dead_hits.get(sig, 0) + 1
+                self._dead_hits[sig] = self._dead_hits.get(sig, 0) + 1
         elif moved and (fresh or "giống hệt ảnh" not in joined):
             self._micro_sig, self._micro_streak = (), 0
             self._dead_hits.clear()
@@ -1636,16 +1727,21 @@ class Screen:
         for label, img in zip(outcome.labels, outcome.images):
             if re.sub(r"\D", "", label) not in zoom_nums:
                 self.shots.append((label, img))
-        outcome.after = COORDINATES
+        last_num = re.sub(r"\D", "", outcome.labels[-1]) if outcome.labels else ""
+        outcome.after = ZOOM_COORDINATES if last_num and last_num in zoom_nums else COORDINATES
         return outcome
 
 
-def _dead_sig(steps: list[dict]) -> tuple[tuple[str, int, int], ...]:
-    """Chữ ký các thao tác có tọa độ (gộp sai số ~15/1000) để chặn lặp vô hạn vào vùng chết."""
+def _dead_sig(steps: list[dict]) -> tuple[tuple[str, int, int, str], ...]:
+    """Chữ ký các thao tác có tọa độ/phím (gộp sai số ~8/1000) để chặn lặp vô hạn vào vùng chết."""
     if any(s["loai"] in ("doc_het", "go_tiep") for s in steps):
         return ()
-    pts = [(s["loai"], round(s["x"] / 15), round(s["y"] / 15))
-           for s in steps if s["loai"] in ("bam", "bam_dup", "go", "cuon_xuong", "cuon_len", "cuon_phai", "cuon_trai", "cuon_toi")]
+    pts = [
+        (s["loai"], round(s["x"] / 8), round(s["y"] / 8),
+         s["chu"].strip().lower() if s["loai"] in ("cuon_toi", "phim") else "")
+        for s in steps
+        if s["loai"] in ("bam", "bam_dup", "go", "phim", "cuon_xuong", "cuon_len", "cuon_phai", "cuon_trai", "cuon_toi")
+    ]
     return tuple(dict.fromkeys(pts))
 
 
@@ -1727,10 +1823,29 @@ def _read_steps(steps: Any) -> tuple[list[dict], str]:
     return clean, ""
 
 
+def _parse_remote_json(output: str) -> Any:
+    if "\nT2:" in output:
+        tail = output[output.rindex("\nT2:") + 4:].partition("\n")[0]
+        return json.loads(tail)
+    if output.startswith("T2:"):
+        return json.loads(output[3:].partition("\n")[0])
+    try:
+        return json.loads(output)
+    except ValueError:
+        for line in reversed(output.splitlines()):
+            s = line.strip()
+            if s.startswith("{") or s == "null":
+                try:
+                    return json.loads(s)
+                except ValueError:
+                    pass
+        raise
+
+
 async def _invoke(box: Box, request: dict, limit: float):
     folder = box_mod.OUT_DIR
     inline = isinstance(box, Box)
-    payload = json.dumps(dict(request, limit=limit, inline_imgs=inline), ensure_ascii=False)
+    payload = json.dumps(dict(request, limit=limit, inline_imgs=inline, mark_out=True), ensure_ascii=False)
     encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii") if inline else ""
     cmd = f"python3 {shlex.quote(folder + '/man_hinh.py')}"
     if encoded and len(encoded) <= _INLINE_ARG_LIMIT:
@@ -1745,9 +1860,10 @@ async def _invoke(box: Box, request: dict, limit: float):
     if not result.ok:
         raise ValueError
     try:
-        return json.loads(result.output)
+        return _parse_remote_json(result.output)
     except ValueError:
         if not inline or not result.saved:
             raise
         # Nếu stdout bị cắt ở lớp vận chuyển, chỉ lấy lại kết quả đã ghi, không chạy lại chuỗi.
-        return json.loads(await box.fetch(result.saved, _INLINE_OUTPUT_LIMIT))
+        raw = (await box.fetch(result.saved, _FETCH_OUTPUT_LIMIT)).decode("utf-8", "replace")
+        return _parse_remote_json(raw)

@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 from itertools import count
 
-from openai import APIError
+from openai import APIError, RateLimitError
 
 from . import box as storage
 from .gateway import NO_CHOICES
@@ -90,7 +90,7 @@ def files(paths, skip=""):
     return sorted(found.values(), key=order)
 
 
-def extras(f, folder):
+def extras(f, folder, ranges=None):
     """Chú thích, ô điền và tệp đính kèm của PDF: pdftotext không in ra những thứ này. Trả {trang: [(nhãn, chữ, khung)]}."""
     out = defaultdict(list)
     try:
@@ -100,15 +100,24 @@ def extras(f, folder):
             out[1] += [("PDF có tệp đính kèm, đã tách ra", str(p), None) for p in walk(place)]
     except (OSError, RuntimeError):
         pass
-    if f.stat().st_size > 60_000_000 or not any(x in f.read_bytes() for x in (b"/Annot", b"/AcroForm", b"/ObjStm")):
+    if f.stat().st_size > 60_000_000:
         return out
     try:
+        raw = f.read_bytes()
+    except OSError:
+        return out
+    if not any(x in raw for x in (b"/Annot", b"/AcroForm", b"/ObjStm")):
+        return out
+    try:
+        import io
         import logging
         import pypdf
         logging.disable(logging.CRITICAL)
-        reader = pypdf.PdfReader(str(f))
+        reader = pypdf.PdfReader(io.BytesIO(raw))
         names = {"/Text": "chú thích", "/FreeText": "chữ ghi thêm", "/Highlight": "tô sáng", "/StrikeOut": "gạch bỏ", "/Underline": "gạch chân", "/Squiggly": "gạch chân", "/Stamp": "con dấu", "/Caret": "chèn thêm", "/FileAttachment": "tệp kèm"}
         for i, page in enumerate(reader.pages, 1):
+            if ranges and not any(a <= i <= b for a, b in ranges):
+                continue
             fields, (left, low) = [], map(float, page.mediabox[:2])
             for a in page.get("/Annots") or []:
                 a = a.get_object()
@@ -144,7 +153,7 @@ def jobs(request, skipped, folder):
         try:
             if k == "pdf":
                 total = int(re.search(rb"Pages:\s+(\d+)", run("pdfinfo", f.absolute()))[1])
-                more = extras(f.absolute(), folder)
+                more = extras(f.absolute(), folder, ranges or None)
             elif k in ("tif", "tiff", "gif"):  # máy quét hay gộp nhiều trang vào một tệp
                 total = min(60, len(run("identify", "-format", "%n\n", safe(f, folder)).split()))
         except Exception as exc:
@@ -245,7 +254,15 @@ class Raster:
             mask[a:b:step] = bytes(len(range(a, b, step)))
         fill(b"\0")
         boxes, before, some = [], [], re.compile(rb"\x01+")
-        root = lambda i: i if boxes[i][4] == i else root(boxes[i][4])
+        def root(i):
+            r = i
+            while boxes[r][4] != r:
+                r = boxes[r][4]
+            while boxes[i][4] != r:
+                nxt = boxes[i][4]
+                boxes[i][4] = r
+                i = nxt
+            return r
         for y in range(h):
             now = []
             for m in some.finditer(mask, y * w, (y + 1) * w):
@@ -315,15 +332,20 @@ def hue(p, least):
     return next(name for top, name in ((16, "đỏ"), (45, "cam"), (70, "vàng"), (170, "xanh lá"), (265, "xanh dương"), (335, "tím"), (361, "đỏ")) if turn < top)
 
 
-def render_dpi(loai, dpi, size):
-    """Trang quét hoặc viết tay lên 300 để đọc đúng số, ngày; trang có lớp chữ giữ 200. Còn bị chặn bởi cạnh và diện tích điểm ảnh."""
-    # Cạnh dài không quá 2600 điểm ảnh và diện tích không quá 2600x1840 (A4 ở 222 DPI), nên trang gần vuông không tốn hơn trang A4.
-    got = round(min(200 if loai == "chu+nhin" else 300, dpi, 2600 * 72 / max(size), 72 * (2600 * 1840 / (size[0] * size[1])) ** .5))
-    px = lambda d: [math.ceil(v * d / 72) for v in size]  # pdftoppm làm tròn lên, nên kiểm tra số điểm ảnh thật
-    while got >= 1 and (max(px(got)) > 2600 or math.prod(px(got)) > 2600 * 1840):
+def render_dpi(loai, dpi, size, force=False):
+    """Mặc định anh<=200 DPI, chu+nhin<=160 DPI (cạnh <=1600, diện tích <=1600x1150) để tránh phình 3.37x token; force=True mới lên 300 DPI."""
+    sw = size[0] if len(size) >= 2 and size[0] > 0 else 595.0
+    sh = size[1] if len(size) >= 2 and size[1] > 0 else 842.0
+    safe_size = (sw, sh)
+    dpi_cap = (220 if loai == "chu+nhin" else 300) if force else (160 if loai == "chu+nhin" else 200)
+    max_edge = 2600 if force else 1600
+    max_area = (2600 * 1840) if force else (1600 * 1150)
+    got = round(min(dpi_cap, dpi, max_edge * 72 / max(safe_size), 72 * (max_area / (sw * sh)) ** .5))
+    px = lambda d: [math.ceil(v * d / 72) for v in safe_size]  # pdftoppm làm tròn lên, nên kiểm tra số điểm ảnh thật
+    while got >= 1 and (max(px(got)) > max_edge or math.prod(px(got)) > max_area):
         got -= 1
     # Trang rất lớn có thể cần DPI lẻ. Chừa một pixel mỗi chiều cho phép làm tròn lên.
-    return got or min(dpi, 2599 * 72 / max(size), 72 * math.sqrt(2599 * 1839 / math.prod(size)))
+    return got or min(dpi, (max_edge - 1) * 72 / max(safe_size), 72 * math.sqrt((max_area - max_edge) / (sw * sh)))
 
 
 def pdf(page, f, stem):
@@ -352,9 +374,15 @@ def pdf(page, f, stem):
     dpi, large = (96 if images else 150), False
     for line in images:
         cols = line.split()
-        x, y = map(float, cols[-4:-2])
+        if len(cols) < 8:
+            continue
+        try:
+            w_px, h_px = int(cols[3]), int(cols[4])
+            x, y = float(cols[-4]), float(cols[-3])
+        except (ValueError, IndexError):
+            continue
         dpi = max(dpi, x, y)
-        large |= bool(x * y) and int(cols[3]) * int(cols[4]) * 72**2 >= .05 * size[0] * size[1] * x * y
+        large |= bool(x * y) and size[0] > 0 and size[1] > 0 and w_px * h_px * 72**2 >= .05 * size[0] * size[1] * x * y
     marks = []
     if good and not (large or look):
         try:
@@ -377,7 +405,7 @@ def pdf(page, f, stem):
                 page["loai"] = "trong"
                 return None, []
         page["truoc"] = "\n".join(notes)
-    run("pdftoppm", "-singlefile", "-png", "-r", str(render_dpi(page["loai"], dpi, size)), *args, stem)
+    run("pdftoppm", "-singlefile", "-png", "-r", str(render_dpi(page["loai"], dpi, size, force=bool(page.get("nhin")))), *args, stem)
     # Chỉ hình ở đầu và cuối trang, như biểu trưng, mới được coi là lặp lại. Dấu và chữ ký ở thân trang thì trang nào cũng phải nhìn.
     edge = lambda m: m[1] + m[3] < .16 * raster.h or m[1] > .93 * raster.h
     return stem.with_suffix(".png"), marks if marks and all(map(edge, marks)) else []
@@ -386,29 +414,63 @@ def pdf(page, f, stem):
 def picture(page, f, stem):
     if page["kieu"] != "pdf":
         source = f"{safe(f, stem.parent)}[{page['trang'] - 1}]"
-        w, h, solid, turn = run("convert", source, "-format", "%w %h %[opaque] %[EXIF:Orientation]\n", "info:").decode().split("\n")[0].split(" ")
-        if max(int(w), int(h)) > 2000 or page["kieu"] not in ("jpg", "jpeg", "png", "webp") or turn.strip() not in ("", "1") or solid.lower() != "true" or page["tong_trang"] > 1:
+        raw_info = run("convert", source, "-format", "%w %h %[opaque] %[EXIF:Orientation]\n", "info:").decode("utf-8", "replace").splitlines()
+        parts = raw_info[0].split() if raw_info else []
+        if len(parts) < 3 or not (parts[0].isdigit() and parts[1].isdigit()):
+            raise ValueError("Không đọc được kích thước ảnh")
+        w_i, h_i, solid = int(parts[0]), int(parts[1]), parts[2]
+        turn = parts[3] if len(parts) > 3 else ""
+        if max(w_i, h_i) > 2000 or page["kieu"] not in ("jpg", "jpeg", "png", "webp") or turn.strip() not in ("", "1") or solid.lower() != "true" or page["tong_trang"] > 1:
             f = stem.with_suffix(".png")
             run("convert", source, "-auto-orient", "-resize", "2000x2000>", "-background", "white", "-alpha", "remove", "-strip", f)
             source = str(f)
     else:
         source = str(f)
     fmt = "%w %h %[hex:p{0,0}] %[hex:p{w-1,0}] %[hex:p{0,h-1}] %[hex:p{w-1,h-1}]"
-    w, h, *colors = run("convert", source, "-colorspace", "sRGB", "-alpha", "on", "-depth", "8", "-format", fmt, "info:").decode().split()
-    w, h = int(w), int(h)
-    if all(max(ch) - min(ch) <= 15 for ch in zip(*(bytes.fromhex(c) for c in colors))):
+    meta_parts = run("convert", source, "-colorspace", "sRGB", "-alpha", "on", "-depth", "8", "-format", fmt, "info:").decode("utf-8", "replace").split()
+    if len(meta_parts) < 2 or not (meta_parts[0].isdigit() and meta_parts[1].isdigit()):
+        raise ValueError("Không đọc được thông số ảnh")
+    w, h = int(meta_parts[0]), int(meta_parts[1])
+    colors = [c for c in meta_parts[2:6] if re.fullmatch(r"[0-9A-Fa-f]{6,8}", c)]
+    if len(colors) == 4 and all(max(ch) - min(ch) <= 15 for ch in zip(*(bytes.fromhex(c[:6]) for c in colors))):
         crop = stem.with_suffix(".trim.png")
-        run("convert", source, "-fuzz", "6%", "-trim", "+repage", "-bordercolor", "#" + colors[0], "-border", "10", "-strip", crop)
-        a, b = map(int, run("convert", crop, "-format", "%w %h", "info:").split())
-        if min(a, b) >= 32 and a * b < w * h:
-            source, f, w, h = str(crop), crop, a, b
-    grow = min(2, 2000 / max(w, h))
-    if grow > 1.2:  # chữ quét 100 dpi chỉ cao chừng 10 điểm ảnh, để nguyên thì model đọc lẫn ✓ với ✗
-        f = stem.with_suffix(".to.jpg" if page["kieu"] in ("jpg", "jpeg") else ".to.png")
+        run("convert", source, "-fuzz", "6%", "-trim", "+repage", "-bordercolor", "#" + colors[0][:6], "-border", "10", "-strip", crop)
+        dims = run("convert", crop, "-format", "%w %h", "info:").decode("utf-8", "replace").split()
+        if len(dims) >= 2 and dims[0].isdigit() and dims[1].isdigit():
+            a, b = int(dims[0]), int(dims[1])
+            if min(a, b) >= 32 and a * b < w * h:
+                source, f, w, h = str(crop), crop, a, b
+    forced = bool(page.get("nhin"))
+    target_max = 2000 if forced else 1450
+    grow = min(2, target_max / max(1, w, h)) if (forced or max(w, h) < 1100) else 1.0
+    if grow > 1.2:  # chỉ phóng to trang quét chữ nhỏ (<1100px) lên ~1450px bằng PNG không nén mất dữ liệu
+        f = stem.with_suffix(".to.png")
         w, h = round(w * grow), max(1, round(h * grow))
         run("convert", source, "-filter", "Lanczos", "-resize", f"{w}x{h}!", "-strip", f)
     page.update(anh=str(f), rong=w, cao=h)
     return hashlib.sha256(Path(f).read_bytes()).hexdigest()
+
+
+def _cpu_workers():
+    """Đọc hạn mức CPU thực của container (cgroup v2/v1) để không sinh quá 2 worker trong máy 2 CPU / 4GB RAM."""
+    eff = os.cpu_count() or 1
+    try:
+        eff = min(eff, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        pass
+    try:
+        parts = Path("/sys/fs/cgroup/cpu.max").read_text().strip().split()
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) > 0:
+            eff = min(eff, max(1, math.ceil(int(parts[0]) / int(parts[1]))))
+    except OSError:
+        try:
+            q = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text().strip())
+            p = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text().strip())
+            if q > 0 and p > 0:
+                eff = min(eff, max(1, math.ceil(q / p)))
+        except (OSError, ValueError):
+            pass
+    return max(1, min(2, eff))
 
 
 def process(job):
@@ -434,7 +496,7 @@ if __name__ == "__main__":
         sys.exit()
     skipped, seen, first, pages = [], {}, {}, []
     folder = Path(tempfile.mkdtemp(dir=Path(sys.argv[0]).resolve().parent))
-    with ProcessPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+    with ProcessPoolExecutor(_cpu_workers()) as pool:
         for page, digest, marks in pool.map(process, ((p, folder) for p in jobs(request, skipped, folder))):
             page.pop("ghi", None)
             if marks and all(m in first for m in marks) and page["loai"] == "chu+nhin":
@@ -457,6 +519,7 @@ _PROMPT = """Chép lại nguyên văn từng trang, đủ mọi dòng, đúng t�
 - Con dấu ghi trên một dòng riêng: [DẤU: chữ trong dấu]. Chữ ký: [CHỮ KÝ: tên nếu đọc được]. Chỗ ký hoặc đóng dấu còn trống: [TRỐNG: tên chỗ đó]. Chữ viết tay: [VIẾT TAY: nội dung].
 - Dấu hiệu khác làm thay đổi hiệu lực của trang hay của dòng: [GHI NHẬN: mô tả ngắn].
 - Chỗ không đọc chắc: [KHÔNG RÕ: phần đoán được].
+- Mã số, ký hiệu, tiền tố: giữ đúng tuyệt đối chữ không dấu (D, O, A, E, U) hay có dấu (Đ, Ô, Ơ, Ă, Â) và chữ số (0/1) như in trên ảnh; không tự thêm hay bỏ dấu tiếng Việt vào mã.
 - Số tiền: chép cả số bằng chữ lẫn bằng số, nguyên văn. Hai bên khác nhau thì ghi cả hai và đánh dấu, ví dụ [LỆCH: chữ … ≠ số …]. Chữ số viết tay không chắc thì ghi các khả năng, ví dụ 1?0000 (110000 hoặc 190000). Không đoán ngầm.
 - Riêng ảnh chụp không phải trang giấy (hàng hóa, hiện trường, đồng hồ đo, biển báo, sơ đồ, biểu đồ): mô tả đủ thứ thấy được, từng vật kèm số lượng, tình trạng, vị trí, và mọi chữ, số trên đó.
 Mỗi trang trả về đúng một phần tử, 'so' là số ghi ngay trước ảnh."""
@@ -467,6 +530,23 @@ _FORMAT = {"type": "json_schema", "json_schema": {"name": "ban_chep", "strict": 
         "type": "object", "additionalProperties": False, "required": ["so", "noi_dung"],
         "properties": {"so": {"type": "integer"}, "noi_dung": {"type": "string"}}}}}}}}
 _CUT = "\n[THIẾU: bản chép bị cắt cụt]"
+_VN_D_CODE = re.compile(r"\b(?=[A-ZĐ0-9_-]*[A-Z0-9])[A-ZĐ0-9_-]*Đ[A-ZĐ0-9_-]*\b")
+_D_CHECK_PROMPT = (
+    "Soi kỹ ảnh gốc các mã có chữ Đ được liệt kê dưới đây. "
+    "Chữ Đ có gạch ngang rõ trên thân chữ D; chữ D không có gạch ngang. "
+    "CHỈ liệt kê vào `sua` những mã trên ảnh thực sự in chữ D không dấu (sai thành Đ); mã thật sự in Đ thì bỏ qua."
+)
+_D_CHECK_FORMAT = {"type": "json_schema", "json_schema": {"name": "kiem_d", "strict": True, "schema": {
+    "type": "object", "additionalProperties": False, "required": ["trang"],
+    "properties": {"trang": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["so", "sua"],
+        "properties": {
+            "so": {"type": "integer"},
+            "sua": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["cu", "moi"],
+                "properties": {"cu": {"type": "string"}, "moi": {"type": "string"}},
+            }},
+        }}}}}}}
 
 
 def _image(data):
@@ -528,12 +608,115 @@ def _split_crops(data: bytes) -> list[tuple[str, bytes]]:
         return []
 
 
-async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000, on_reply=None, zoom_detail: bool = False) -> dict[int, str | None]:
+async def _verify_d_codes(gateway, pages, result: dict[int, str | None], deadline: float, on_reply=None) -> None:
+    """Ticket 07 §6: chỉ soi lại bằng v-flash các trang quét có mã chứa chữ Đ (v-pro hay tự sửa HDLD -> HĐLĐ). Fail-open."""
+    if deadline - time.monotonic() < 10:
+        return
+    cur_model = str(getattr(gateway, "model", "") or "")
+    if cur_model.rsplit("/", 1)[-1].lower() == "v-flash":
+        return
+    sibling = getattr(gateway, "sibling", None)
+    if not callable(sibling):
+        return
+    flagged: list[tuple[int, str, bytes, list[str]]] = []
+    for n, data in pages:
+        text = result.get(n)
+        if not text:
+            continue
+        codes = list(dict.fromkeys(tok for tok in _VN_D_CODE.findall(text) if len(tok) >= 2))
+        if not codes:
+            continue
+        try:
+            kind, _, _ = _image(data)
+        except (ValueError, struct.error):
+            continue
+        flagged.append((n, kind, data, codes[:20]))
+    if not flagged:
+        return
+    try:
+        flash = sibling("v-flash")
+    except Exception:
+        return
+    if flash is None:
+        return
+    extra_kw = {"temperature": 0.2} if callable(getattr(flash, "_find", None)) else {}
+    for start in range(0, len(flagged), 8):
+        if deadline - time.monotonic() < 8:
+            break
+        chunk = flagged[start:start + 8]
+        content = []
+        wanted_codes: dict[int, set[str]] = {}
+        for n, kind, data, codes in chunk:
+            wanted_codes[n] = set(codes)
+            url = f"data:image/{kind};base64," + base64.b64encode(data).decode()
+            content.extend([
+                {"type": "text", "text": f"Trang {n}: kiểm tra các mã {', '.join(codes)}"},
+                {"type": "image_url", "image_url": {"url": url}},
+            ])
+        try:
+            reply = await flash.chat(
+                [{"role": "system", "content": _D_CHECK_PROMPT}, {"role": "user", "content": content}],
+                None, deadline=min(deadline, time.monotonic() + 45), thinking="off",
+                max_tokens=8192, response_format=_D_CHECK_FORMAT, **extra_kw,
+            )
+        except Exception:
+            continue
+        if on_reply is not None:
+            on_reply(reply)
+        try:
+            rows = json.loads(reply.content).get("trang")
+        except (ValueError, AttributeError):
+            continue
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or type(row.get("so")) is not int:
+                continue
+            n = row["so"]
+            text = result.get(n)
+            allowed = wanted_codes.get(n)
+            if not text or not allowed:
+                continue
+            for fix in row.get("sua") if isinstance(row.get("sua"), list) else []:
+                if not isinstance(fix, dict):
+                    continue
+                cu, moi = fix.get("cu"), fix.get("moi")
+                if not (isinstance(cu, str) and isinstance(moi, str) and cu in allowed and len(cu) == len(moi) and cu != moi):
+                    continue
+                # Chỉ cho phép đổi đúng ký tự Đ -> D, cấm mọi biến đổi khác.
+                if all(a == b or (a == "Đ" and b == "D") for a, b in zip(cu, moi)):
+                    text = re.sub(rf"(?<![A-ZĐ0-9_-]){re.escape(cu)}(?![A-ZĐ0-9_-])", moi, text)
+            result[n] = text
+
+
+async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000, on_reply=None,
+                     zoom_detail: bool = False, state: dict | None = None) -> dict[int, str | None]:
     result = {n: None for n, _ in pages}
     slots = asyncio.Semaphore(3)
+    finder = getattr(gateway, "_find", None)
+    cur_model = getattr(gateway, "model", None)
+    fb = tuple(m for name in ("v-swift",) if callable(finder) and (m := finder(name)) and m != cur_model)
+    chat_extra = (
+        {"fallback_models": fb, "emergency_after_429": 2, "infra_fallbacks": fb, "fallback_thinking": "off"}
+        if fb else {}
+    )
+    pacer = getattr(gateway, "pacer", None)
+    is_exh = getattr(pacer, "is_exhausted", None)
+
+    def _all_exhausted() -> bool:
+        if not callable(is_exh) or not cur_model:
+            return False
+        models = (cur_model, *fb)
+        return all(is_exh(m) for m in models)
 
     async def send(batch, retries=2):
+        if _all_exhausted():
+            if state is not None:
+                state["exhausted"] = True
+            return
         async with slots:
+            if _all_exhausted():
+                if state is not None:
+                    state["exhausted"] = True
+                return
             content = []
             use_zoom = bool(zoom_detail and len(batch) <= 4)
             for n, kind, data in batch:
@@ -550,8 +733,10 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
             messages = [{"role": "system", "content": _PROMPT}, {"role": "user", "content": content}]
             try:
                 reply = await gateway.chat(messages, None, deadline=deadline, thinking="off",
-                                           max_tokens=16384, response_format=_FORMAT)
-            except (APIError, TimeoutError):
+                                           max_tokens=16384, response_format=_FORMAT, **chat_extra)
+            except (APIError, TimeoutError) as exc:
+                if state is not None and (isinstance(exc, RateLimitError) or _all_exhausted()):
+                    state["exhausted"] = True
                 return
             except RuntimeError as exc:
                 if str(exc) != NO_CHOICES:
@@ -576,17 +761,20 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
             if isinstance(row, dict) and type(row.get("so")) is int and row["so"] in wanted:
                 if isinstance(row.get("noi_dung"), str):
                     result[row["so"]] = row["noi_dung"]
-        if retries:
+        if retries and not (state and state.get("exhausted")):
             await asyncio.gather(*(send([item], retries-1) for item in batch if result[item[0]] is None))
 
     batches, batch, tokens = [], [], 0
+    eff_batch_pages = min(batch_pages, 2) if zoom_detail else batch_pages
     for n, data in pages:
         try:
             kind, w, h = _image(data)
         except (ValueError, struct.error):
             continue
         cost = round(w/32)*round(h/32)+2
-        if batch and (len(batch) >= batch_pages or tokens+cost > batch_tokens):
+        if zoom_detail:
+            cost *= 3
+        if batch and (len(batch) >= eff_batch_pages or tokens+cost > batch_tokens):
             batches.append(batch)
             batch, tokens = [], 0
         batch.append((n, kind, data))
@@ -594,6 +782,8 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
     if batch:
         batches.append(batch)
     await asyncio.gather(*(send(b) for b in batches))
+    if not (state and state.get("exhausted")):
+        await _verify_d_codes(gateway, pages, result, deadline, on_reply=on_reply)
     return result
 
 
@@ -609,6 +799,7 @@ class Reading:
     lost: dict[str, list[int]] = field(default_factory=dict)  # tệp -> trang không chép được
     done: dict[str, list[int]] = field(default_factory=dict)  # tệp -> trang đã chép xong, kể cả trang trống
     total: dict[str, int] = field(default_factory=dict)       # tệp -> tổng số trang của tệp
+    exhausted: bool = False  # mọi model đọc ảnh đều dính hạn mức 429 dai dẳng -> dừng thử lặp lại
 
     @property
     def seen(self) -> bool:
@@ -709,9 +900,11 @@ async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000,
     copies = {p["n"]: seen[p["tep"], p["trang"]] for p in visual if (p["tep"], p["trang"]) in seen}
     fresh = [p for p in visual if p["n"] not in copies]
     images = await asyncio.gather(*(fetch(p) for p in fresh))
+    state: dict[str, bool] = {}
     if fresh:
         batch = [(p["n"], data) for p, data in zip(fresh, images) if data]
-        copies |= await transcribe(gateway, batch, deadline, on_reply=on_reply, zoom_detail=bool(force and len(batch) <= 4))
+        copies |= await transcribe(gateway, batch, deadline, on_reply=on_reply,
+                                   zoom_detail=bool(force and len(batch) <= 4), state=state)
         seen.update({(p["tep"], p["trang"]): text for p in fresh
                      if (text := copies.get(p["n"])) is not None and not text.endswith(_CUT)})
 
@@ -773,4 +966,5 @@ async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000,
     # Kể cả trang quét đã hoãn nên bị bỏ khỏi rows.
     total = {p["tep"]: p["tong_trang"] for p in by_id.values() if p["tong_trang"]}
     return Reading(summary + "\n" + full, bool(rows) and not missing, saved,
-                   missing=list(lost), unread=list(off), attached=got["kem"], off=off, lost=lost, done=fine, total=total)
+                   missing=list(lost), unread=list(off), attached=got["kem"], off=off, lost=lost, done=fine, total=total,
+                   exhausted=bool(state.get("exhausted")))

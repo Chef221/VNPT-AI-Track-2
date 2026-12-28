@@ -136,6 +136,18 @@ def _clip(text: str, limit: int, rest: str) -> str:
     return f"{kept}\n[... đã cắt {len(text) - len(kept)} ký tự: {rest}]"
 
 
+def _short(model: str) -> str:
+    return (model or "").rsplit("/", 1)[-1]
+
+
+def _is_later(g_luc: Any, r_luc: Any) -> bool:
+    gl, rl = g_luc or 0, r_luc or 0
+    if gl > rl:
+        return True
+    # Lệch đồng hồ host/container (<= 2 giây) chỉ áp cho Unix epoch thực tế.
+    return gl > 1_000_000_000 and rl > 1_000_000_000 and gl >= rl - 2.0
+
+
 class Desk:
     def __init__(self, box: Box, web: Web | None, gateway: Gateway, trace: Trace, instruction: str, deadline: float,
                  *, model: str = "v-pro", level: str = "low", reader: str = "v-pro", decides: bool = True, reasons: bool = False,
@@ -192,6 +204,15 @@ class Desk:
         finder = getattr(self.gateway, "_find", None)
         return bool(finder(short_name)) if callable(finder) else False
 
+    def _is_exhausted(self, model: str) -> bool:
+        pacer = getattr(self.gateway, "pacer", None)
+        check = getattr(pacer, "is_exhausted", None)
+        if not callable(check):
+            return False
+        finder = getattr(self.gateway, "_find", None)
+        resolved = finder(model) if callable(finder) else None
+        return bool(check(resolved or model))
+
     def _gui_needs_tinh(self) -> bool:
         if not self.reasons or self.reasoned or self._left() <= REASON_TIME:
             return False
@@ -225,7 +246,7 @@ class Desk:
                     tries.append(again)
                 if best is None or again.done or again.seen and not best.seen:
                     best = again
-                if again.seen and not again.missing or self._left() < 330:
+                if getattr(again, "exhausted", False) or again.seen and not again.missing or self._left() < 330:
                     break
             seen = {name for read in tries for name in (*read.done, *read.off, *read.lost)}
             for path in paths:
@@ -372,8 +393,16 @@ class Desk:
         new = [u for u in links if u not in self.attached]
         if not new or len(new) > most or self._left() < 90:
             return ""
-        self.attached.update(new)
         got = await self.web.download(new)
+        if got.values:
+            if len(got.values) >= len(new):
+                self.attached.update(new)
+            else:
+                # Chỉ đánh dấu các URL đã tải thành công; URL lỗi để trống để lần xem sau tải lại được.
+                vals = set(got.values)
+                for u in new:
+                    if any(u in line and any(v in line for v in vals) for line in got.text.splitlines()):
+                        self.attached.add(u)
         pages, _ = await docs.find(self.box, got.values)
         self.fetched.update((p, "Tệp đính kèm tải từ web") for p in got.values if p not in pages)
         text = f"\n\nHarness đã tải các tệp đính kèm:\n{got.text[:3000]}"
@@ -416,6 +445,10 @@ class Desk:
         if known and not (pages or again):
             return Outcome("Đã đọc rồi, không đọc lại. Cần xem thì dùng grep hoặc sed trên: "
                            + ", ".join(dict.fromkeys(self.known[p] for p in paths)) + ". Nghi bản chép sai thì nêu pages để nhìn lại ảnh trang.")
+        recheck = known or (bool(pages) or again) and any(
+            p in self.known or p in self.done_pages or any(k[0] == p for k in self.copies)
+            for p in paths
+        )
         links = [p for p in paths if re.match(r"https?://", p) or self.web and p.startswith("/") and "?" in p]
         cannot = ""
         if links and not self.web:
@@ -434,13 +467,17 @@ class Desk:
                 return Outcome(got.text, ok=False)
         # Nhìn lại thì chép mới, không dùng bản chép cũ, nên chỉ cho vài trang mỗi lần.
         read = await docs.read(self.box, self.reader, paths, pages, until or self.deadline - 30, self._log,
-                               max_images=8 if known else None, seen=None if known else self.copies, force=known, task=self.instruction)
+                               max_images=8 if recheck else None, seen=None if recheck else self.copies, force=recheck, task=self.instruction)
         if self.web and not read.saved:
             read.text += "\nTệp đính kèm trên web thì đưa thẳng địa chỉ http của nó vào paths."
-        if read.saved and not pages and not known:
+        if read.saved and not pages and not recheck:
             self._note_docs(paths, read, asked)
         elif read.saved:
             self._reconcile(read, subset=bool(pages))
+            if recheck and not known:
+                for name, nums in read.done.items():
+                    for num in nums:
+                        self.copies.pop((name, num), None)
             if not known:
                 self.texts.append(read.saved)
         return Outcome(f"{cannot}\n{read.text}".strip(), ok=read.ok or bool(read.saved), saved=read.saved)
@@ -463,9 +500,13 @@ class Desk:
         if self.settled or not self.last.ok or self.reasons:
             return
         wanted = [p for p in decide_mod.wanted_outputs(self.instruction) if not p.endswith("/")]
-        if self.wrote and wanted and (await self.box.run(" && ".join(f"test -s {shlex.quote(p)}" for p in wanted), 5)).ok:
-            return
-        if verdict := await decide_mod.salvage(self.box, self.web, self.last, self.instruction, self.deadline + 20, self.gateway, self.trace):
+        if self.wrote:
+            if wanted and (await self.box.run(" && ".join(f"test -s {shlex.quote(p)}" for p in wanted), 5)).ok:
+                return
+            if not wanted and (await self.box.run(f"test -d {shlex.quote(f'{APP}/output')} && find {shlex.quote(f'{APP}/output')} -type f -size +0c | grep -q .", 5)).ok:
+                return
+        until = max(self.deadline + 20, time.monotonic() + 20)
+        if verdict := await decide_mod.salvage(self.box, self.web, self.last, self.instruction, until, self.gateway, self.trace):
             self.trace.add("user", verdict.text)
 
     async def _decide(self, args: dict[str, Any]) -> Outcome:
@@ -511,10 +552,10 @@ class Desk:
         parts.insert(0, await self._gather(files, parts))
         data, verdict = "\n\n".join(parts), None
         # Chỉ xét giờ còn lại, không xét nhịp các lượt trước: nhịp đó gồm cả lúc chờ hạn mức, mà đổi sang v-flash cũng phải chờ như vậy.
-        if self._left() >= PRO_NEEDS:
+        if self._left() >= PRO_NEEDS and not self._is_exhausted(self.model):
             # Chừa thời gian cho tầng fallback nếu v-pro treo hoặc hết giờ.
             verdict = await self._ask(self.model, self.level, data, 90 if self._left() >= 300 else 70)
-        if (verdict is None or verdict.failed and not verdict.filtered) and self.model != "v-swift" and self._has_model("v-swift") and self._left() > 110 and len(data) <= 75_000:
+        if (verdict is None or verdict.failed and not verdict.filtered) and _short(self.model) != "v-swift" and self._has_model("v-swift") and self._left() > 110 and not self._is_exhausted("v-swift"):
             # Tầng 2 (đã kiểm chứng benchmark): v-swift bật thinking chính xác ngang v-pro với quy chế 2 chiều, nhanh & tách bucket TPM.
             if verdict is not None:
                 self.last.verify_blocks = 0
@@ -522,7 +563,7 @@ class Desk:
         if verdict is None:
             verdict = await self._ask("v-flash", "off", data)
         elif verdict.failed and not verdict.filtered and self._has_model("v-flash"):
-            if self.model.rsplit("/", 1)[-1] == "v-pro" and (not self.last.ok or self.last.half):
+            if _short(self.model) == "v-pro" and (not self.last.ok or self.last.half):
                 if self._left() > 25:
                     self.last.verify_blocks = 0
                     verdict = await self._ask("v-flash", "on", data, reserve=5, first_required=True)
@@ -587,7 +628,7 @@ class Desk:
         keys = {r[k] for r in good for k in ("khoa", "khoa_neu") if r.get(k)}
         # Phiên sau hay dùng lại ma cho việc khác, nên cùng ma chỉ tính khi gửi tới cùng nơi và sau lúc việc kia bị nợ.
         to = lambda r: r.get("dich") or r.get("url")
-        later = lambda r: [g for g in good if (g.get("luc") or 0) > (r.get("luc") or 0)]
+        later = lambda r: [g for g in good if _is_later(g.get("luc"), r.get("luc"))]
         sent = lambda r: bool(keys & {r.get("khoa"), r.get("khoa_neu")}) or any(
             str(g.get("ma")) == str(r.get("ma")) and to(g) == to(r) for g in later(r)) or decide_mod._goes_on(r, [{"url": to(g)} for g in later(r)])
         self.owed = list({r.get("khoa") or r.get("ma"): r for r in self.owed if not sent(r)}.values())
@@ -632,10 +673,10 @@ class Desk:
         conclusion = shlex.quote(decide_mod.ROOT.rstrip("/") + CONCLUSION)
         await self.box.run(f"rm -f {conclusion}", 5)  # lần tính trước có thể khác dữ kiện
         data, verdict = "\n\n".join(parts), None
-        if self._left() >= 130:
+        if self._left() >= 130 and not self._is_exhausted(self.model):
             reserve = min(80, max(35, int(self._left() * 0.35)))
             verdict = await self._ask(self.model, self.level, data, reserve, look)
-        if (verdict is None or verdict.failed and not verdict.filtered) and self.model != "v-swift" and self._has_model("v-swift") and self._left() > 110 and len(data) <= 75_000:
+        if (verdict is None or verdict.failed and not verdict.filtered) and _short(self.model) != "v-swift" and self._has_model("v-swift") and self._left() > 110 and not self._is_exhausted("v-swift"):
             if verdict is not None:
                 self.last.verify_blocks = 0
             verdict = await self._ask("v-swift", "on", data, 45 if self._left() >= 180 else 25, look)
@@ -643,6 +684,8 @@ class Desk:
             if verdict is not None:
                 self.last.verify_blocks = 0
             verdict = await self._ask("v-flash", "on" if self._left() > 110 else "off", data, 25, look)
+        if verdict is None:
+            return Outcome("Không đủ giờ gọi tinh. Tự tính bằng run rồi thao tác ngay.", ok=False)
         self.sent = self.sent or verdict.sent
         if verdict.ok:
             self.draft = ""  # lần gọi sau có dữ kiện khác, không sửa tiếp chương trình này
@@ -701,13 +744,23 @@ class Desk:
 
     async def _ask(self, model: str, level: str, data: str, reserve: int = 25, look: bool = True, *,
                    first_required: bool = False) -> Verdict:
-        if model == "v-swift" and len(data) > 75_000:
-            data = _clip(data, 75_000, "xem thêm bằng xem nếu cần")
+        draft_block = ""
         if self.draft:
-            data += ("\n\n### Phiên trước\n"
-                     + ("Kết quả này đã được chốt và ghi. Giữ nguyên cách tính, chỉ làm nốt việc còn lại hoặc sửa chỗ có bằng chứng là sai." if self.kept
-                        else "Phiên trước dừng trước khi chốt. Cách làm đúng thì sửa chỗ lỗi rồi chạy lại, không viết lại từ đầu.")
-                     + "\n" + self.draft)
+            draft_block = (
+                "\n\n### Phiên trước\n"
+                + ("Kết quả này đã được chốt và ghi. Giữ nguyên cách tính, chỉ làm nốt việc còn lại hoặc sửa chỗ có bằng chứng là sai." if self.kept
+                   else "Phiên trước dừng trước khi chốt. Cách làm đúng thì sửa chỗ lỗi rồi chạy lại, không viết lại từ đầu.")
+                + "\n" + self.draft
+            )
+        if _short(model) == "v-swift":
+            base_limit = max(20_000, 75_000 - len(draft_block) - 120)
+            if len(data) > base_limit:
+                data = _clip(data, base_limit, "xem thêm bằng xem nếu cần")
+            data = data + draft_block
+            if len(data) > 75_000:
+                data = _clip(data, 75_000 - 120, "xem thêm bằng xem nếu cần")
+        else:
+            data = data + draft_block
         async def read(paths: list[str], pages: str, until: float) -> str:
             return (await self._read({"paths": paths, "pages": pages}, until, again=True)).text
         verdict = await decide(self.box, self.web, self.gateway.sibling(model), self.trace, self.instruction, data,

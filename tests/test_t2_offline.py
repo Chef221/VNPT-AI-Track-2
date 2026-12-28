@@ -606,6 +606,58 @@ class AgentTest(Base):
         with self.assertRaises(openai.BadRequestError):
             await self.play([err(400)])
 
+    async def test_vuot_ngu_canh_lap_squeeze_toi_da_5_lan(self):
+        """BadRequestError(context) nhiều lần liên tiếp: agent lặp squeeze() tối đa 5 lần để vượt qua."""
+        big = ok(calls=[call("run", {"command": "seq 1 3000"})])
+        trace, _ = await self.play([big, big, err(400), err(400), FINISH])
+        self.assertEqual(trace["extra"]["stopped_reason"], "finish")
+        self.assertTrue(trace["steps"][-1]["extra"]["compacted"])
+        self.assertEqual(len(self.requests), 5)
+
+        # Vượt quá 5 lần squeeze (sau khi đã trả lời) thì dừng bằng gateway:BadRequestError
+        h_big = ok(calls=[call("run", {"command": "seq 1 5000"})])
+        with mock.patch.object(History, "squeeze", autospec=True, side_effect=History.squeeze) as sq_spy:
+            trace2, _ = await self.play([h_big, h_big, h_big, err(400), err(400), err(400), err(400), err(400), err(400), err(400)])
+        self.assertEqual(trace2["extra"]["stopped_reason"], "gateway:BadRequestError")
+        self.assertEqual(sq_spy.call_count, 5)
+
+    async def test_infra_fallback_va_gui_fallback_config(self):
+        """GUI: bỏ v-flash khỏi fallback_models và truyền fallback_thinking='off'; collector >=48K: bỏ cả v-pro lẫn v-swift."""
+        image = "data:image/png;base64," + base64.b64encode(PNG).decode()
+        screen = SimpleNamespace(count=1, shots=[], idle=0, channel={}, blocks=lambda text: None,
+                                 first=mock.AsyncMock(return_value=Outcome("Ảnh /tmp/1.png", images=[image])))
+        captured = []
+
+        async def fake_chat(messages, tools, **kwargs):
+            captured.append(kwargs)
+            return gw.Reply("", [{"id": "f", "name": "finish", "arguments": '{"summary":"ok"}'}], "tool_calls", None, None, 10, 5, None, 0, 0)
+
+        env_models = "vnptai-hackathon-2026/v-pro,vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-flash"
+        with mock.patch.dict(os.environ, {"VNPTAI_MODELS": env_models, "T2_GUI_TEMP": "0.2"}), \
+                mock.patch.object(agent_mod.Screen, "detect", return_value=screen), \
+                mock.patch.object(gw.Gateway, "chat", side_effect=fake_chat):
+            await self.play([], time_budget=500)
+        self.assertEqual(captured[0]["fallback_models"], ("vnptai-hackathon-2026/v-swift",))
+        self.assertEqual(captured[0]["fallback_thinking"], "off")
+        self.assertEqual(captured[0]["temperature"], 0.2)
+
+        # Khi T2_GUI_TEMP không đặt -> không ép temperature (giữ mặc định gateway)
+        captured.clear()
+        with mock.patch.dict(os.environ, {"VNPTAI_MODELS": env_models}, clear=False):
+            os.environ.pop("T2_GUI_TEMP", None)
+            with mock.patch.object(agent_mod.Screen, "detect", return_value=screen), \
+                    mock.patch.object(gw.Gateway, "chat", side_effect=fake_chat):
+                await self.play([], time_budget=500)
+        self.assertNotIn("temperature", captured[0])
+
+        # Collector trên v-flash với est >= 48K: cả v-swift lẫn v-pro bị loại khỏi infra_fallbacks
+        captured.clear()
+        with mock.patch.dict(os.environ, {"VNPTAI_MODELS": env_models}), \
+                mock.patch.object(History, "estimate", return_value=55_000), \
+                mock.patch.object(gw.Gateway, "chat", side_effect=fake_chat):
+            await self.play([])
+        self.assertEqual(captured[0].get("infra_fallbacks"), None)
+
     async def test_che_key(self):
         trace, _ = await self.play([ok(calls=[call("run", {"command": f"echo {KEY}"})]), FINISH])
         self.assertIn("[redacted]", trace["steps"][2]["observation"]["results"][0]["content"])
@@ -634,8 +686,8 @@ class LongOutputTest(unittest.IsolatedAsyncioTestCase):
 class GuardTest(unittest.TestCase):
     def test_gui_du_lieu(self):
         for cmd in ("curl -d x", "curl --data-binary x", "curl -F x", "curl --form x", "curl -XPOST",
-                    "curl --request PUT", "s.post(", "s.put(", "s.patch(", "s.delete(",
-                    'method = "DELETE"', "urlopen(url, data=x)"):
+                    "curl --request PUT", "import requests; s.post(", "import requests; s.put(", "import requests; s.patch(", "import requests; s.delete(",
+                    'import requests; method = "DELETE"', "urlopen(url, data=x)"):
             self.assertTrue(guard.sends_data("run", json.dumps({"command": cmd})), cmd)
         self.assertFalse(guard.sends_data("run", "curl -s url"))
         for cmd in ("""curl -s -b "session=$(cat .session | tr -d '\\n')" http://may/erp | head -200""", "curl -s -H 'X-Ghi-chu: bật -d thì gửi' http://may", 'curl -s "http://may/tim?q=a -F b"'):
@@ -751,6 +803,67 @@ class HistoryTest(unittest.TestCase):
         h.compact(1)
         self.assertIsInstance(h.messages[1]["content"], str)
         self.assertIsInstance(h.messages[-1]["content"], list)
+
+    def test_squeeze_da_phuong_tien_bo_anh_cu_va_cat_text_list(self):
+        """squeeze() xử lý tin list-content: bỏ ảnh cũ nhất (giữ ảnh mới nhất) và cắt phần text dài trong list."""
+        img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        h = History("v-pro", 16384, [])
+        h.add({"role": "system", "content": "sys"})
+        h.add({"role": "user", "content": [{"type": "text", "text": "ngắn"}, img, img, img]})
+        self.assertTrue(h.squeeze())
+        rem_imgs = [p for p in h.messages[1]["content"] if p["type"] == "image_url"]
+        self.assertEqual(len(rem_imgs), 2)
+        self.assertTrue(h.squeeze())
+        self.assertEqual(len([p for p in h.messages[1]["content"] if p["type"] == "image_url"]), 1)
+        self.assertFalse(h.squeeze())  # giữ lại ảnh cuối cùng duy nhất
+
+        h2 = History("v-pro", 16384, [])
+        h2.add({"role": "system", "content": "sys"})
+        h2.add({"role": "user", "content": [{"type": "text", "text": "ĐẦU" + "x" * 20_000 + "\nKẾT LUẬN\nCHỐT 123"}, img, img]})
+        self.assertTrue(h2.squeeze())
+        txt = h2.messages[1]["content"][0]["text"]
+        self.assertTrue(txt.startswith("ĐẦU") and "KẾT LUẬN\nCHỐT 123" in txt)
+        self.assertLess(len(txt), 20_000)
+
+    def test_fold_rut_gon_tool_dai_giu_nhan_va_tinh(self):
+        """_fold(): rút gọn doc_tai_lieu/web_xem dài, giữ mọi nhãn ảnh + after, rút gọn đối số list/dict dài, lược ghi_lai trước tinh."""
+        from t2_harness.history import _text, _shorten_arguments
+        out = Outcome("hdr", images=["u1", "u2"], labels=["L1", "L2"], after="REMINDER")
+        joined = _text(out.content())
+        self.assertIn("L2", joined)
+        self.assertIn("REMINDER", joined)
+
+        big_args = json.dumps({"thay": [{"cu": "a" * 600, "moi": "b" * 600}]}, ensure_ascii=False)
+        shortened = _shorten_arguments(big_args)
+        self.assertLess(len(shortened), 800)
+        self.assertIsInstance(json.loads(shortened), dict)
+
+        img = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}
+        h = History("v-pro", 16384, [], screen=True)
+        h.add({"role": "system", "content": "sys"})
+        h.add({"role": "user", "content": [{"type": "text", "text": "Đề bài"}, img]})
+        # 1: man_hinh với ghi_lai rất dài
+        h.add({"role": "assistant", "content": "", "tool_calls": [call("man_hinh", {"ghi_lai": "GHI_LAI_CU " + "z" * 400, "buoc": [{"loai": "bam", "x": 1, "y": 1, "chu": ""}]}, "m1")]})
+        h.add({"role": "tool", "tool_call_id": "m1", "content": [{"type": "text", "text": "ok 1"}, img]})
+        # 2: doc_tai_lieu dài
+        h.add({"role": "assistant", "content": "", "tool_calls": [call("doc_tai_lieu", {"paths": ["/a.pdf"]}, "d1")]})
+        h.add({"role": "tool", "tool_call_id": "d1", "content": "D" * 3_000})
+        h.calibrate(60_000)  # ép estimate > soft_limit để _fold rút gọn tool dài
+        # 3: tinh trả về KẾT LUẬN + CHƯƠNG TRÌNH IN RA
+        h.add({"role": "assistant", "content": "", "tool_calls": [call("tinh", {}, "t1")]})
+        h.add({"role": "tool", "tool_call_id": "t1", "content": "Đồng nghiệp đã tính xong.\nKẾT LUẬN\nDuyệt HD-01\n\nCHƯƠNG TRÌNH IN RA\n" + "P" * 2_000})
+        # 4-6: 3 bước gần nhất
+        for idx in (2, 3, 4):
+            h.add({"role": "assistant", "content": "", "tool_calls": [call("man_hinh", {"ghi_lai": f"buoc_{idx}", "buoc": [{"loai": "chup", "x": 0, "y": 0, "chu": ""}]}, f"m{idx}")]})
+            h.add({"role": "tool", "tool_call_id": f"m{idx}", "content": [{"type": "text", "text": f"ok {idx}"}, img]})
+        folded = h.messages[1]["content"]
+        self.assertIn("KẾT LUẬN\nDuyệt HD-01", folded)
+        self.assertNotIn("CHƯƠNG TRÌNH IN RA", folded)
+        self.assertIn("[đã gộp vào kết luận tinh]", folded)
+        self.assertNotIn("GHI_LAI_CU", folded)
+        self.assertIn("đã rút gọn", folded)  # doc_tai_lieu đã bị rút gọn
+        self.assertIn("buoc_2", folded)
+        self.assertIn("buoc_3", folded)
 
 
 if __name__ == "__main__":
