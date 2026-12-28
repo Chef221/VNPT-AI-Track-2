@@ -333,7 +333,7 @@ class HybridRemoteTest(unittest.TestCase):
                 line, row = i // 20, bytearray(b"\xff" * 320)
                 if 4 <= i % 20 < 14:
                     for k in range(12):
-                        if (line * 7 + k * k + i % 20 * (k + line)) % 5 < 3:
+                        if (line * 7 + k * k + i % 20 * (k + line)) % 13 < 7:
                             row[20 + k * 20:32 + k * 20] = b"\x10" * 12
                 rows.append(bytes(row))
             return rows

@@ -917,17 +917,19 @@ def scroll_to(frame, point, target):
         return now, not now.still(frame), f"kéo thanh cuộn tới {target}"
     if not across and target in ("dau", "cuoi"):
         kind = "cuon_len" if target == "dau" else "cuon_xuong"
+        step_n = 10 if http_mode else 40
         cur = frame
-        for _ in range(4):
-            nxt = scroll(kind, 40, point, cur)
+        for _ in range(3 if http_mode else 4):
+            nxt = scroll(kind, step_n, point, cur)
             if not rolled(cur, nxt):
                 break
             cur = nxt
         return cur, rolled(frame, cur), f"cuộn tới {target} (không thấy thanh cuộn)"
     if not across and target.isdigit():
+        step_n = 10 if http_mode else 40
         cur = frame
-        for _ in range(3):
-            nxt = scroll("cuon_len", 40, point, cur)
+        for _ in range(2 if http_mode else 3):
+            nxt = scroll("cuon_len", step_n, point, cur)
             if not rolled(cur, nxt):
                 break
             cur = nxt
