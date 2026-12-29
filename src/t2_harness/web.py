@@ -73,9 +73,10 @@ class Tree(html.parser.HTMLParser):
     def handle_data(s,d): s.n.c.append(d)
 BLOCK={'p','div','tr','table','form','h1','h2','h3','h4','li','br','section','article','pre','blockquote','dt','dd','ul','ol','header','footer','main','label'}
 SKIP={'script','style','head','noscript','template'}
+AN=re.compile(r'display\s*:\s*none|hidden$',re.I)  # skip có 'hidden' thì bỏ cả phần trang đang ẩn
 def text(n,skip=()):
     if isinstance(n,str): return n
-    if n.t in SKIP or n.t in skip: return ''
+    if n.t in SKIP or n.t in skip or 'hidden' in skip and AN.search(n.a.get('style','')+('hidden' if 'hidden' in n.a else '')): return ''
     if n.t=='img': return n.a.get('alt','')
     s, truoc = '', None
     for c in n.c:
@@ -111,11 +112,20 @@ def dich(n):
     return to if to and not to.lower().startswith(('javascript:','mailto:','tel:')) else None
 
 
+def muc_chon(n):
+    options = [x for x in walk(n) if x.t=='option']
+    enabled = [x for x in options if 'disabled' not in x.a and not any(p.t=='optgroup' and 'disabled' in p.a for p in up(x))]
+    selected = [x for x in options if 'selected' in x.a]
+    size = re.match(r'\s*\+?([0-9]+)',n.a.get('size',''))
+    if not selected and 'multiple' not in n.a and (not size or size[1].lstrip('0') in ('','1')):
+        selected = enabled[:1]
+    return enabled, selected
+
+
 def o_dang_hien(n):
     """Chữ đang hiện của một ô nhập."""
     if n.t=='select':
-        choices = [x for x in walk(n) if x.t=='option']
-        return ', '.join(clean(text(x)) for x in ([x for x in choices if 'selected' in x.a] or ([] if 'multiple' in n.a else choices[:1])))
+        return ', '.join(clean(text(x)) for x in muc_chon(n)[1])
     return clean(text(n)) if n.t=='textarea' else n.a.get('value','')
 
 
@@ -245,19 +255,17 @@ def field(c, labels):
         d['gia_tri'] = text(c)
     if c.t == 'select':
         choices, selected = [], []
-        for x in walk(c):
-            if x.t != 'option' or 'disabled' in x.a or any(p.t=='optgroup' and 'disabled' in p.a for p in up(x)):
-                continue
+        enabled, shown = muc_chon(c)
+        chosen = set(shown)
+        for x in enabled:
             title = clean(text(x))
             v = x.a.get('value', title)
             choices.append([v, x.a.get('label',title)])
-            if 'selected' in x.a:
+            if x in chosen:
                 selected.append(v)
         # "-- Chọn kho --" bị khóa mà đang được chọn: trình duyệt không gửi gì, không được tự lấy lựa chọn đầu tiên.
-        cho = any(x.t=='option' and 'selected' in x.a for x in walk(c))
         d['chon'] = choices
-        d['gia_tri'] = selected if 'multiple' in a else (
-            selected[-1] if selected else choices[0][0] if choices and not cho else None)
+        d['gia_tri'] = selected if 'multiple' in a else selected[-1] if selected else None
     return d
 
 
@@ -293,6 +301,17 @@ def json_nhung(nodes):
     return out, '\n'.join(ma)
 
 
+def ngung(n, form):
+    """Nhóm chứa ô này mà trình duyệt không gửi: fieldset bị khóa (trừ ô trong legend đầu tiên), hoặc template của dòng chưa thêm."""
+    con = n
+    for p in up(n):
+        if p.t=='template' and p not in up(form):
+            return p
+        if p.t=='fieldset' and 'disabled' in p.a and con is not next((x for x in p.c if not isinstance(x,str) and x.t=='legend'),None):
+            return p
+        con = p
+
+
 BIEU_TUONG = re.compile(r'logo|icon|avatar|sprite|favicon|banner|spinner|loading|placeholder|\.svg|\.ico|^data:',re.I)
 
 
@@ -318,6 +337,7 @@ def page(h, visible=False, url=''):
     rows = {n:[] for n in nodes if n.t=='table'}
     counts = dict.fromkeys(('tr','input','select','textarea'),0)
     menu, links, tiep, o_nhap, o_ngoai, anh, khung, cap = [], [], [], [], [], [], [], []
+    khoa = {}
     for n in nodes:
         if n.t in ('a','link') and n.a.get('href') and 'next' in n.a.get('rel','').lower().split():
             tiep.append(n.a['href'])
@@ -331,6 +351,8 @@ def page(h, visible=False, url=''):
             if n.t in counts:
                 counts[n.t] += 1
             if f in forms:
+                if not button and (nhom := ngung(n,f)):
+                    d['nhom_khoa'] = khoa.setdefault(nhom,len(khoa)+1)
                 forms[f]['nut' if button else 'truong'].append(d)
             if not button and d['loai'] not in KHONG_HIEN and not next((p for p in up(n) if p.t in ('td','th')),None):
                 ten = d['nhan'] or d['ten'] or 'ô nhập'
@@ -356,7 +378,9 @@ def page(h, visible=False, url=''):
                   chu=clean(text(tree.r, ('table','nav','title','select','textarea','button'))),
                   bang=[table(rs) for rs in rows.values()], form=list(forms.values()), link=links, menu=menu)
     if visible:
-        result['chu'] = clean(text(tree.r, ('title','select','textarea','button')))
+        bo = ('title','select','textarea','button')
+        result['chu'] = clean(text(tree.r, bo))
+        result['an'] = sorted({*result['chu'].splitlines()}-{*clean(text(tree.r, (*bo,'hidden'))).splitlines()})  # câu có trong mã trang nhưng chưa hiện
     nhung, ma = json_nhung(nodes)
     for k,v in (('tiep',tiep),('o_nhap',gom(o_nhap+o_ngoai)),('o_ngoai',gom(o_ngoai)),('anh',anh),('khung',khung),('cap',gom(cap)),('json_nhung',nhung),('ma',ma)):
         if v:
@@ -992,17 +1016,50 @@ def do_api(p, scripts, seen, cho=6000):
 
 def bo_json(ra, theo, lists, left, canh_bao=()):
     # Danh sách từ API: gộp bản ghi của mọi trang, rồi tải chi tiết từng bản ghi theo mẫu {khóa}.
-    da_co, rows, kem = set(), [], []
+    ten_dem = set().union(*TEN_SO.values(),('limit','pagesize','perpage','cursor','endcursor'))
+    chi_dem = lambda k,v: v in (None,'',[],{}) or not isinstance(v,(dict,list)) and (k.lower().replace('_','').replace('-','') in ten_dem or bool(NEXT.fullmatch(k)))
+    def con_lai(data, khoa):
+        if not isinstance(data,dict):  # trang lỗi, hoặc trang đầu không có mảng mà trang sau mới có
+            return {}
+        con = {k:v for k,v in data.items() if k!=khoa[0]}
+        if khoa[1:] and (trong := con_lai(data.get(khoa[0]),khoa[1:])):
+            con[khoa[0]] = trong
+        return con
+    def phan_moi(con, thay):
+        # Bảng đi kèm mà các trang trước chưa có. Số và chữ lẻ như số trang, con trỏ, giờ tạo thì trang nào cũng khác nên không lấy.
+        out = {}
+        for k,v in con.items():
+            if isinstance(v,dict) and NOI_PHAN_TRANG.fullmatch(k) and not k.lower().endswith('links'):
+                v = phan_moi(v,thay)
+            elif not isinstance(v,(dict,list)) or k.lower().endswith('links') or dump([k,v]) in thay:
+                continue
+            else:
+                thay.add(dump([k,v]))
+            if v:
+                out[k] = v
+        return out
+    da_co, rows, kem, nguon, nhieu_trang = {}, [], [], [], False
     for p in lists:
         data, goc = p.get('json'), p.get('goc',p['url'])
         khoa = p['khoa'] if 'khoa' in p else tim_mang(data)
-        if goc not in da_co:
-            da_co.add(goc)
-            # Phần đi kèm mảng chính: quy định, tổng hợp, danh mục. Phản hồi không có mảng nào thì giữ cả phản hồi.
-            con = {k:v for k,v in data.items() if (k,)!=khoa} if isinstance(data,dict) else {}
-            if any(isinstance(v,(dict,list)) and v or isinstance(v,str) and len(v)>40 for v in con.values()) or khoa is None and data:
-                kem.append(dict(url=p['url'],**con) if isinstance(data,dict) else dict(url=p['url'],gia_tri=data))
-        rows += ban_ghi(data,khoa)
+        con = data if khoa is None else con_lai(data,khoa) if khoa else {}
+        trang_dau = goc not in da_co
+        them = phan_moi(con,da_co.setdefault(goc,set())) if isinstance(con,dict) else {}
+        if not trang_dau and them:
+            kem.append({'url':p['url'],**them})
+            nhieu_trang = True
+        if trang_dau:
+            # Phần đi kèm mảng chính: quy định, tổng hợp, đơn vị tính. Chỉ có số trang thì bỏ. Phản hồi không có mảng nào thì giữ cả phản hồi.
+            if con and (khoa is None or not all(chi_dem(k,v) for k,v in con.items())):
+                kem.append({'url':p['url'],**con} if isinstance(con,dict) else dict(url=p['url'],gia_tri=con))
+        moi = ban_ghi(data,khoa)
+        if khoa is not None and moi:
+            if not nguon or nguon[-1][0]!=goc:
+                nguon.append([goc,p['url'],len(rows),0])
+            nguon[-1][3] = len(rows)+len(moi)-1
+        rows += moi
+    # Nhiều danh sách gộp làm một: kho, tháng hay nhóm có khi chỉ nằm trong địa chỉ, bản ghi không tự nói nó của danh sách nào.
+    nguon = [dict(url=u,ban_ghi_tu=a,ban_ghi_den=b) for _,u,a,b in nguon] if len(da_co)>1 else []
     wanted = []
     if theo:
         shape = theo if '{' in theo else theo.rstrip('/')+'/{id}'
@@ -1022,8 +1079,8 @@ def bo_json(ra, theo, lists, left, canh_bao=()):
         canh_bao.append(f"CÓ THỂ THIẾU: {len(la)}/{len(pages)} chi tiết không có dữ liệu như các chi tiết còn lại, ví dụ {la[0]['url']}: {dump(la[0].get('json'))[:200]}.")
     details = [p['json'] for p in pages if 'json' in p]
     Path(ra).parent.mkdir(parents=True,exist_ok=True)
-    Path(ra).write_text(dump(dict(ban_ghi=rows,chi_tiet=details,**({'kem_theo':kem} if kem else {}))),'utf8')
-    lines = [f'Đã ghi {ra}: {{"ban_ghi": [{len(rows)} bản ghi từ {len(lists)} trang], "chi_tiet": [{len(details)} đối tượng]'+(f', "kem_theo": [phần khác của phản hồi]' if kem else '')+f'}}, {len(bad)} trang lỗi.', *canh_bao]
+    Path(ra).write_text(dump(dict(ban_ghi=rows,chi_tiet=details,**({'nguon':nguon} if nguon else {}),**({'kem_theo':kem} if kem else {}))),'utf8')
+    lines = [f'Đã ghi {ra}: {{"ban_ghi": [{len(rows)} bản ghi từ {len(lists)} trang], "chi_tiet": [{len(details)} đối tượng]'+(f', "nguon": [bản ghi thứ mấy, đếm từ 0, thuộc địa chỉ nào]' if nguon else '')+(f', "kem_theo": [{f"{len(kem)} phần khác của phản hồi, trang sau có bảng riêng nên phải gộp đủ các phần" if nhieu_trang else "phần khác của phản hồi"}]' if kem else '')+f'}}, {len(bad)} trang lỗi.', *canh_bao]
     if left:
         lines.append(f'CHƯA HẾT DANH SÁCH: còn trang chưa tải, bắt đầu từ {left[0]}. Gọi lại với địa chỉ này và tên tệp khác.')
     if len(wanted)>6000:
@@ -1154,7 +1211,7 @@ def thieu(goc, trang, chi_tiet=0):
         co = sum(len(ban_ghi(p.get('json'),p.get('khoa'))) for p in trang)
         doc = lambda ten: [v for p in trang for d in noi_khai(p.get('json')) for v in [so_phan_trang(d,ten)] if v is not None]
         khai, so_trang = [v for v in doc('total') if v>co], doc('pages')
-        if khai and co:
+        if khai and (co or any(isinstance(p.get('json'),dict) and any(k.lower() in TEN_MANG and v==[] for k,v in p['json'].items()) for p in trang)):
             return f'CÓ THỂ THIẾU: {goc} ghi có {max(khai)} bản ghi, mới tải {co}.'
         if so_trang and len(trang)<max(so_trang):
             return f'CÓ THỂ THIẾU: {goc} ghi có {max(so_trang)} trang, mới tải {len(trang)}.'
@@ -1235,6 +1292,7 @@ def tai_bo(ra, theo, *urls):
     """Tải các trang danh sách kèm trang tiếp theo, rồi mọi trang chi tiết có đường dẫn chứa `theo`. Ghi một tệp JSON."""
     lists, seen, queue, details, looks, quen, ngo, dung, chan = [], set(), [absolute(u) for u in urls], {}, set(), set(), {}, {}, {}
     goc = {u:u for u in queue}  # trang nào thuộc danh sách nào
+    giong, trung = {}, []
     while queue and len(seen)<300:
         queue = [u for u in dict.fromkeys(queue) if u not in seen]
         batch, queue = queue[:300-len(seen)], queue[300-len(seen):]
@@ -1259,9 +1317,12 @@ def tai_bo(ra, theo, *urls):
                     continue
             else:
                 look = net_trang(p,ke+nghi)
-                if 'loi' not in p and look in looks:
+                nguon = KEM_SO_TRANG.sub('',p['goc']).rstrip('?&/')  # hai chi nhánh có bảng y hệt nhau vẫn là hai danh sách
+                if 'loi' not in p and (nguon,look) in looks:
                     continue
-                looks.add(look)
+                looks.add((nguon,look))
+                if any(b['dong'] for b in p.get('bang',[])) and giong.setdefault(look,u)!=u:
+                    trung.append([giong[look],u])
             lists.append(p)
             ngo.update(dict.fromkeys(nghi))
             if 'json' in p and (to := trang_sau(p['url'],p['json'])):
@@ -1283,6 +1344,8 @@ def tai_bo(ra, theo, *urls):
         for b in (b for p in ds[1:] for b in p.get('bang',[]) if dump([b['cot'],b['dong']]) in dau):
             b.update(dong=[],nhu_trang_dau=True)
     canh_bao = [x for g,ds in nhom.items() for x in (thieu(g,ds,len(details)),'' if du_tong(ds) else dung.get(g,'')) if x][:6]
+    if trung:
+        canh_bao.append(f'{len(trung)} cặp địa chỉ có nội dung giống hệt nhau, đã giữ cả hai: {dump(trung[:3])}. Là cùng một danh sách thì chỉ tính một lần.')
     con = [u for u in ngo if u not in seen and u not in details]
     if con:
         canh_bao.append(f'CHƯA TẢI {len(con)} liên kết có đánh số hoặc nút sang tiếp, có thể là trang khác của danh sách: {dump(con[:5])}. Đúng là vậy thì gọi lại với các địa chỉ này.')
@@ -1393,6 +1456,10 @@ def cut(lines, limit):
     return '\n'.join(lines)[:limit]
 
 
+def ke_form(fs):
+    return [x for f in fs for x in (f"Form {f['method'].upper()} {f['action']}",*map(dump,f['truong']+f['nut']))]
+
+
 def xem(trang, dai=2500):
     p = trang
     lines = [f"{p.get('ma','')} {p['url']} {p.get('tieu_de','')}"]
@@ -1419,9 +1486,7 @@ def xem(trang, dai=2500):
             vals = list(dict.fromkeys(r[col] for r in rows if r.get(col)))
             if 0 < len(vals) <= 12 and any(re.search(r'[^\W\d_]',v) for v in vals):
                 lines.append(col+': '+', '.join(vals))
-    for f in p.get('form',[]):
-        lines.append(f"Form {f['method'].upper()} {f['action']}")
-        lines.extend(map(dump,f['truong']+f['nut']))
+    lines.extend(ke_form(p.get('form',[])))
     groups = defaultdict(list)
     for name,href in p.get('link',[]):
         pattern = re.sub(r'(?<=/)[\d]+(?=/|$|\?)|(?<==)\d+', '<...>',href)
@@ -1441,14 +1506,28 @@ def buttons(f):
     return [d for d in f['nut'] if d['loai']=='submit' and not d.get('disabled')]
 
 
+def trang_ve(path):
+    """Trang ứng dụng trả về sau một việc đã gửi. Biểu mẫu của bước sau có khi chỉ nằm ở đó, mở địa chỉ thì không thấy lại."""
+    if not str(path).startswith(str(WEB)):
+        return None
+    with SO.open('a+',encoding='utf8') as f:
+        url = next((r['url'] for r in latest(f).values() if r.get('trang_ve')==path),None)
+    if not url:
+        raise ValueError(f'{path} không phải trang trả về của lần gửi gần nhất. Ghi đúng đường dẫn đã nêu lúc chốt, hoặc địa chỉ trang trên ứng dụng')
+    return dict(page(giai_ma(Path(path).read_bytes()),True,url),url=url)
+
+
 def prepare_form(job, req, errors):
-    p = request(absolute(job['trang']), visible=True)
+    p = trang_ve(job['trang'])
+    req['da_luu'] = job['trang'] if p else ''  # mỗi trang trả về là của riêng một việc: cùng nội dung mà khác trang thì là hai việc
+    p = p or request(absolute(job['trang']), visible=True)
     base = p['url']
     data, files = job.get('truong') or {}, req['tep']
     names = set(data) | set(files)
     dong = {str(x) for x in values(job.get('truong_dong'))}  # trường do JavaScript của trang thêm hay điền, HTML gốc không có
     mau_dong = lambda f: {re.sub(r'\d+','#',d['ten'] or '') for d in f['truong'] if re.search(r'\[\d+\]|[._-]\d+(?:$|[._-])',d['ten'] or '')}  # items[0][ma] có sẵn thì items[1][ma] là dòng thêm
     du = lambda f: all(x in {d['ten'] for d in f['truong']+buttons(f)} or re.sub(r'\d+','#',x) in mau_dong(f) for x in names-dong)
+    goi = lambda x: clean(str(x or '')).lower()
     candidates = []
     for f in p.get('form',[]):
         if f['method'] != 'post':
@@ -1467,11 +1546,19 @@ def prepare_form(job, req, errors):
         candidates = [f for f in candidates if all(v==values(data[k]) for k,v in an(f).items() if k in data)] or candidates
         if len(candidates)>1:  # cùng đích mà khác trường: lấy biểu mẫu có đủ các trường việc này nêu
             candidates = [f for f in candidates if du(f)] or candidates
+        # Hai biểu mẫu chỉ có nút của cùng một đối tượng, như Xác nhận và Sửa lại. Khác đối tượng thì việc phải nói rõ đối tượng nào:
+        # phiếu cần duyệt vừa có người duyệt, nút bị khóa hay đổi chữ, thì không được chọn sang phiếu khác.
+        if len(candidates)>1 and job.get('nut') and len({dump(an(f)) for f in candidates})==1:
+            candidates = [f for f in candidates if any(goi(job['nut'])==goi(d.get('chu',d['gia_tri'])) for d in f['nut'])] or candidates
         if len(candidates)>1:
             raise ValueError(f"Có {len(candidates)} form POST hợp action và trường {sorted(names)}. Thêm trường ẩn để chọn đúng một, ví dụ {dump([an(f) for f in candidates[:4]])}")
     if len(candidates)!=1:
         raise ValueError(f"Có {len(candidates)} form POST hợp action và trường {sorted(names)}. Các biểu mẫu POST trên trang: {dump([[urljoin(base,f['action']),sorted({d['ten'] for d in f['truong'] if d['ten']})[:15]] for f in post[:4]])}")
     f = candidates[0]
+    if req['da_luu']:
+        khuon = lambda x: (re.sub(r'\d+', '#', x['action']), {d['ten'] for d in x['truong']})
+        if list(map(khuon, post)).count(khuon(f)) == 1:
+            req['tu_trang'] = req['da_luu']
     for d in f['truong']:  # trang đã đổi: biểu mẫu còn lại là của đối tượng khác
         ten, cu = d['ten'] or '', values(d['gia_tri'])
         if d['loai']!='hidden' or not any(cu) or MOT_LAN.search(ten) or ten in dong or not (
@@ -1484,7 +1571,6 @@ def prepare_form(job, req, errors):
                           f'Trường này do người dùng chọn qua JavaScript thì thêm "truong_dong": [{dump(ten)}] vào việc')
     toi = lambda d: urldefrag(urljoin(base,d.get('formaction') or f['action'])).url
     dich, nut = {toi(d) for d in buttons(f)}, buttons(f)
-    goi = lambda x: clean(str(x or '')).lower()
     if job.get('nut'):
         nut = [d for d in nut if goi(job['nut']) in (goi(d.get('chu')),goi(d['gia_tri']),goi(d['nhan']))]
     else:
@@ -1492,14 +1578,18 @@ def prepare_form(job, req, errors):
             nut = [d for d in nut if toi(d)==urldefrag(urljoin(base,job['action'])).url]
         nut = [d for d in nut if d['ten'] in data and d['gia_tri'] in values(data[d['ten']])] or nut
     # Hai nút khác đích, khác trường gửi kèm là hai quyết định khác nhau: phải nói rõ bấm nút nào, không gửi thiếu.
-    if buttons(f) and (not nut or len({(toi(d),d['ten'] and (d['ten'],d['gia_tri'])) for d in nut})>1):
+    # Nút gửi bằng JavaScript, hoặc nút khóa chờ điền xong mới mở: việc này có điền vào ô đang trống.
+    dien = any(d['ten'] in data and d['loai']!='hidden' and not d.get('readonly') and not d.get('disabled') and not any(values(d['gia_tri'])) for d in f['truong'])
+    qua_js = any((d['loai']=='button' or dien) and (dien or not d.get('disabled')) and goi(job.get('nut'))==goi(d.get('chu') or d['gia_tri']) for d in f['nut'])
+    if (buttons(f) or job.get('nut') and not qua_js) and (not nut or len({(toi(d),d['ten'] and (d['ten'],d['gia_tri'])) for d in nut})>1):
         raise ValueError(('Không có nút '+dump(job['nut']) if job.get('nut') and not nut else 'Biểu mẫu có nhiều nút khác nhau')+
                          ', nêu "nut": chữ trên nút cần bấm. Các nút: '+dump([[d.get('chu') or d['gia_tri'],toi(d)] for d in buttons(f)]))
     req.update(method='POST',url=toi(nut[0]) if nut else urldefrag(urljoin(base,f['action'])).url,
-               truoc=p.get('chu',''),enctype=f['enctype'],trang=base,form_cu=p['form'])
+               truoc=p.get('chu',''),truoc_an=p.get('an',[]),enctype=f['enctype'],trang=base,form_cu=p['form'])
     groups = defaultdict(list)
+    mo = {d.get('nhom_khoa') for d in f['truong'] if d['ten'] in names}|{None}  # việc nêu ô trong nhóm khóa hay dòng mẫu: JavaScript đã mở nhóm đó
     for d in f['truong']:
-        if d['ten'] and not d.get('disabled'):
+        if d['ten'] and not d.get('disabled') and d.get('nhom_khoa') in mo:
             groups[d['ten']].append(d)
     for d in nut[:1]:
         if d['ten']:
@@ -1618,7 +1708,11 @@ def khoa_khai(job, r):
 
 def khoa_neu(job, r):
     """Khóa theo những gì việc nêu ra và đối tượng mà trang đang mở. Số phiên bản, giờ do trang tự điền đổi sau mỗi lần tải nên không tính."""
-    return digest(dump([r['method'],r['url'],job.get('trang'),job.get('nut'),r.get('json'),{k:r['truong'].get(k) for k in sorted(job.get('truong') or {})},
+    trang = job.get('trang')
+    # Mở bằng trang đã lưu hay bằng địa chỉ thật thì vẫn là một biểu mẫu. Còn hai địa chỉ cùng dẫn về một trang (chọn kho A, kho B) là hai việc.
+    if r.get('da_luu') and (r['danh'] or any(DINH_DANH.search(k) and v for k,v in (job.get('truong') or {}).items())):
+        trang = r['trang']
+    return digest(dump([r['method'],r['url'],trang,job.get('nut'),r.get('json'),{k:r['truong'].get(k) for k in sorted(job.get('truong') or {})},
                         r['danh'],bam_tep(r),job['ma'] if job.get('lap_lai') else '']).encode())
 
 
@@ -1669,7 +1763,7 @@ def thu(ds):
                 errors.append(str(exc) or type(exc).__name__)
         body = r.get('json',r['truong'])
         result.append(dict(ma=job.get('ma'),ok=not errors,khoa=key,khoa_neu=neu,loi=errors,doi=r['doi'],
-                           url=r.get('url'),method=r.get('method'),than=hide(dump(body))[:600],tep=r['tep']))
+                           url=r.get('url'),method=r.get('method'),than=hide(dump(body))[:600],tep=r['tep'],tu_trang=r.get('tu_trang')))
     KIEM.parent.mkdir(parents=True,exist_ok=True)
     KIEM.write_text(dump(kiem),'utf8')
     return result
@@ -1692,7 +1786,7 @@ def encode(r, job=()):
     stable = {k:v for k,v in fields.items() if k not in r['an'] or k in r['neu']}
     p = urlsplit(r['url'])
     target = [origin(r['url']),p.path or '/',p.query]
-    key = digest(dump([r['method'],target,'json' in r,r.get('json'),stable,bam_tep(r),job['ma'] if job and job.get('lap_lai') else '']).encode())
+    key = digest(dump([r['method'],target,'json' in r,r.get('json'),stable,bam_tep(r),job['ma'] if job and job.get('lap_lai') else r.get('da_luu','')]).encode())
     if 'json' in r:
         return key,dump(r['json']).encode(),'application/json'
     if not fields and not files and 'enctype' not in r:  # API không cần thân
@@ -1751,7 +1845,7 @@ CHUA_RO = ('lần trước đã gửi mà không rõ kết quả, có thể đã
 CHO_DOC = 'chờ đọc câu trả lời của việc trước'  # harness đọc xong mà thấy ổn thì tự gửi tiếp
 YES = re.compile(r'x[aá]c[\s_-]*nh[aậ]n|đồng ý|dong[\s_-]*y|chắc chắn|tiếp tục|confirm|proceed|\b(?:ok|yes)\b',re.I)
 CON_BUOC = re.compile(YES.pattern+r'|hoàn (?:tất|thành)|kết thúc|chốt|nộp|tiếp theo|bước (?:sau|tiếp|\d)|finish|complete|submit|next|finali[sz]e',re.I)  # chỉ để cảnh báo, không tự bấm
-TROUBLE = re.compile(r'(?<!hàng )(?<!phẩm )(?<!bị )\blỗi\b|không (?:thể|hợp lệ|thành công|được phép|tìm thấy|đủ|có quyền|khớp|tồn tại)|chưa (?:được )?(?:lưu|gửi|ghi)|'
+TROUBLE = re.compile(r'(?<!hàng )(?<!phẩm )(?<!bị )\blỗi\b|không (?:(?:lưu|ghi|gửi) được|thể|hợp lệ|thành công|được phép|tìm thấy|đủ|có quyền|khớp|tồn tại)|chưa (?:được )?(?:lưu|gửi|ghi)|'
                      r'chưa đăng nhập|thất bại|bắt buộc|vui lòng|hết hạn|vượt (?:quá|hạn|tồn|mức|định|số|giới)|trước đó|đã tồn tại|bị từ chối|'
                      r'\b(?:error|invalid|failed|failure|denied|forbidden|required|rejected|expired|exceed\w*)\b',re.I)
 THEM_KHI_HOI = re.compile(r'(?:^|_|-)(?:chac|sure|force|agree|accept|buoc|step|rev|version|token|time|luc)(?:$|_|-)|csrf|xsrf|nonce',re.I)
@@ -1820,9 +1914,18 @@ def dang_ngo(p, moi, gui='', r=None):
         if isinstance(v,str) and re.fullmatch(r'status|state|result|outcome|trang_?thai|ket_?qua',k,re.I) and TU_CHOI.search(v) and not TU_CHOI.search(gui):
             return f'{k} = {dump(v)[:150]}'
     if isinstance(data,(dict,list)):
-        for v in data.values() if isinstance(data,dict) else [data]:  # làm theo lô: có dòng được dòng không
+        hop = [data] if isinstance(data,dict) else []  # kết quả hay được bọc thêm một lớp: {"success": true, "data": {"results": [...]}}
+        hop += [v for x in hop for k,v in x.items() if isinstance(v,dict) and re.fullmatch(r'data|results?|response|payload|ket_?qua',k,re.I)]
+        for x in hop:
+            if isinstance(x.get('errors'),list) and any(x['errors']) and dump(x['errors']).lower() not in gui:
+                return 'errors = '+dump(x['errors'])[:300]
+        for v in [v for x in hop for v in x.values()] or [data]:  # làm theo lô: có dòng được dòng không
             if xau := [x for x in v if tu_choi(x,gui)] if isinstance(v,list) else []:
                 return dump(xau)[:300]
+            if p.get('ma')==207 and isinstance(v,list):
+                for x in v:
+                    if isinstance(x,dict) and re.fullmatch(r'[45]\d\d',str(x.get('status'))):
+                        return dump(x)[:300]
         moi = '\n'.join(chuoi(data))  # tên khóa như "error": null không phải là lỗi
     for m in TROUBLE.finditer(moi):
         if re.sub(r'(?<=\w{4})ed$','',m[0].lower()) not in gui:
@@ -1889,7 +1992,7 @@ def gui(ds, han=180, tin=()):
     Việc bị từ chối thì các việc cùng kiểu vẫn gửi tiếp vì chúng độc lập. Gặp việc khác kiểu thì dừng: bước sau như chốt sổ, gửi duyệt có thể
     dựa vào việc chưa thành. tin: các câu đáng ngờ mà người đọc đã xác nhận là vô hại, và mã các kiểu việc đã có câu như vậy."""
     da_kiem = json.loads(KIEM.read_text('utf8')) if KIEM.exists() else {}
-    result, lan_nay, bat_dau, vi = [], set(), time.monotonic(), 'việc trước đó lỗi nên chưa tới lượt'
+    result, lan_nay, da_neu, bat_dau, vi = [], set(), set(), time.monotonic(), 'việc trước đó lỗi nên chưa tới lượt'
     hong, lien = {}, 0  # kiểu của việc chưa thành -> vì sao việc khác kiểu phải chờ
     con_doc = 15  # giây cho việc mở lại thứ vừa tạo, ứng dụng chậm thì nhường giờ cho các việc chưa gửi
     # Giữ khóa từ lúc đọc sổ tới lúc ghi kết quả cuối.
@@ -1919,6 +2022,8 @@ def gui(ds, han=180, tin=()):
                 break
             row.update(khoa=key,khoa_neu=khoa_neu(job,r),khai=khoa_khai(job,r),danh=r['danh'])
             row['kieu'] = digest(loai.encode())[:16]
+            if r.get('tu_trang'):
+                row['tu_trang'] = r['tu_trang']  # việc này điền tiếp biểu mẫu trên trang trả về của việc trước
             r['ma'] = job.get('ma')
             # gui_lai là lời khai đã xem lại ứng dụng và việc chưa có hiệu lực. Trong cùng một lần gửi thì không ai kịp xem.
             cu = viec_cu(muc,job,r,key)
@@ -1967,7 +2072,8 @@ def gui(ds, han=180, tin=()):
             old = set(r['truoc'].splitlines())
             nut = lambda fs: dict.fromkeys(clean(str(d.get('chu') or d['gia_tri'] or '')) for x in fs for d in buttons(x))
             lines = (dump(p['json']) if 'json' in p else p.get('chu','')).splitlines()
-            moi = '\n'.join(x for x in lines if x not in old)
+            hien = {*r.get('truoc_an',[])}-{*p.get('an',[])}  # câu báo lỗi đặt sẵn trong trang, giờ mới hiện ra
+            moi = '\n'.join(x for x in lines if x not in old or x in hien)
             if them := [x for x in nut(p.get('form',[])) if x and x not in nut(r.get('form_cu') or []) and x not in moi]:
                 moi += f"\n[nút mới trên trang: {', '.join(them[:8])}]"
             if con_doc > 0:
@@ -1975,6 +2081,13 @@ def gui(ds, han=180, tin=()):
                 moi += doc_lai(p,r)
                 con_doc -= time.monotonic() - luc_doc
             moi = hide(moi.strip())
+            if p.get('tep_html') and (ve := [x for x in p.get('form',[]) if x['method']=='post']):
+                row['trang_ve'] = p['tep_html']
+                dang = lambda x: (x['action'],[d['ten'] for d in x['truong']])
+                ve = [x for x in ve if dang(x) not in map(dang,r.get('form_cu') or [])]
+                if ve and (khuon := re.sub(r'\d+','#',dump(list(map(dang,ve))))) not in da_neu:  # chỉ kèm biểu mẫu mới hiện ra, các việc cùng khuôn thì một lần
+                    da_neu.add(khuon)
+                    row['form_ve'] = cut(hide('\n'.join(ke_form(ve))).splitlines(),1500)
             row.update(ma_http=p['ma'],url=p['url'],moi=moi if len(moi)<=1500 else f'{moi[:900]}\n[... bỏ {len(moi)-1400} ký tự ...]\n{moi[-500:]}')
             if trang_dang_nhap(p) and not trang_dang_nhap(dict(p,url=r['url'],form=r.get('form_cu') or [])):
                 row['loi'] = 'bị đẩy về trang đăng nhập, việc chưa được nhận'
@@ -2138,8 +2251,13 @@ def main(cmd,*args):
     if cmd=='so':
         return dump(so())
     if cmd=='tai':
-        return dump([{k:p[k] for k in ('url','tep','tep_html','loi') if k in p} if 'json' not in p else dict(url=p['url'],tep=save(WEB/'tep','du_lieu.json',dump(p['json']).encode(),numbered=True))
-                     for p in lay_nhieu([u for u in args if not unsafe(u)])])
+        urls = [u for u in args if not unsafe(u)]
+        rows = []
+        for u,p in zip(urls,lay_nhieu(urls)):
+            if 'json' in p:
+                p['tep'] = save(WEB/'tep','du_lieu.json',dump(p['json']).encode(),numbered=True)
+            rows.append(dict(url=u,**{k:p[k] for k in ('tep','tep_html','loi') if k in p}))
+        return dump(rows)
     if cmd=='bo':
         return tai_bo(*args)
     if cmd=='form':
@@ -2195,6 +2313,7 @@ class View:
     values: list = field(default_factory=list)
     links: list = field(default_factory=list)  # địa chỉ các tệp đính kèm mà trang trỏ tới
     saved: str = ""                            # tệp JSON chứa đủ nội dung
+    errors: dict[str, str] = field(default_factory=dict)
 
     def split(self):
         """Tách phần cuối do thư viện ghi. Chỉ tin dòng cuối cùng, vì chữ trên trang web có thể giả dạng các dòng này."""
@@ -2301,12 +2420,23 @@ class Web:
         return await self._data("gui",path,seconds,json.dumps(list(known),ensure_ascii=False),limit=seconds+13)
 
     async def download(self, urls, limit=60):
-        """Tải tệp đính kèm về máy của đề. values là các đường dẫn tải được."""
+        """links và values là URL và đường dẫn tương ứng của các tệp tải được."""
+        urls = dict.fromkeys(urls)
         got = await self._data("tai", *urls, limit=limit)
-        rows = got if isinstance(got, list) else []
-        view = View("\n".join(f"{r['url']}: {r.get('tep') or r.get('loi') or 'là trang web, dùng web_xem'}" for r in rows) or str(got),
-                    bool(rows))
-        view.values += [r["tep"] for r in rows if r.get("tep")]
+        if isinstance(got, str):
+            return View(got, False, errors=dict.fromkeys(urls, got or "Không nhận được tệp"))
+        rows = {r["url"]: r for r in got} if isinstance(got, list) else {}
+        view = View("", bool(rows))
+        lines = []
+        for url in urls:
+            row = rows.get(url, {})
+            if path := row.get("tep"):
+                view.links.append(url)
+                view.values.append(path)
+            elif not row or "loi" in row:
+                view.errors[url] = row.get("loi") or "Không nhận được tệp"
+            lines.append(f"{url}: {path or view.errors.get(url) or 'là trang web, dùng web_xem'}")
+        view.text = "\n".join(lines)
         return view
 
     async def collect(self, target, link, urls, limit=120):

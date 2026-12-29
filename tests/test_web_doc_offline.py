@@ -9,6 +9,14 @@ from tests.web_gia import WebCase, table
 
 
 class Reading(WebCase):
+    def test_hai_nguon_bang_giong_het(self):
+        """Hai chi nhánh có bảng số như nhau là hai danh sách, nhưng trang 1 và địa chỉ không số trang chỉ là một."""
+        self.lib(lambda path, q, h: "<title>" + q.get("cn", "") + "</title>" + table([("DV01", "/ct/1")]))
+        for urls, n in ((["/thu?cn=Hue", "/thu?cn=Vinh"], 2), (["/thu", "/thu?page=1"], 1), (["/thu?cn=Hue", "/thu?cn=Hue&page=1"], 1)):
+            text, data = self.bundle("", *urls)
+            self.assertEqual(len(data["trang"]), n, urls)
+            self.assertEqual("giống hệt nhau" in text, n == 2)
+
     # ---- trang HTML ----
 
     def test_gia_tri_nam_trong_o_nhap(self):

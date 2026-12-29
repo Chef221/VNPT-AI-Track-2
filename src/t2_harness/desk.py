@@ -8,18 +8,21 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import posixpath
 import re
 import shlex
 import time
 import traceback
 from typing import Any
 
+import openai
+
 from . import decide as decide_mod, docs
 from .box import Box
 from .decide import MAX_INPUT, Verdict, decide
 from .gateway import Gateway, Reply
 from .gather import gather
-from .guard import sends_data, touches_input, writes_output
+from .guard import _parts, _targets, sends_data, touches_input, writes_output
 from .tools import Outcome, make_tool, unpack_arrays
 from .trace import Trace
 from .web import Web
@@ -61,18 +64,22 @@ REASON_TOOL = make_tool(
     "từng mục và thao tác phải làm, ghi luôn tệp kết quả có số tính ra. Gọi một lần khi mọi mục và quy định cần dùng đều đã hiện rõ trong các ảnh đã xem, "
     "trước lần duyệt, từ chối, gửi hay lưu đầu tiên. Đề chỉ chép giá trị có sẵn thì không cần gọi.", {})  # có ô ghi chú thì người lái điền cả dữ kiện sai vào
 
-CHECK = """Ảnh là màn hình một phần mềm lúc này. Người đang thao tác cho rằng: {claim}
-
-Trả lời đúng hai dòng.
-Dòng 1: "THẤY: " rồi chép từ ảnh: mã, tên của mục đang mở hoặc đang được chọn; việc đang chờ xác nhận nếu có; giá trị hiện có trong từng ô được nhắc tới, ô trống thì ghi là trống.
-Dòng 2: DUNG hoặc SAI. SAI khi một thứ ở dòng 1 khác với điều người đó cho rằng. Thứ không thấy trong ảnh thì bỏ qua. \
-Viết không dấu, viết tắt, khác chữ hoa, khác dấu phân nhóm số, chữ bị cắt ở mép khung vẫn là DUNG."""
+ROWS = """Ảnh là màn hình một phần mềm. Trên ảnh có bảng hay danh sách mà mỗi dòng có trạng thái xử lý (đang chờ, đã duyệt, từ chối, chữ viết tắt như vậy…) thì chép mọi dòng nhìn thấy, mỗi dòng một hàng: mã hoặc tên | trạng thái, đúng chữ trên ảnh. Nhìn từng dòng, không suy từ dòng trên. Có chú thích chữ viết tắt thì chép thêm ở hàng cuối.
+Không có bảng như vậy thì trả lời đúng một chữ: KHONG"""
+CHECK = """Ảnh là màn hình một phần mềm lúc này. Trả lời đúng ba dòng, viết xong dòng trên rồi mới viết dòng dưới.
+Dòng 1: "ĐANG CHỌN: " rồi chép từ ảnh đủ mọi ô của dòng đang được chọn theo thứ tự cột, hoặc mã, tên, ngày, số tiền của mục đang mở. Tìm theo dấu hiệu trên ảnh: dòng khác màu nền với các dòng kia, ô đã tích, tiêu đề trang chi tiết, hộp thoại đang hỏi. \
+Con trỏ chuột không phải dấu hiệu chọn. Nhiều dòng được chọn hoặc có ô đang sửa thì chép hết các dòng đó.
+Dòng 2: "Ô NHẬP: " rồi chép giá trị hiện có trong từng ô nhập, ô chọn. Ô trống thì ghi là trống.
+Dòng 3: DUNG hoặc SAI, so dòng 1 và dòng 2 với điều người đang thao tác cho rằng: {claim}
+SAI khi mục đang chọn không phải mục người đó nêu, hoặc một giá trị người đó nêu khác với giá trị đã chép. Mục người đó nêu có mặt ở dòng khác trong bảng vẫn là SAI. \
+Thứ không thấy trong ảnh thì bỏ qua. Viết không dấu, viết tắt, khác chữ hoa, khác dấu phân nhóm số, chữ bị cắt ở mép khung vẫn là DUNG."""
 CONCLUSION = "/tmp/t2/ket_luan.txt"
 ON_SCREEN = """### Cách làm riêng cho đề này
 Phần mềm của đề chỉ dùng được bằng màn hình, đồng nghiệp sẽ bấm theo kết luận của bạn. {web}
 - Đầu chương trình đặt dữ kiện từng mục thành biến, chép đúng từng ô, kể cả ô ghi 'không có'. In lại dữ kiện này cạnh kết luận để đối chiếu.
 - Ghi vào {stage}""" + CONCLUSION + """: theo đúng thứ tự phải làm, từng mục cần thao tác gì, chọn mã hay nhập giá trị nào, điều khoản nào. Nêu cả mục không được đụng tới.
-- Đề đòi tệp kết quả thì vẫn ghi dưới {stage} như thường.
+- Tệp đang mở trên màn hình không nằm trong máy này. Không dựng lại tệp đó. Chỉ nêu trong kết luận phải điền gì vào đâu.
+- Tệp kết quả riêng dưới /app/ thì ghi dưới {stage}/app/.
 - Dữ kiện của một mục thiếu hoặc mâu thuẫn thì gọi tra_lai, nêu đúng mục và ô cần xem lại."""
 
 COLLECT_PROMPT = """\
@@ -113,7 +120,7 @@ LEFT_OVER = "Chưa kết thúc, còn việc giao lại phải chắc là đã l�
 TOO_EARLY = ("Bị từ chối, chưa ghi gì. Kết quả trong /app/output do `quyet` ghi sau khi đồng nghiệp tính. Dữ liệu đủ rồi thì gọi `quyet` ngay, "
              "nêu các tệp dữ liệu, không cần tự tính.")
 READ_ONLY = ("Bị từ chối, chưa ghi gì. Không thêm hay sửa tệp trong /app. Tệp tải về hay tệp tạm thì để ở " + DATA + ".")
-WRAP_UP = ("Còn khoảng {left} giây. Nếu chưa có kết quả thì gọi `quyet` ngay với dữ liệu đang có. Có rồi thì gọi finish.")
+WRAP_UP = ("Còn khoảng {left} giây. Còn việc giao lại thì làm nốt trước. Chưa có kết quả thì gọi `quyet` ngay với dữ liệu đang có. Xong hết mới gọi finish.")
 
 
 def _clip(text: str, limit: int, rest: str) -> str:
@@ -122,6 +129,13 @@ def _clip(text: str, limit: int, rest: str) -> str:
         return text
     kept = text[:limit].rsplit("\n", 1)[0]
     return f"{kept}\n[... đã cắt {len(text) - len(kept)} ký tự: {rest}]"
+
+
+def _gaps(errors: dict[str, str], prefix: str) -> str:
+    grouped = {}
+    for path, error in errors.items():
+        grouped.setdefault(error, []).append(path)
+    return "\n".join(f"{prefix}{', '.join(paths)}: {error}" for error, paths in grouped.items())
 
 
 class Desk:
@@ -136,6 +150,7 @@ class Desk:
         self.notes: list[str] = []  # ghi_lai của các lần xem màn hình
         # v-flash bỏ sót nét gạch ngang ở chữ viết tay, v-pro tắt suy luận thì không (bench/do_doc_anh.py).
         self.reader = gateway.sibling(reader)
+        self.eye = gateway.sibling("v-swift")
         self.texts: list[str] = []       # tệp chữ của các lần đọc tài liệu
         self.known: dict[str, str] = {}  # tài liệu đã đọc trọn và tệp chữ của nó
         self.fetched: dict[str, str] = {}  # tệp web_tai đã tải và mô tả
@@ -209,7 +224,8 @@ class Desk:
 
     def check(self, name: str, raw: str) -> str | None:
         """Lý do từ chối trước khi chạy, hoặc None."""
-        early = self._left() > (REASON_TIME if self.reasons else 60)
+        left = self._left()
+        early = left > (REASON_TIME if self.reasons else 60)
         if self.web and (self.decides or self.reasons) and sends_data(name, raw):
             # Gửi tay thì không có sổ để tránh gửi hai lần, nên chỉ mở khi đường chính đã không làm được.
             if early and self.tries < 3 and self.returned < 2:
@@ -220,17 +236,23 @@ class Desk:
         if not self.decides:
             return None
         writes = writes_output(name, raw)
+        if self.settled and self.last.saved and name in ("write_file", "run") and not self._stale():
+            path, text = _parts(name, raw)
+            saved = {p.removeprefix(decide_mod.STAGE) for p in self.last.saved}
+            if posixpath.normpath(posixpath.join("/app", path)) in saved or any(
+                    p in text and re.search(_targets(re.escape(p) + r"""(?=$|[\s'"|;&])"""), text) for p in saved):
+                return "Không ghi đè tệp đã chốt. Chỉ bổ sung tệp còn thiếu."
         if not self.unlocked and early and writes:
             return TOO_EARLY
         if not self.unlocked and touches_input(name, raw):
             return READ_ONLY
-        if name == "finish" and early:
-            if not (self.done or self.refused):
+        if name == "finish" and left > 5 and not self.refused:  # Vòng chính còn nhận một lượt gọi.
+            if self.todo:
+                self.refused = True
+                return LEFT_OVER.format(todo="\n".join(f"- {t}" for t in self.todo))
+            if early and not self.done and not (self.owed and all(r.get("chua_doc") and not r.get("ngo") for r in self.owed)):
                 self.refused = True
                 return NOT_YET
-            if self.todo:
-                text, self.todo = LEFT_OVER.format(todo="\n".join(f"- {t}" for t in self.todo)), []
-                return text
         self.wrote = self.wrote or writes
         return None
 
@@ -254,13 +276,20 @@ class Desk:
             return await self._reason()
         return None
 
+    async def _download(self, links):
+        got = await self.web.download(links)
+        for url in links:
+            self.gaps.pop(url, None)
+        self.gaps.update(got.errors)
+        return got
+
     async def _attachments(self, links: list[str], most: int = 60) -> str:
         """Tệp đính kèm trên trang vừa mở thì tải và đọc luôn, model khỏi phải tự dò cách tải. Nhiều hơn most thì chờ model chọn."""
         new = [u for u in links if u not in self.attached]
         if not new or len(new) > most or self._left() < 90:
             return ""
         self.attached.update(new)
-        got = await self.web.download(new)
+        got = await self._download(new)
         pages, _ = await docs.find(self.box, got.values)
         self.fetched.update((p, "Tệp đính kèm tải từ web") for p in got.values if p not in pages)
         text = f"\n\nHarness đã tải các tệp đính kèm:\n{got.text[:3000]}"
@@ -268,7 +297,7 @@ class Desk:
             read = await docs.read(self.box, self.reader, pages, "", min(self.deadline - 60, time.monotonic() + 100), self._log,
                                    max_images=AUTO_IMAGES, seen=self.copies, task=self.instruction)
             if read.saved:
-                self._note_docs(pages, read, new if len(pages) == len(new) else None)
+                self._note_docs(pages, read, got.links if len(pages) == len(got.links) else None)
             text += "\nNội dung đã đọc, `quyet` cũng nhận được: " + read.text
         return text
 
@@ -307,14 +336,14 @@ class Desk:
                       + (" Tài liệu đang hiện trên màn hình thì đọc bằng man_hinh, ảnh đã xem đủ chữ thì chép vào ghi_lai." if self.reasons else ""))
             if not paths:
                 return Outcome(cannot, ok=False)
-        asked = list(paths)
+        asked = []
         if links and self.web:
-            got = await self.web.download(links)
+            got = await self._download(links)
+            cannot = _gaps(got.errors, "CHƯA TẢI ")
             paths = [p for p in paths if p not in links] + got.values
-            if len(got.values) < len(links):
-                asked = [p for p in asked if p not in links]
+            asked = got.links
             if not paths:
-                return Outcome(got.text, ok=False)
+                return Outcome(cannot or got.text, ok=False)
         # Nhìn lại thì chép mới, không dùng bản chép cũ, nên chỉ cho vài trang mỗi lần.
         read = await docs.read(self.box, self.reader, paths, pages, until or self.deadline - 30, self._log,
                                max_images=8 if known else None, seen=None if known else self.copies, force=known, task=self.instruction)
@@ -360,6 +389,8 @@ class Desk:
     async def _decide_once(self, args: dict[str, Any]) -> Outcome:
         # Phiên quyết cần hơn 20 giây và chừa 25 giây để kết thúc.
         if self._left() <= 45:
+            if self.settled and self.last.saved and not self._stale():
+                return Outcome("Không đủ giờ gọi quyet. Giữ tệp đã chốt, bổ sung tệp còn thiếu và kiểm tra việc đã gửi.", ok=False)
             self.unlocked = True
             return Outcome("Không đủ giờ gọi quyet. Tự ghi ngay kết quả đang có rồi gọi finish.", ok=False)
         files = args.get("du_lieu", [])
@@ -375,20 +406,15 @@ class Desk:
         parts = await self._web_state()
         if self.todo:
             parts.append("### Việc phiên trước giao lại\n" + "\n".join(self.todo))
-        if self.owed:
-            parts.append("### Việc trong kế hoạch trước mà ứng dụng CHƯA nhận, hoặc đã nhận nhưng chưa chắc trọn vẹn\n"
-                         "Đề vẫn cần thì đưa lại vào mảng với nguyên `ma`, sửa chỗ bị từ chối nếu có. Việc DA_GUI đã có trên ứng dụng: xem lại rồi chỉ làm phần còn thiếu.\n" +
-                         _clip("\n".join(f"- {r.get('ma')}: {r.get('trang_thai')} {r.get('url') or ''} {r.get('than') or ''} {r.get('loi') or r.get('ngo') or ''}" for r in self.owed),
-                               8_000, f"tổng cộng {len(self.owed)} việc"))
         if self.did:
             parts.append("### Lệnh đổi trạng thái máy đã chạy từ trước, không chạy lại\n" + "\n".join(self.did)[-6000:])
         if self.gaps:
-            parts.append("### Dữ liệu harness biết là CÓ THỂ CÒN THIẾU\n" + _clip("\n".join(f"- {k}: {v}" for k, v in self.gaps.items()), 6_000, "còn nữa") +
+            parts.append("### Dữ liệu harness biết là CÓ THỂ CÒN THIẾU\n" + _clip(_gaps(self.gaps, "- "), 6_000, "còn nữa") +
                          "\nCần cho đề thì trang web tự đọc bằng `xem`, trang ảnh thì đọc bằng `doc_anh`. Không coi phần thiếu là không có.")
         if self.machine:
             parts.append(f"### Máy\n{self.machine}")
         if str(args.get("ghi_chu") or "").strip():
-            parts.append(f"### Ghi chú của đồng nghiệp\n{str(args['ghi_chu'])[:4000]}")
+            parts.append(f"### Ghi chú của đồng nghiệp (chưa kiểm chứng, phải tính lại mọi kết luận từ dữ liệu gốc)\n{str(args['ghi_chu'])[:4000]}")
         parts.insert(0, await self._gather(files, parts))
         data, verdict = "\n\n".join(parts), None
         # Chỉ xét giờ còn lại, không xét nhịp các lượt trước: nhịp đó gồm cả lúc chờ hạn mức, mà đổi sang v-flash cũng phải chờ như vậy.
@@ -412,7 +438,9 @@ class Desk:
         if verdict.ok:
             self.tries = 0
 
-        self.todo, self.returned = list(verdict.todo) if verdict.ok or verdict.todo else self.todo, self.returned + bool(verdict.todo)
+        if verdict.ok or verdict.todo:
+            self.todo, self.refused = list(verdict.todo), False
+        self.returned += bool(verdict.todo)
         self.unlocked = self.unlocked or bool(verdict.todo) or not verdict.ok and self.tries >= 3
         if verdict.clear:
             # Kết thúc luôn. Để model thu dữ liệu tính lại thì nó hay ghi đè kết quả đúng của phiên quyết.
@@ -420,9 +448,11 @@ class Desk:
         if verdict.review and not verdict.ok:
             verdict.text += "\nĐọc lại trạng thái trên ứng dụng rồi gọi quyet lần nữa."
         if verdict.ok:
+            printed = verdict.shown.split("\n\nTệp đã sinh:", 1)[0].strip()
             verdict.text += (("\nViệc còn lại nào phải gửi lên ứng dụng thì gọi quyet lần nữa để làm tiếp, việc khác thì tự làm." if verdict.todo else "") +
                              "\nChỉ kiểm phần chưa chắc ở trên: ứng dụng đã nhận việc chưa, việc còn lại làm xong chưa. Không tính lại kết quả. "
-                             "Xong thì gọi finish.")
+                             "Xong thì gọi finish." +
+                             (f"\nSố liệu đã tính, phải làm nốt thì lấy ở đây, không ghi theo trí nhớ:\n{_clip(printed, 6_000, 'phần còn lại đã cắt')}" if printed else ""))
         return Outcome(verdict.text, ok=verdict.ok)
 
     async def _web_state(self) -> list[str]:
@@ -436,8 +466,15 @@ class Desk:
             ledger = await self.web.ledger()
             if isinstance(ledger, list) and ledger:
                 parts.append("### Việc đã gửi lên ứng dụng từ trước, không gửi lại\n" +
-                             _clip("\n".join(f"- {r.get('ma')}: {r.get('trang_thai')} {r.get('url')}" for r in ledger), 10_000,
+                             _clip("\n".join(f"- {r.get('ma')}: {r.get('trang_thai')} {r.get('url')}" + (f", trang trả về lưu ở {r['trang_ve']}" if self.todo and r.get("trang_ve") else "")
+                                             for r in ledger), 10_000,
                                    f"{len(ledger)} việc, việc trùng được tự bỏ qua khi gửi"))
+        if self.owed:
+            parts.append("### Việc trong kế hoạch trước mà ứng dụng CHƯA nhận, hoặc đã nhận nhưng chưa chắc trọn vẹn\n"
+                         "Đề vẫn cần thì đưa lại vào mảng với nguyên `ma`, sửa chỗ bị từ chối nếu có. Việc DA_GUI đã có trên ứng dụng: xem lại rồi chỉ làm phần còn thiếu.\n" +
+                         _clip("\n".join(f"- {r.get('ma')}: {r.get('trang_thai')} {r.get('url') or ''} {r.get('than') or ''} {r.get('loi') or r.get('ngo') or ''}"
+                                         + (f", trang trả về lưu ở {r['trang_ve']}" if r.get("trang_ve") else "") for r in self.owed),
+                               8_000, f"tổng cộng {len(self.owed)} việc"))
         return parts
 
     async def _gather(self, files: list[dict[str, str]], parts: list[str]) -> str:
@@ -445,18 +482,30 @@ class Desk:
         taken = sum(len(p) + 2 for p in parts) + len(self.draft) + max(0, len(self.instruction) - 6_000) + 2_600 * min(decide_mod.MAX_SHOTS, len(self.shots))
         return await gather(self.box, self.texts, files, max(25_000, MAX_INPUT - taken), APP, limit=min(40, max(10, self._left() / 6)))
 
+    def _stale(self) -> bool:
+        """Ứng dụng từ chối một phần nên tệp đã chốt có thể nêu cả việc không thành, mà không còn giờ cho phiên quyết sửa."""
+        return self._left() <= 45 and any(r.get("trang_thai") in ("TU_CHOI", "HONG", "CHUA_GUI") for r in self.owed)
+
     async def _settle(self, verdict: Verdict) -> None:
         """Đối chiếu việc còn nợ với sổ gửi. Còn việc chưa thấy gửi thì chưa được coi là xong."""
         self.owed += verdict.pending
         if not self.owed:
             return
         ledger = await self.web.ledger()
-        good = [r for r in ledger if r.get("trang_thai") == "DA_GUI" and not r.get("ngo")] if isinstance(ledger, list) else []
+        to = lambda r: r.get("dich") or r.get("url")
+        pages: dict[str, set[Any]] = {}  # trang trả về -> nơi các việc sau đã gửi từ trang đó
+        passed = lambda r: decide_mod._moved_on(r, pages.get(r.get("trang_ve")))
+        good: list[dict[str, Any]] = []
+        for r in sorted(ledger if isinstance(ledger, list) else [], key=lambda r: -(r.get("luc") or 0)):  # bước sau đã xong thì bước trước nó cũng xong
+            if r.get("trang_thai") == "DA_GUI" and (not r.get("ngo") or passed(r)):
+                if not r.get("ngo"):
+                    good.append(r)
+                if r.get("tu_trang"):
+                    pages.setdefault(r["tu_trang"], set()).add(to(r))
         keys = {r[k] for r in good for k in ("khoa", "khoa_neu") if r.get(k)}
         # Phiên sau hay dùng lại ma cho việc khác, nên cùng ma chỉ tính khi gửi tới cùng nơi và sau lúc việc kia bị nợ.
-        to = lambda r: r.get("dich") or r.get("url")
         later = lambda r: [g for g in good if (g.get("luc") or 0) > (r.get("luc") or 0)]
-        sent = lambda r: bool(keys & {r.get("khoa"), r.get("khoa_neu")}) or any(
+        sent = lambda r: (r.get("trang_thai") == "DA_GUI" and passed(r)) or (not r.get("chua_doc") and keys & {r.get("khoa"), r.get("khoa_neu")}) or any(
             str(g.get("ma")) == str(r.get("ma")) and to(g) == to(r) for g in later(r)) or decide_mod._goes_on(r, [{"url": to(g)} for g in later(r)])
         self.owed = list({r.get("khoa") or r.get("ma"): r for r in self.owed if not sent(r)}.values())
         if self.owed and verdict.ok:
@@ -464,14 +513,25 @@ class Desk:
             verdict.text += ("\nCHƯA THẤY GỬI hoặc chưa chắc đã có hiệu lực: " + ", ".join(str(r.get("ma")) for r in self.owed[:30]) +
                              ". Mở ứng dụng xem đã có hiệu lực hoặc đã được thay bằng việc khác chưa. Chưa thì gọi quyet lần nữa.")
 
+    async def rows(self, url: str, limit: float) -> str:
+        """Trạng thái từng dòng của bảng trên ảnh. v-pro lái màn hình có lúc đọc cả cột theo dòng đầu, nên v-swift chép riêng để đối chiếu."""
+        try:
+            reply = await self.eye.chat([{"role": "user", "content": [{"type": "text", "text": ROWS}, {"type": "image_url", "image_url": {"url": url}}]}],
+                                        None, deadline=time.monotonic() + limit, thinking="off", max_tokens=600)
+        except (TimeoutError, RuntimeError, ValueError, openai.APIError):  # thiếu bản chép thì v-pro tự đọc
+            return ""
+        self.trace.add_reply(reply, "off")["extra"]["phase"] = "chep_bang"
+        text = reply.content.rpartition("\n")[0] if reply.truncated else reply.content
+        return text.strip() if text.count("|") > 1 else ""
+
     async def look(self, image: bytes, claim: str, limit: float) -> str:
         """Nhìn ảnh màn hình ngay trước thao tác không hoàn tác được. Trả chuỗi rỗng khi điều model nêu đúng, còn lại là chỗ sai."""
         url = "data:image/png;base64," + base64.b64encode(image).decode()
-        reply = await self.reader.chat([{"role": "user", "content": [{"type": "text", "text": CHECK.format(claim=claim[:1000])}, {"type": "image_url", "image_url": {"url": url}}]}],
-                                       None, deadline=time.monotonic() + limit, thinking="off", max_tokens=300)
+        reply = await self.reader.chat([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": CHECK.format(claim=claim[:1000])}]}],
+                                       None, deadline=time.monotonic() + limit, thinking="off", max_tokens=600)
         self.trace.add_reply(reply, "off")["extra"]["phase"] = "kiem_anh"
         *seen, last = reply.content.strip().splitlines() or [""]
-        if re.fullmatch(r"\W*(?:dòng 2\W*)?(?:DUNG|ĐÚNG)\W*", last, re.I):  # "Đúng mã phiếu, nhưng số tiền là..." vẫn là sai
+        if re.fullmatch(r"\W*(?:dòng \d\W*)?(?:DUNG|ĐÚNG)\W*", last, re.I) and not reply.truncated:  # "Đúng mã phiếu, nhưng số tiền là..." vẫn là sai
             return ""
         return (" ".join(seen) or last)[:400] + ("\nKhông khớp với điều bạn ghi. Mở nhầm mục thì tìm lại đúng dòng cần mở, đừng dùng lại y cũ.")
 
@@ -508,7 +568,10 @@ class Desk:
         found = await self.box.run(f"cat {conclusion}", 5, 16_000)
         shown = verdict.shown.split("\n\nTệp đã sinh:", 1)[0]
         text = f"KẾT LUẬN\n{found.output}\n\nCHƯƠNG TRÌNH IN RA\n{_clip(shown, 5_000, 'chỉ để đối chiếu')}" if found.ok and found.output.strip() else _clip(shown, 9_000, "chỉ để đối chiếu")
-        wrote = [f[len(decide_mod.STAGE):] for f in self.last.saved if not f.endswith(CONCLUSION)]
+        saved = [f[len(decide_mod.STAGE):] for f in self.last.saved if not f.endswith(CONCLUSION)]
+        wrote = [f for f in saved if f.startswith("/app/")]
+        if len(wrote) < len(saved):  # tệp đang mở trên màn hình nằm ở máy khác
+            text = f"{', '.join(f for f in saved if f not in wrote)[:1000]} CHƯA có trên màn hình, phải làm bằng thao tác trên màn hình.\n" + text
         if verdict.sent:
             text += "\n\nPhần gửi trên trang web:\n" + _clip(verdict.text, 4_000, "xem lại trên trang web")
         return Outcome(f"Đồng nghiệp đã tính xong. {'Đã ghi tệp ' + ', '.join(wrote[:20]) if wrote else 'Chưa ghi tệp kết quả nào'}. Thao tác trên màn hình thì chưa làm, bạn làm theo đúng "

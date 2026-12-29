@@ -70,6 +70,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.link and (self.server.actions or [{"x": 0}])[-1]["x"] < 250:  # chuột ở trên liên kết thì trình duyệt hiện địa chỉ ở góc dưới
                 rows = rows[:146] + [b"\x10\xff" * 50 + r[100:] for r in rows[146:158]] + rows[158:]
             return self.reply(200, picture(rows))
+        if self.server.actions and getattr(self.server, "late", 0):  # ứng dụng đã nhận nhưng vẽ chậm vài ảnh
+            self.server.late -= 1
+            return self.reply(200, png(255 - self.server.color))
         self.reply(200, png(self.server.color))
 
     def do_POST(self):
@@ -267,6 +270,7 @@ class RemoteTest(unittest.TestCase):
 
     def test_go_o_khong_nhan_dan(self):
         """Chỉ gõ từng số khi ô ngày giờ bỏ qua chữ dán, kể cả khi đã bấm vào ô ở bước trước."""
+        self.dong_ho_gia()
         blank = bytes(320)
         small = [blank] * 70 + [blank[:110] + b"\xff" * 24 + blank[134:]] * 20 + [blank] * 70
         click = dict(type="click", x=80, y=80)
@@ -283,7 +287,8 @@ class RemoteTest(unittest.TestCase):
 
         for text, pages, keys in (
             (stamp, field, probe + ["Left"] * 5 + list("01/12/2027") + ["Right"] + list("0205P")),
-            ("2027-01-05", field, probe + ["Left"] * 3 + list("2027") + ["Right"] + list("-01-05")),
+            ("2027-01-05", field, probe + ["Left"] * 3 + list("01/05/2027")),
+            ("2026/12/14T08:30", field, probe + ["Left"] * 5 + list("12/14/2026") + ["Right"] + list("0830")),
             (stamp, {("Left",): [], ("Right",): []}, probe),
             (stamp, {}, []),  # nhận dán
         ):
@@ -295,6 +300,26 @@ class RemoteTest(unittest.TestCase):
                 self.assertIn("\n2 go_tiep: ", result["text"])
                 self.assertEqual("đã gõ từng số" in result["text"], pages == field)
                 self.assertEqual(self.actions, [click, dict(type="type", text=text)] + [dict(type="key", keys=[k]) for k in keys])
+                if text.startswith("20"):
+                    self.assertIn("tháng, ngày, năm", result["text"])
+                    self.assertIn("dd/mm/yyyy", result["text"])
+
+    def test_go_tiep_so(self):
+        self.dong_ho_gia()
+        for still in (True, False):
+            self.actions.clear()
+            self.server.still = still
+            self.invoke(step("go_tiep", "2026"))
+            self.assertEqual(self.actions, [dict(type="type", text="2026")] +
+                             [dict(type="key", keys=[k]) for k in ("2026" if still else "")])
+        self.server.still, self.server.late = False, 5
+        self.actions.clear()
+        self.invoke(step("go_tiep", "12"))  # chỉ là vẽ chậm: gõ thêm thì thành 1212
+        self.assertEqual(self.actions, [dict(type="type", text="12")])
+        self.server.still, self.server.late = True, 0
+        self.actions.clear()
+        self.invoke(step("go_tiep", "1"))  # nét số 1 mảnh như con trỏ, gõ lại thì thành 11
+        self.assertEqual(self.actions, [dict(type="type", text="1")])
 
     def test_go_lai_y_het_trong_bang_tinh(self):
         """Dán lại cùng ngày rồi bấm trái thấy đổi ngoài ô thì phải quay về, tránh ghi đè ô bên cạnh."""
@@ -363,6 +388,28 @@ class RemoteTest(unittest.TestCase):
         with patch.object(box, "OUT_DIR", str(self.root)):
             asyncio.run(check())
 
+    def test_chep_trang_thai_toi_buoc_kiem_dau(self):
+        """Bản chép nằm trong phần chữ để còn lại trong lịch sử khi ảnh đã bỏ. Đã tới nút không hoàn tác thì thôi chép."""
+        async def check():
+            screen, seen = await Screen.detect(self.box, f"Mở {self.goc}/app."), []
+
+            async def read(image, limit):
+                seen.append(limit)
+                return ("PC-08 | CD", "PC-08 | DD", "PC-08 | DD")[len(seen) - 1]
+            screen.look, screen.read = (lambda image, claim, limit: asyncio.sleep(0, "")), read
+            press, shoot = step("bam", x=750, y=500), step("chup")
+            texts = [(await screen.first()).text]
+            for steps in ([press, shoot], [press, shoot], [press, step("kiem", "PC-07"), press], [shoot]):
+                screen.seen = screen.count
+                texts.append((await screen.act({"buoc": steps}, 60)).text)
+            self.assertEqual(["PC-08 |" in t for t in texts], [True, True, False, False, False])  # bản chép y như lần trước thì không lặp lại
+            self.assertRegex(texts[1], r"PC-08 \| DD\nCòn \d+ giây")
+            self.assertEqual(len(seen), 3)
+            self.assertLessEqual(max(seen), 12)
+            self.assertLess(seen[0], 7.1)  # ảnh đầu chỉ có 14 giây
+        with patch.object(box, "OUT_DIR", str(self.root)):
+            asyncio.run(check())
+
     def test_toi_da_tam_anh_van_co_anh_cuoi(self):
         steps = [step("bam"), step("chup")] * 8
         result = self.invoke(*steps, step("bam_dup"))
@@ -428,6 +475,43 @@ class RemoteTest(unittest.TestCase):
                 row[270:270 + line % 40] = b"\x10" * (line % 40)
             rows.append(bytes(row))
         self.server.page = rows
+
+    def dong_ho_gia(self):
+        (self.root / "man_hinh.py").write_text(_REMOTE.replace("deadline = time.monotonic()", """
+giay = 0
+def cho(n):
+    global giay
+    giay += 4 * n
+from types import SimpleNamespace
+time = SimpleNamespace(sleep=cho, monotonic=lambda: giay)
+deadline = time.monotonic()"""))
+
+    def test_doc_het_gio_ve_dau(self):
+        self.dong_ho_gia()
+        self.long_page(8000)
+        self.server.top = 7840
+        result = self.invoke(step("doc_het", x=500, y=500), limit=150)
+        self.assertIn("phía trên chưa đọc", result["text"])
+        self.assertIn("trang đầu", result["text"])
+        self.assertTrue(14 <= sum(a["dy"] < 0 for a in self.actions) <= 24)  # chừng một phần ba giờ, còn lại để đọc xuống
+        self.assertGreater(len(result["paths"]), 1)
+
+    def test_doc_het_sat_han(self):
+        self.dong_ho_gia()
+        self.long_page(700)
+        result = self.invoke(step("doc_het", "tiep", 500, 500), limit=2)
+        self.assertIn("CHƯA tới cuối", result["text"])
+        self.assertTrue(result["paths"])
+        self.assertFalse(self.actions)
+
+    def test_doc_het_gio_doc_xuong(self):
+        self.dong_ho_gia()
+        self.long_page(4000)
+        result = self.invoke(step("doc_het", "tiep", 500, 500), limit=12)
+        self.assertIn("CHƯA tới cuối, đọc tiếp bằng doc_het với chu là tiep", result["text"])
+        self.assertTrue(result["ok"])
+        self.assertTrue(1 < len(result["paths"]) < 8, (result, self.actions))
+        self.assertEqual(gray(result["paths"][-1]), b"".join(self.server.page[self.server.top:self.server.top + 160]))
 
     def test_doc_het(self):
         self.long_page(700)
@@ -678,6 +762,120 @@ class FrameTest(unittest.TestCase):
                 cmd += ["-fill", color[1], "-draw", f"rectangle 0,{y - 12} 400,{y + 11}"]
             cmd += ["-fill", color[0] if color else "black", "-annotate", f"+{x}+{y + 5}", text]
         return self.mod["Frame"](subprocess.run([*cmd, "png:-"], capture_output=True, check=True).stdout)
+
+    def repeat(self, before, after, kind="bam", *, seen=None, split=False, x=500, between=()):
+        events = []
+
+        def request(action=None):
+            if action:
+                events.append(action["type"])
+            return (after if events else before).png
+
+        root = self.mod["root"]
+        press = step("bam", x=500, y=500)
+        again = step(kind, {"keo": "700,500", "go": "abc"}.get(kind, ""), x, 500)
+        req = dict(channel=dict(kind="http", goc="http://localhost", token=str(root / "yc.json")),
+                   thay=2, start=3, buoc=[press] if split else [press, *between, again], tam=split)
+        with patch.dict(self.mod, req=req, request=request, stable=self.mod["shot"], square=lambda png: png,
+                        deadline=time.monotonic() + 30):
+            (seen or self.draw(size="320x160")).save(root / "mh_1.png")
+            before.save(root / "mh_2.png")
+            result = self.mod["sequence"]()
+            if split:
+                self.assertTrue(result["ok"], result)
+                req.update(buoc=[again], tam=False, tu=2, diem=result["diem"], chuot=result["chuot"], da_lam=True)
+                result = self.mod["sequence"]()
+        self.assertTrue(between or result["ok"] == (len(events) > 1), result)
+        self.assertEqual(events[:1], ["click"])
+        if not result["ok"]:
+            self.assertIn("DỪNG, chưa bấm", result["text"])
+            self.assertIn("đổi chữ", result["text"])
+            self.assertTrue(result["paths"])
+        return result["ok"]
+
+    def test_bam_lai_doi_chu(self):
+        cursor = "stroke white fill black polygon 160,80 162,97 167,92 174,91"
+        for size, font in [(13, "Liberation-Sans"), (17, "DejaVu-Sans"), (24, "DejaVu-Serif")]:
+            def button(text, border="", mouse=""):
+                x = 160 - round(size * len(text) * 0.26)
+                return self.draw(f"{border} font {font} font-size {size} fill black stroke none "
+                                 f"text {x},{80 + round(size * 0.35)} '{text}' {mouse}", size="320x160")
+
+            box = "rectangle 85,59 235,101"
+            modal = "fill #eeeeee rectangle 50,15 270,130 text 75,42 'Xác nhận?'"
+            for a, b, kind, border, extra in [
+                ("Tiếp", "Nộp ngay", "bam", "", ""),
+                ("Tiếp", "Gửi", "bam_dup", box, box),
+                ("Sửa", "Xóa", "bam", "", modal),
+                ("Lưu", "Hủy", "bam", box, box),
+                ("Nộp ngay", "Gửi", "bam", "", ""),
+            ]:
+                with self.subTest(size=size, a=a, b=b):
+                    self.assertFalse(self.repeat(button(a, border), button(b, extra, cursor), kind))
+            with self.subTest(size=size, chuot=True):
+                self.assertTrue(self.repeat(button("Lưu"), button("Lưu", box, cursor), "bam_dup"))
+            with self.subTest(size=size, kiem=True):
+                self.assertFalse(self.repeat(button("Tiếp"), button("Nộp ngay"), split=True))
+
+        # 537 trên thang 1000 là 172 trên ảnh, cách chỗ vừa bấm đúng 12 điểm.
+        self.assertFalse(self.repeat(self.draw((135, 80, "Tiếp"), size="320x160"),
+                                     self.draw((135, 80, "Nộp ngay"), size="320x160"), x=537))
+        # Giữa hai lần bấm có gõ vào ô khác thì nút vẫn phải được kiểm.
+        self.assertFalse(self.repeat(self.draw((145, 80, "Tiếp"), size="320x160"), self.draw((140, 80, "Gửi ngay"), size="320x160"),
+                                     between=[step("go", "a", 100, 200)]))
+
+    def test_bam_lai_cung_nut(self):
+        def draw(*parts):
+            return self.draw(*parts, size="320x160")
+
+        page = lambda n: draw((15, 80, f"Hồ sơ {n}"), (145, 55, f"Dòng {n}"), (145, 80, "Tiếp"),
+                              (145, 105, f"Mục {n}"), (190, 80, f"{n}/5"))
+        zoom = lambda n: draw((155, 80, "+"), (174, 80, n))
+        plain = draw((145, 80, "Duyệt"))
+        focus = draw("stroke blue fill #333333 rectangle 120,62 205,98 rectangle 123,65 202,95 "
+                     "stroke none fill white text 145,85 'Duyệt'")
+        dim = draw((145, 80, "Duyệt", "#aaaaaa", "#eeeeee"))
+        cursor = "stroke white fill black polygon 160,80 162,97 167,92 174,91"
+        box = "rectangle 151,71 169,89"
+        for name, a, b in [
+            ("sang trang", page(1), page(2)),
+            ("số lượng", zoom("1"), zoom("2")),
+            ("phóng to", zoom("100%"), zoom("125%")),
+            ("focus", plain, focus),
+            ("mờ đi", plain, dim),
+            ("rõ lại", dim, plain),
+            ("rê chuột", plain, draw((145, 80, "Duyệt", "black", "#eeeeee"))),
+            ("con trỏ", plain, draw((145, 80, "Duyệt"), cursor)),
+            ("chữ ngắn", draw((157, 80, "OK")), draw((157, 80, "OK"), cursor)),
+            ("biểu tượng", draw("line 155,75 165,80 line 165,80 155,85"), draw((155, 80, "..."))),
+            ("ảnh", draw("fill grey circle 160,80 160,58"), draw("fill blue rectangle 130,50 190,110")),
+            ("trống", draw(), draw("fill yellow rectangle 115,60 205,100")),
+            ("số đếm", draw((117, 80, "Chờ duyệt (12)")), draw((117, 80, "Chờ duyệt (11)"))),
+            ("xê dịch", plain, draw((147, 79, "Duyệt"))),
+            ("đánh dấu", draw(box), draw(box, "line 154,80 159,86 line 159,86 166,74")),
+            ("bỏ dấu", draw((147, 80, "[ x ]")), draw((147, 80, "[   ]"))),
+            ("chọn dòng", draw((120, 80, "Trần Văn An")), draw((120, 80, "Trần Văn An", "white", "#345678"))),
+        ]:
+            with self.subTest(name=name):
+                self.assertTrue(self.repeat(a, b))
+        self.assertTrue(self.repeat(draw((140, 80, "Hà Nội")), plain, seen=plain))
+        self.assertTrue(self.repeat(page(1), page(2), split=True))
+        for kind in ("go", "keo"):
+            self.assertTrue(self.repeat(plain, draw((140, 80, "Gửi ngay")), kind))
+        # Ô địa chỉ vừa gõ xong thì chữ trong ô đổi là do mình.
+        url, other = draw((120, 80, "biz.local/yc?id=601")), draw((120, 80, "mail.local/thu-moi"))
+        self.assertTrue(self.repeat(url, other, between=[step("go_tiep", "a")]))
+
+    def test_chup_cuoi_chi_luu_mot_lan(self):
+        frame = self.draw((20, 40, "ABC"))
+        req = dict(channel=dict(kind="x11", display=":0"), start=1,
+                   buoc=[dict(loai="chup", chu="", x=0, y=0)])
+        with patch.dict(os.environ), patch.dict(self.mod, req=req, shot=lambda: frame, deadline=time.monotonic() + 30):
+            with patch.object(frame, "save", wraps=frame.save) as save:
+                result = self.mod["sequence"]()
+            self.assertTrue(result["ok"], result["text"])
+            self.assertEqual(len(result["paths"]), 1)
+            save.assert_called_once_with(Path(result["paths"][0]))
 
     def test_dong_khac_mot_chu_so(self):
         moved = self.mod["moved"]

@@ -2,18 +2,26 @@
 
 Harness cho **VNPT AI Hackathon, Track 2: The Builder**. Một agent chạy trên Harbor, tự làm các đề việc văn phòng: xử lý tệp, thao tác trên trang web nội bộ và điều khiển phần mềm qua màn hình.
 
-Batch `kn0003` (26/12/2026) chạy bằng đúng mã trong `src/` và đạt **93,7 điểm** trên bộ public 100 đề. Bản trước, `kn0002`, đạt 81,8 điểm.
+Mã trong `src/` là bản ngày 29/12/2026, **chưa chạy đủ 100 đề và chưa nộp cổng chấm**. Các bản đã nộp trên bộ public 100 đề:
+
+| Batch | Ngày nộp | Điểm | Mã |
+|---|---|---|---|
+| `kn0002` | 25/12/2026 | 81,8 | commit `9fcaf39` |
+| `kn0003` | 26/12/2026 | **93,7** | commit `1ac764f` |
+| `kn0004` | 28/12/2026 | 91,7 | không lưu riêng ở kho này |
+
+Bản hiện tại phát triển tiếp từ `kn0004`. Muốn chạy lại đúng bản 93,7 thì dùng commit `1ac764f`.
 
 ## Cách hoạt động
 
-1. **Mở đầu:** đọc sẵn tài liệu, ảnh và trang web đầu tiên của đề.
+1. **Mở đầu:** đọc sẵn tài liệu, ảnh và trang web đầu tiên của đề. Trang viết tay được đọc riêng từng trang ở cỡ lớn hơn.
 2. **Thu dữ liệu:** v-flash tải trọn danh sách, trang chi tiết và tệp đính kèm. Đề đã đủ dữ liệu thì bỏ qua bước này.
 3. **Quyết:** v-pro ghi rõ từng quy tắc, viết chương trình, chạy trong vùng tạm rồi chốt.
 4. **Chốt và gửi:** harness chép tệp kết quả, gửi từng việc lên ứng dụng một lần, đọc câu trả lời và chỉ làm lại phần thiếu.
 
-Đề màn hình do v-pro lái trực tiếp: nhìn ảnh, gửi chuỗi thao tác, kiểm lại trước nút quan trọng.
+Đề màn hình do v-pro lái trực tiếp: nhìn ảnh, gửi chuỗi thao tác, kiểm lại trước nút quan trọng. v-swift chép riêng trạng thái từng dòng để v-pro đối chiếu.
 
-Mỗi đề có 600 giây, harness dừng ở 560 giây.
+Mỗi đề có 600 giây. Harness dừng ở 560 giây, riêng đề màn hình ở 580 giây.
 
 ## Mã nguồn
 
@@ -29,6 +37,7 @@ Mỗi đề có 600 giây, harness dừng ở 560 giây.
 | `gateway.py` | Gọi model, điều nhịp khi gặp 429 |
 | `history.py` | Rút gọn lịch sử hội thoại |
 | `guard.py` | Chặn lệnh gửi, ghi hay sửa sai chỗ |
+| `goi/` | Thư viện Python mang sẵn, cài được khi máy đề không có mạng |
 | `box.py`, `tools.py`, `trace.py` | Chạy lệnh trong container, khai báo công cụ, ghi nhật ký |
 
 ## Chạy
@@ -50,6 +59,12 @@ Xem tiến độ:
 
 ```bash
 python3 <thư mục kho>/bench/tien_do.py jobs/<mã batch>
+```
+
+Chấm một batch đã chạy so với bộ đáp án tham khảo của riêng bạn, không gọi model:
+
+```bash
+python3 <thư mục kho>/bench/cham.py jobs/<mã batch> <thư mục đáp án>
 ```
 
 ## Test

@@ -26,7 +26,13 @@ from .trace import Trace
 WORK, ROOT = "/tmp/t2", "/"
 STAGE, PLAN, OPS = f"{WORK}/ra", f"{WORK}/viec.json", f"{WORK}/thao_tac.sh"
 _REACHES_OUT = re.compile(r"^\s*(?:import|from)\b.*\b(?:subprocess|socket|requests|urllib3?|https?|httpx|aiohttp|web|playwright|selenium)\b|\bos\.(?:system|popen|exec|spawn)", re.M)
+_REFUSED = re.compile(r"không (?:đủ|thể|hợp lệ|thành công|được phép|có quyền|duyệt|tồn tại)|từ chối|thất bại|vượt|hết hạn|đã tồn tại|\b(?:invalid|failed|denied|forbidden|rejected|expired|insufficient)\b", re.I)
+STAGED = (f"Cần mã, trang hay dữ liệu mà thao tác này sinh ra thì `chay` chương trình chỉ ghi các việc phải gửi trước vào {PLAN}, rồi `chot` và nêu phần sau "
+          "trong viec_con_lai: gửi xong, phiên này đọc được kết quả thật và làm tiếp.")
+AGAIN = ("\n\nKết quả y hệt lần chạy trước, chạy lại nữa cũng vậy. Còn điều chưa rõ thì dùng `xem`. Kết quả đúng thì `chot`, "
+         "phần chỉ làm được sau khi các việc này gửi xong thì nêu trong viec_con_lai.")
 MAX_CALLS = 12  # chỉ chặn phiên xem mãi. Đã có chương trình thì giờ và ngữ cảnh mới là giới hạn
+STEADY = 0.2  # nhiệt độ lúc quyết: đo 44 lượt so với 1,0 thì đúng ngang nhau, bớt một phần tư token, chương trình lỗi 3 lần thay vì 11
 MAX_INPUT = 75_000  # ký tự dữ liệu đưa vào phiên quyết, khoảng 28.000 token trong ngữ cảnh 64K của v-pro
 WAITING = "chờ đọc câu trả lời của việc trước"  # lý do web.gui ghi khi dừng lô để chờ đọc, trùng CHO_DOC trong web._LIB
 
@@ -39,7 +45,8 @@ Chương trình phải:
 {{"ma": "tên riêng của việc", "trang": "địa chỉ trang có biểu mẫu", "action": "action của biểu mẫu", "truong": {{"tên trường": "giá trị"}}}}. \
 Trường ẩn và giá trị mặc định được tự điền. Có nhiều nút thì thêm "nut": "chữ trên nút". Đính kèm tệp thì thêm "tep": {{"tên trường": "đường dẫn"}}, tệp vừa sinh thì nêu đường dẫn dưới {STAGE}. \
 API nhận JSON thì dùng {{"ma", "method", "url", "json"}}. Chương trình không được tự gửi. Đề không cho làm hoặc quy định không cho làm thì không có trong mảng, không được làm việc nào thì ghi []. \
-Việc cần mã hay trang do một việc khác sinh ra, như thêm dòng hàng vào đơn vừa tạo, thì lần này chỉ ghi việc tạo và nêu việc sau trong viec_con_lai lúc chốt: gửi xong có mã thật rồi viết tiếp.
+Phần chỉ làm được sau khi một việc khác đã gửi, như thêm dòng hàng vào đơn vừa tạo, tính từ bản xuất vừa yêu cầu, thì lần này chỉ ghi việc phải gửi trước và nêu phần sau trong viec_con_lai lúc chốt: \
+gửi xong, phiên này đọc được mã, dữ liệu thật rồi viết tiếp.
 - Đề đòi đổi trạng thái máy mà ghi tệp không làm được (xóa, đổi tên, phân quyền, cơ sở dữ liệu, git, dịch vụ) thì ghi lệnh bash vào {OPS}: \
 harness chạy đúng một lần khi chốt, sau khi chép tệp, bắt đầu ở /app, lệnh nào lỗi thì dừng ở đó. Chương trình không tự chạy các lệnh đó. Đề không đòi thì không tạo tệp này.
 - Lấy mã, ngày, số tiền, tên từ biến đã tính, không gõ tay lại vào kết quả hay nội dung gửi.
@@ -84,7 +91,9 @@ TOOLS = [
 WRITE = "Viết ngay chương trình đầy đủ sinh ra mọi kết quả của đề, phần nào còn thiếu dữ liệu thì để chương trình tự đọc."
 LAST_CALL = ("Đây là lời gọi cuối của phiên. Kết quả của lần chạy gần nhất đúng thì gọi `chot`, sai thì gọi `tra_lai` và nêu đúng chỗ sai.")
 
-REVIEW = f"""Phần đã chép, đã chạy, đã được nhận thì giữ nguyên, không làm lại. Dùng `xem` đọc trạng thái hiện tại của các việc bị nêu ở trên trong ứng dụng.
+LOOK = "Dùng `xem` đọc trạng thái hiện tại của các việc bị nêu ở trên trong ứng dụng."
+ONWARD = "Câu trả lời của ứng dụng đã có ở trên. Chỉ dùng `xem` khi còn thiếu mã hay trạng thái để làm việc còn lại."  # đo 18 lần: viết tiếp luôn 14, với LOOK là 6
+REVIEW = """Phần đã chép, đã chạy, đã được nhận thì giữ nguyên, không làm lại. {look}
 - Còn phải làm gì thì gọi `chay` với chương trình mới, chỉ sinh các việc còn thiếu (việc chưa gửi giữ nguyên `ma`) và các tệp kết quả phải đổi theo, rồi `chot`. \
 Ứng dụng không nhận thì chọn cách khác đúng quy định, không gửi lại y nguyên. Đã xem và thấy một việc chưa có hiệu lực, cần gửi lại đúng như cũ, thì thêm vào việc đó "gui_lai": "đã xem gì, thấy gì".
 - Trạng thái trên ứng dụng và các tệp đã đúng hết như đề đòi thì gọi `chot` luôn, không chạy gì thêm."""
@@ -186,7 +195,6 @@ async def decide(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction
     verdict = await _session(box, web, gateway, trace, instruction, data, deadline, thinking, last, until or deadline, read, blocks)
     if verdict.failed and last.settled:  # hỏng giữa lúc xem lại: phần đã chốt vẫn có hiệu lực, chương trình làm nốt đã chạy đạt thì chốt luôn
         verdict = await salvage(box, web, last, instruction, until or deadline, gateway, trace) or last.settled
-    verdict.shown = last.shown if verdict.ok else ""
     if last.code and not verdict.draft:  # cả khi xin thêm dữ liệu hay gửi dở: phiên sau sửa tiếp, không viết lại từ đầu
         verdict.draft = (_draft(last)
                          + ("\nKết quả này còn nguyên ở vùng tạm: đúng rồi thì gọi `chot` ngay, không chạy lại."
@@ -262,7 +270,8 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
         room = history.room()
         think = max(1_000, min(room - 6_000, int(25 * (deadline - time.monotonic()))))
         try:
-            reply = await gateway.chat(messages, tools, deadline=deadline, thinking=level, max_tokens=room, tool_choice=choice, think=think)
+            reply = await gateway.chat(messages, tools, deadline=deadline, thinking=level, max_tokens=room, tool_choice=choice, think=think,
+                                       temperature=None if level == "off" else STEADY)
         except BadRequestError as exc:  # thường là vượt ngữ cảnh vì ước lượng thiếu
             if not history.squeeze():
                 return Verdict(f"Bước quyết dừng vì gateway không nhận lời gọi ({str(exc)[:200]}). Chưa có gì được ghi hay gửi.", failed=True)
@@ -305,10 +314,12 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
                 text = "Hết lượt xem. " + WRITE
             else:
                 text, verdict = await _execute(box, web, call, last, instruction, deadline, until, gateway, trace, read, blocks)
+                if verdict and verdict.review and not blocks:  # đề màn hình còn phải thao tác sau phiên tính, không được dùng hết giờ ở đây
+                    deadline = max(deadline, until - 25)
                 if verdict and verdict.review and deadline - time.monotonic() > 45:
                     # Người vừa quyết còn nhớ quy định và dữ liệu nên xử lý tiếp nhanh và chắc hơn là giao lại từ đầu.
                     verdict.draft = _draft(last)  # hết giờ giữa lúc xem lại thì phiên sau nhận đúng chương trình đã chốt
-                    text, last.settled, verdict = f"{text}\n\n{REVIEW}", verdict, None
+                    text, last.settled, verdict = f"{text}\n\n{REVIEW.format(look=ONWARD if verdict.ok and verdict.todo else LOOK)}", verdict, None
                     last.ok = last.looked = last.ran_after = False
                     limit = max(limit, turn + 7)  # xem lại, sửa rồi chốt
                     last.told = {k: v for k, v in last.told.items() if k not in ("bo_sot", "chay_do", "buoc_loi", "xem_lai")}
@@ -357,21 +368,24 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
                     "POST chỉ để tra cứu hay đăng nhập thì dùng `web.hoi(url, than={...})`."), None
         last.code = args["ma_python"]
         shown = await _try(box, web, args["ma_python"], last, before, min(90, left), until)
+        if before and last.ok and shown == before.shown:
+            return shown + AGAIN, None
         last.shown = f"{last.shown}\n\nChương trình kiểm chạy sau đó:\n{shown}" if last.code != args["ma_python"] else shown
         return shown, None
     if call["name"] == "xem" and isinstance(args.get("command"), str):
         if sends_data("run", call["arguments"]):
             return ("Bị từ chối: phiên này chỉ đọc. Thao tác gửi phải nằm trong danh sách việc. "
-                    "POST chỉ để tra cứu hay đăng nhập thì dùng `web.hoi(url, than={...})`."), None
+                    "POST chỉ để tra cứu hay đăng nhập thì dùng `web.hoi(url, than={...})`. " + STAGED), None
         if writes_output("run", call["arguments"], named=True) or touches_input("run", call["arguments"]):
             return (f"Bị từ chối: `xem` chỉ để đọc. Tệp kết quả do chương trình trong `chay` ghi dưới {STAGE}, "
                     f"đổi trạng thái máy thì ghi lệnh vào {OPS}. Tệp tạm để ở {WORK}."), None
         if re.search(r"\b(?:pip3?|apt(?:-get)?|conda|npm)\s+(?:-\S+\s+)*install\b", args["command"]):
             return "Bị từ chối: không cài thêm gói. Đọc ảnh và bản quét thì gọi `doc_anh`.", None
-        seen = await box.run(args["command"], min(60, left), 8_000)
+        bare = re.match(r"\s*(?:#[^\n]*\n\s*)*(?:import\s+[\w.]+|from\s+[\w.]+\s+import)\b", args["command"])  # quên bọc python3, shell hiểu import là lệnh chụp ảnh
+        seen = await box.run(f"python3 - <<'HET_MA'\n{args['command']}\nHET_MA" if bare else args["command"], min(60, left), 8_000)
         last.looked = last.looked or seen.ok and _sees(last, args["command"])
         last.notes.append(f"$ {args['command'][:700]}\n{seen.output[:2500]}")
-        return f"exit={seen.code}\n{seen.output or '(không in gì)'}", None
+        return f"exit={seen.code}\n{seen.output or '(không in gì)'}" + (f"\n{STAGED}" if "web.hoi chỉ dùng" in seen.output else ""), None
     if call["name"] == "doc_anh" and args.get("tep"):
         paths = args["tep"] if isinstance(args["tep"], list) else [args["tep"]]
         text = await read([str(p) for p in paths], str(args.get("trang") or ""), deadline - 15) if read else "Không đọc được tài liệu ở đây."
@@ -412,6 +426,10 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             "Đang sửa dở thì sửa lỗi rồi chạy lại. Kết quả trước vẫn đúng thì gọi chot lần nữa.")
         ask("chay_do", fresh and last.half, f"đúng các lệnh trong {OPS} này lần trước đã chạy rồi lỗi giữa chừng, các lệnh đầu đã có hiệu lực. "
             "Xem trạng thái máy rồi chỉ để lại phần chưa làm. Chạy lại từ đầu vẫn an toàn thì gọi chot lần nữa.")
+        names = [p.rsplit("/", 1)[-1] for p in wanted_outputs(instruction)]
+        missing = [p for p in missing if blocks or p.endswith("/") or not any(  # phiên tính màn hình không có lần sau để ghi nốt
+            re.search(r"(?<![\w./-])" + re.escape(name) + r"(?![\w/-]|\.\w)", t)
+            for name in (p, p.rsplit("/", 1)[-1]) if name == p or names.count(name) == 1 for t in todo)]
         ask("thieu_tep", missing, f"đề nêu {', '.join(missing)} nhưng chương trình chưa sinh tệp này dưới {STAGE}. "
             "Bổ sung rồi chạy lại. Nếu đề không cần tệp đó thì gọi chot lần nữa.")
         ask("buoc_loi", before.broken if before and not fresh else "", f"lần chốt trước {before.broken if before else ''} nên các phần sau đó chưa làm. "
@@ -423,8 +441,8 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             whole = not todo
             return "Đã nhận.", replace(before, text=before.text + "\n\nĐã xem lại trạng thái." + _rest(todo), ok=True, pending=[], review=False,
                                        todo=todo, complete=whole, clear=whole)
-        verdict = _join(before, await _commit(box, web, last, todo, missing, until, gateway, trace))
-        return verdict.text, verdict
+        verdict = await _commit(box, web, last, todo, missing, until, gateway, trace)
+        return verdict.text, _join(before, verdict)  # lời của các lần chốt trước đã có sẵn trong phiên này
     return "Công cụ hoặc tham số không đúng. Dùng: chay, xem, doc_anh, chot, tra_lai.", None
 
 
@@ -432,10 +450,17 @@ def _rest(todo: list[str]) -> str:
     return "\nViệc còn lại:\n" + "\n".join(f"- {t}" for t in todo) if todo else ""
 
 
+def _moved_on(row: dict[str, Any], targets: set[Any] | None) -> bool:
+    """Đã đi tiếp từ trang trả về của việc này thì nó đã thành, trừ khi ứng dụng nói rõ là từ chối: khi đó chỉ việc gửi lại đúng nơi cũ mới tính."""
+    return bool(targets) and (not _REFUSED.search(str(row.get("ngo") or "")) or (row.get("dich") or row.get("url")) in targets)
+
+
 def _goes_on(row: dict[str, Any], plan: list[dict[str, Any]]) -> bool:
     """Các việc trong plan có làm tiếp trên đối tượng mà việc này vừa tạo không, như thêm dòng vào đơn mới."""
     if row.get("trang_thai") != "DA_GUI":
         return False
+    if row.get("trang_ve") and _moved_on(row, {p.get("dich") or p.get("url") for p in plan if p.get("tu_trang") == row["trang_ve"]}):
+        return True  # biểu mẫu nhiều bước: việc sau điền tiếp ngay trang trả về
     bare = lambda url: re.sub(r"^\w+://[^/?#]*", "", str(url or ""))  # tên máy và cổng không phải là mã
     page, sent_to = (bare(row.get(k)).split("?")[0].rstrip("/") for k in ("url", "dich"))
     found = re.search(r"\[mở lại ([\w.-]+):", str(row.get("moi")))
@@ -546,7 +571,7 @@ async def _check_plan(web: Any, raw: str, seconds: float = 60) -> tuple[str, lis
         return f"Không kiểm được danh sách gửi: {checked}", names, False
     if len(checked) != len(jobs):
         return "Chưa kiểm đủ danh sách gửi.", names, False
-    names = [{"ma": str(c.get("ma")), **{k: c[k] for k in ("khoa", "khoa_neu", "url", "than") if c.get(k)}} for c in checked]
+    names = [{"ma": str(c.get("ma")), **{k: c[k] for k in ("khoa", "khoa_neu", "url", "than", "tu_trang") if c.get(k)}} for c in checked]
     lines, faults = [], []
     for c in checked:
         note = f" ({'; '.join(c['doi'])})" if c.get("doi") else ""
@@ -572,7 +597,7 @@ def _alike(text: Any) -> str:
     return re.sub(r"\d+", "#", str(text or ""))[:300]
 
 
-async def _read_replies(gateway: Gateway, trace: Trace, results: list[dict[str, Any]], until: float) -> None:
+async def _read_replies(gateway: Gateway, trace: Trace, results: list[dict[str, Any]], until: float, spare: int = 20) -> None:
     """Để model đọc câu trả lời của ứng dụng rồi ghi lại mục ngo của từng việc.
 
     Mỗi ứng dụng báo từ chối một kiểu nên danh sách từ khóa luôn sót. Các câu chỉ khác nhau ở giá trị của chính việc đó được gộp làm một."""
@@ -589,30 +614,52 @@ async def _read_replies(gateway: Gateway, trace: Trace, results: list[dict[str, 
     group(lambda text: text)
     if len(groups) > 60:  # số do ứng dụng cấp thì mỗi việc một khác. Số 0 và dạng 3/10 vẫn giữ vì nói lên việc làm được tới đâu.
         group(lambda text: re.sub(r"\d+ */ *\d+|\S*\d\S*", lambda m: "*" if "*" in m[0] else m[0] if m[0] == "0" or "/" in m[0] else "#", text))
-    if not groups or until - time.monotonic() < 40:
+    if not groups:
         return
 
     async def ask(batch: list[list[dict[str, Any]]]) -> None:
-        text = "\n\n".join(f"Nhóm {i} ({len(g)} việc), ví dụ `{g[0].get('ma')}`, gửi tới {g[0].get('url')}, nội dung gửi: {str(g[0].get('than') or '')[:300]}\n"
-                           f"Ứng dụng trả về: {g[0].get('moi') or '(không có chữ mới)'}"
-                           + (f"\nMáy dò từ khóa nghi chỗ: {g[0]['ngo']}" if g[0].get("ngo") else "") for i, g in enumerate(batch, 1))
-        try:
-            reply = await gateway.sibling("v-pro").chat([{"role": "system", "content": READ}, {"role": "user", "content": text}], None,
-                                                          deadline=min(until - 20, time.monotonic() + 60), thinking="off", max_tokens=4096, response_format=_READ_FORMAT)
-            trace.add_reply(reply, "off")["extra"]["phase"] = "doc_tra_loi"
-            found = {int(x["nhom"]): str(x["cau_ung_dung"]) or "ứng dụng chưa nhận" for x in json.loads(reply.content)["cac_nhom"] if x["ket_luan"] == "CHUA_NHAN"}
-        except (APIError, TimeoutError, RuntimeError, ValueError, KeyError, TypeError):
-            return  # không đọc được thì giữ kết quả dò từ khóa
+        found: dict[int, str] = {}
+        for attempt in range(2):
+            now = time.monotonic()
+            if until - now < (20 + spare if attempt else 40):  # còn việc phải làm tiếp thì không để lần đọc lại ăn hết giờ của nó
+                if not attempt:
+                    return  # Chưa thử đọc thì giữ kết quả dò từ khóa như trước.
+                break
+            ids = [i for i in range(1, len(batch) + 1) if i not in found]
+            missing = [batch[i - 1] for i in ids]
+            text = "\n\n".join(f"Nhóm {i} ({len(g)} việc), ví dụ `{g[0].get('ma')}`, gửi tới {g[0].get('url')}, nội dung gửi: {str(g[0].get('than') or '')[:300]}\n"
+                               f"Ứng dụng trả về: {g[0].get('moi') or '(không có chữ mới)'}"
+                               + (f"\nMáy dò từ khóa nghi chỗ: {g[0]['ngo']}" if g[0].get("ngo") else "") for i, g in enumerate(missing, 1))
+            try:
+                reply = await gateway.sibling("v-pro").chat([{"role": "system", "content": READ}, {"role": "user", "content": text}], None,
+                                                              deadline=min(until - (spare if attempt else 20), now + 60), thinking="off", max_tokens=4096, response_format=_READ_FORMAT)
+                trace.add_reply(reply, "off")["extra"]["phase"] = "doc_tra_loi"
+                for x in json.loads(reply.content)["cac_nhom"]:
+                    i = x["nhom"]
+                    if type(i) is not int or not 1 <= i <= len(ids):
+                        continue
+                    i = ids[i - 1]
+                    if x["ket_luan"] == "CHUA_NHAN":
+                        found[i] = str(x["cau_ung_dung"]) or "ứng dụng chưa nhận"
+                    elif x["ket_luan"] == "DA_NHAN":
+                        found.setdefault(i, "")
+                if len(found) == len(batch):
+                    break
+            except (APIError, TimeoutError, RuntimeError, ValueError, KeyError, TypeError):
+                continue
         for i, g in enumerate(batch, 1):
             for r in g:
+                if i not in found:
+                    r["chua_doc"] = True
+                    continue
                 # Trang trả về còn nguyên bước xác nhận mang đủ dữ liệu vừa gửi (cung) là dấu hiệu chắc chắn, không xóa theo lời đọc.
-                r["ngo"] = found.get(i, "")[:300] or (r.get("ngo") if r.get("cung") else "") or ""
+                r["ngo"] = found[i][:300] or (r.get("ngo") if r.get("cung") else "") or ""
     shown = list(groups.values())
     await asyncio.gather(*(ask(shown[i:i + 20]) for i in range(0, min(len(shown), 240), 20)))
 
 
 async def _send(web: Any, waiting: dict[str, dict[str, Any]], left: Callable[[int], int], until: float, gateway: Gateway | None,
-                trace: Trace | None, parts: list[str]) -> tuple[list[dict[str, Any]], bool]:
+                trace: Trace | None, parts: list[str], spare: int = 20) -> tuple[list[dict[str, Any]], bool]:
     """Gửi cả danh sách, trả từng việc và việc có mất kết quả không. Gặp câu trả lời đáng ngờ thì lô dừng chờ đọc, đọc thấy vô hại thì gửi tiếp."""
     rows: dict[str, dict[str, Any]] = {}
     known, seen = set(), set()  # câu và kiểu việc đã đọc là vô hại, việc đã được đọc câu trả lời
@@ -634,7 +681,7 @@ async def _send(web: Any, waiting: dict[str, dict[str, Any]], left: Callable[[in
         fresh = {ma: r.get("ngo") or "" for ma, r in rows.items() if ma not in seen and r.get("trang_thai") == "DA_GUI"}
         if gateway and trace and fresh:
             try:
-                await _read_replies(gateway, trace, [rows[ma] for ma in fresh], until)
+                await _read_replies(gateway, trace, [rows[ma] for ma in fresh], until, spare)
                 if changed := [{"khoa": rows[ma]["khoa"], "ngo": rows[ma].get("ngo") or ""} for ma, ngo in fresh.items()
                                if rows[ma].get("khoa") and (rows[ma].get("ngo") or "") != ngo]:
                     await web.mark(changed)
@@ -656,7 +703,7 @@ def _plain(waiting: dict[str, dict[str, Any]], row: dict[str, Any]) -> dict[str,
 async def _commit(box: Box, web: Any, last: _Run, todo: list[str], missing: list[str], until: float,
                   gateway: Gateway | None = None, trace: Trace | None = None) -> Verdict:
     """Chép tệp, chạy lệnh đổi trạng thái máy, rồi gửi việc. Bước trước lỗi thì không làm bước sau."""
-    parts, sent, stopped, results, done, did, broken = ["Đã chốt."], False, False, [], [], "", ""
+    parts, sent, stopped, results, done, onward, did, broken = ["Đã chốt."], False, False, [], [], [], "", ""
     left = lambda most: min(most, int(until - time.monotonic()) - 5)
     waiting = {p["ma"]: {**p, "luc": time.time(), "trang_thai": "CHUA_GUI", "loi": "bước trước lỗi hoặc hết giờ nên chưa gửi"} for p in last.plan}
     if last.files:
@@ -689,25 +736,33 @@ async def _commit(box: Box, web: Any, last: _Run, todo: list[str], missing: list
         parts.append(f"CHƯA GỬI {last.jobs} việc lên ứng dụng vì hết giờ.")
         results, stopped = list(waiting.values()), True
     elif last.jobs:
-        results, lost = await _send(web, waiting, left, until, gateway, trace, parts)
+        results, lost = await _send(web, waiting, left, until, gateway, trace, parts, 75 if todo else 20)
         for r in results if last.settled and last.looked else []:  # việc của lần chốt trước, đã được xem lại trên ứng dụng
             if r.get("trang_thai") == "TRUNG" and str(r.get("loi", "")).endswith("DA_GUI"):
                 r["ngo"] = ""
         done = [r for r in results if r.get("trang_thai") == "DA_GUI" or str(r.get("loi", "")).endswith("DA_GUI")]
         sent, stopped = any(r.get("trang_thai") in ("DA_GUI", "KHONG_RO") for r in results), lost or len(done) < last.jobs
         parts.append(f"Đã gửi {len(done)}/{last.jobs} việc:")
+        onward = [r for r in results if r.get("trang_ve") and (todo or r.get("ngo"))]
         for r in results:
             if r.get("trang_thai") == "CHUA_GUI":
                 parts.append(f"- {r.get('ma')}: CHƯA GỬI. {r.get('loi')}")
             else:
                 parts.append(f"- {r.get('ma')}: {r.get('trang_thai')} HTTP {r.get('ma_http')}. Trang trả về có thêm: "
-                             f"{r.get('moi') or r.get('loi') or '(không có chữ mới)'}" + (f". ĐÁNG NGỜ: {r['ngo']}" if r.get("ngo") else ""))
-    pending = [r for r in results if r not in done or r.get("ngo")]
+                             f"{r.get('moi') or r.get('loi') or '(không có chữ mới)'}" + (f". ĐÁNG NGỜ: {r['ngo']}" if r.get("ngo") else "")
+                             + (". Chưa đọc được phản hồi của ứng dụng" if r.get("chua_doc") else "")
+                             + (f". Trang trả về lưu ở {r['trang_ve']}" if r in onward else ""))
+    pending = [r for r in results if r not in done or r.get("ngo") or r.get("chua_doc")]
     if stopped:
         parts.append("CHƯA XONG. Phải xem lỗi ở trên và trạng thái hiện tại trên ứng dụng rồi quyết tiếp. Việc đã gửi sẽ không bị gửi lại.")
+    if onward:
+        forms = [r["form_ve"] for r in results if r.get("form_ve")][:3]
+        parts.append("Biểu mẫu của bước sau chỉ có trên trang trả về thì ghi đường dẫn tệp đã lưu của trang đó vào `trang`. "
+                     "Mỗi trang mang mã riêng của một đối tượng thì gửi cùng một bước cho mọi đối tượng trong một danh sách."
+                     + ("\nBiểu mẫu trên trang trả về:\n" + "\n".join(forms) if forms else ""))
     if todo:
-        parts.append(_rest(todo).strip())
+        parts.append("CHƯA XONG." + _rest(todo))
     complete = not (stopped or todo or missing)
-    doubtful = any(r.get("ngo") for r in results)
-    return Verdict("\n".join(parts), ok=not stopped, sent=sent, complete=complete, todo=todo, clear=complete and not doubtful,
+    doubtful = any(r.get("ngo") or r.get("chua_doc") for r in results)
+    return Verdict("\n".join(parts), ok=not stopped, shown="" if stopped else last.shown, sent=sent, complete=complete, todo=todo, clear=complete and not doubtful,
                    review=stopped or doubtful or bool(todo and last.jobs), pending=pending, did=did, broken=broken)

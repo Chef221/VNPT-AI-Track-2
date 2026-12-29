@@ -149,11 +149,12 @@ class T2Agent(BaseAgent):
             "name": self.name(), "version": self.version(), "model_name": gateway.model, "tool_definitions": [],
             "extra": {"thinking": thinking, "max_tokens": self.max_tokens, "time_budget": self.time_budget,
                       "flow": "man_hinh" if screen else self.flow}})
+        trace.limited = gateway.limited
         desk = Desk(box, web, gateway, trace, instruction, deadline, decides=not screen and self.flow == "quyet",
                     reasons=bool(screen), blocks=screen and screen.blocks)
         desk.machine = "\n".join(line for line in self.machine.splitlines() if line.startswith(("Lệnh có sẵn", "Gói Python")))
         if screen:
-            screen.look = desk.look
+            screen.look, screen.read = desk.look, desk.rows
             desk.shots = screen.shots
         # Model thu dữ liệu không tự xem ảnh: phiên quyết không thấy được ảnh nó xem, còn doc_tai_lieu thì chép ra chữ cho cả hai.
         own = [t for t in TOOLS if not (desk.decides and t["function"]["name"] == "view_image")]

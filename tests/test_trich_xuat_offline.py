@@ -117,6 +117,10 @@ class TaiLieuTest(Nen):
             with self.subTest(part):
                 self.assertIn(part, text)
 
+    def test_mat_o_cuoi(self):
+        fields = b" ".join(b"<< /Subtype /Widget /FT /Tx /Rect [0 0 1 1] /T (Ma%d) /V (NV123456) >>" % i for i in range(110))
+        self.assertIn("cắt bớt", self.trang(mau.bang(), annots=fields)[0]["chu"])
+
     def test_lop_chu_hong(self):
         module = types.ModuleType("doc")
         exec(compile(docs._REMOTE, "doc", "exec"), module.__dict__)
@@ -142,6 +146,70 @@ class GomTest(Nen):
         for part in parts:
             with self.subTest(part):
                 self.assertIn(part, text)
+
+    def test_mat_ma_so(self):
+        import openpyxl
+        b = openpyxl.Workbook()
+        b.active["A1"] = 172
+        b.active["A1"].number_format = "000000"
+        path = self.root / "ma.xlsx"
+        b.save(path)
+        self.assertIn("000000", self.gom(path))
+
+    def test_mat_loc_bang(self):
+        import openpyxl
+        from openpyxl.worksheet.filters import AutoFilter
+        from openpyxl.worksheet.table import Table
+        b = openpyxl.Workbook()
+        b.active.append(["Mã"])
+        b.active.append(["NV01"])
+        a = AutoFilter(ref="A1:A2")
+        a.add_filter_column(0, ["NV01"])
+        b.active.add_table(Table(displayName="Bang", ref=a.ref, autoFilter=a))
+        path = self.root / "bang.xlsx"
+        b.save(path)
+        self.assertIn("đang lọc A1:A2", self.gom(path))
+
+    def test_mat_cot_an(self):
+        import openpyxl
+        b = openpyxl.Workbook()
+        b.active["GS3"] = "NV01"
+        b.active.column_dimensions["GS"].hidden = True
+        path = self.root / "an.xlsx"
+        b.save(path)
+        self.assertIn("ẩn: cột GS", self.gom(path))
+
+    def test_mat_so_thu_tu(self):
+        path = self.root / "so.docx"
+        body = '<w:p><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>An</w:t></w:r></w:p>'
+        mau.docx(path, body * 2, numbering=(
+            '<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:numFmt w:val="decimal"/>'
+            '<w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/>'
+            '<w:lvlOverride w:ilvl="0"><w:startOverride w:val="7"/></w:lvlOverride></w:num>'))
+        self.co(self.gom(path), "7. An", "8. An")
+
+    def test_mat_bang_long(self):
+        path = self.root / "long.docx"
+        table = "<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>"
+        mau.docx(path, table.format(table.format("<w:p><w:r><w:t>An</w:t></w:r></w:p>")))
+        self.co(self.gom(path), "bảng lồng", "An")
+
+    def test_mat_tep_trung_ten(self):
+        from email.message import EmailMessage
+        e = EmailMessage()
+        e["Subject"] = "Đăng ký"
+        e.set_content("Hai danh sách")
+        for data in (b"A", b"B"):
+            e.add_attachment(data, maintype="text", subtype="plain", filename="ds.txt")
+        text = self.gom(self.ghi("ds.eml", bytes(e)))
+        paths = text.split("đính kèm: ")[1].strip().split(", ")
+        self.assertEqual([Path(p).read_bytes() for p in paths], [b"A", b"B"])
+
+    def test_mat_lua_chon(self):
+        if subprocess.run([os.environ.get("PY", "python3"), "-c", "import bs4"], capture_output=True).returncode:
+            self.skipTest("máy không có beautifulsoup4")
+        text = self.gom(self.ghi("x.html", '<input type=checkbox checked value=A><input type=checkbox value=B>'))
+        self.co(text, "A đã chọn", "B chưa chọn")
 
     def test_csv(self):
         rows = "".join(f"HD-{i:04};0{i % 9 + 1}/01/2026;{i * 1000};Tốt\n" for i in range(600))
@@ -224,6 +292,34 @@ class GomTest(Nen):
         text = self.gom(self.root / "de" / "so.xlsx")
         self.co(text, "gạch ngang: A4", "nền FFFF00: dòng 6", "ghi chú ô B3: số này sai", "cột C", "ĐANG ẨN", "M7")
         self.co(self.gom(self.root / "de" / "sai_duoi.csv"), "M7", "gạch ngang: A4")
+
+    def test_gach_ngang_giua_bang_nhieu_mau(self):
+        import openpyxl
+        book = openpyxl.Workbook()
+        for i in range(9):
+            book.active.append([i, *range(16)])
+        for c in range(2, 18):
+            book.active.cell(3, c).fill = openpyxl.styles.PatternFill("solid", fgColor=f"FF{c:02X}10")
+        book.active["A8"].font = openpyxl.styles.Font(strike=True)
+        book.save(self.root / "de" / "mau.xlsx")
+        self.co(self.gom(self.root / "de" / "mau.xlsx"), "gạch ngang: A8")
+
+    def test_bang_co_o_chon(self):
+        rows = "".join(f"<tr><td><input type=checkbox name=chon value={i:04}></td><td>NV{i:04}</td><td>{'Tạm hoãn' if i == 450 else 'Đủ điều kiện'}</td></tr>" for i in range(1, 701))
+        for html in (rows, rows.replace("type=checkbox", "type=checkbox checked")):
+            self.co(self.gom(self.ghi("ds.html", f"<html><table>{html}</table></html>")), "NV0450", "Tạm hoãn", "NV0700")
+
+    def test_o_dien_dai(self):
+        import pypdf
+        pdf = pypdf.PdfWriter()
+        page, T = pdf.add_blank_page(595, 842), pypdf.generic
+        page[T.NameObject("/Annots")] = T.ArrayObject([T.DictionaryObject({
+            T.NameObject("/Subtype"): T.NameObject("/Widget"), T.NameObject("/FT"): T.NameObject("/Tx"),
+            T.NameObject("/T"): T.TextStringObject("Nội dung"), T.NameObject("/V"): T.TextStringObject("Phiếu BT-042. " + "kiểm tra tủ điện. " * 120)})])
+        pdf.write(str(self.root / "de" / "o.pdf"))
+        lib = {"__name__": "remote"}
+        exec(docs._REMOTE, lib)
+        self.assertIn("BT-042", lib["extras"](self.root / "de" / "o.pdf", self.root)[1][0][1])
 
     def test_json_gia_tri_le(self):
         rows = [dict(gia={"vnd": i}, hang=[{"ma": i}], ghi_chu="a" * 250) for i in range(101)]

@@ -10,6 +10,7 @@ import copy
 import os
 import random
 import time
+from asyncio import Semaphore
 from asyncio import timeout as time_limit
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,6 +27,7 @@ NO_CHOICES = "gateway trả phản hồi không có choices"
 # Có lời gọi treo hẳn trong khi lời gọi khác vẫn thông, gửi lại là xong, nên cắt sớm. Treo hai lần liền thì chờ mẩu đầu lâu gấp đôi,
 # phòng khi gateway chậm thật. Giữa các mẩu luôn chờ tối đa SILENCE.
 FIRST, SILENCE = 20.0, 30.0
+PARALLEL = 4  # vòng 2 cho mỗi đề 5 lời gọi cùng lúc, quá thì 429. Chừa một chỗ cho lời gọi vừa bị bỏ dở mà gateway chưa kịp đóng
 MAX_SERVER_ERRORS = 5  # số lần lỗi hạ tầng liên tiếp (5xx, mất kết nối) trước khi ném lỗi gốc
 
 
@@ -125,6 +127,8 @@ class Gateway:
         self.models = [m.strip().removeprefix("openai/") for m in names if m.strip()]
         self.model = self._find(main_model) or (self.models[0] if self.models else main_model)
         self.pacer = pacer_for(base_url)
+        self.slots = Semaphore(PARALLEL)
+        self.limited: dict[str, int] = {}  # số lần 429 theo model, sibling dùng chung. Đếm cả lời gọi cuối cùng phải bỏ
         self.client = openai.AsyncOpenAI(
             base_url=base_url, api_key=api_key, max_retries=0, http_client=http_client)
 
@@ -142,13 +146,15 @@ class Gateway:
 
     async def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, *, deadline: float,
                    thinking: str = "off", max_tokens: int = 16384, tool_choice: str = "auto",
-                   response_format: dict | None = None, think: int | None = None) -> Reply:
+                   response_format: dict | None = None, think: int | None = None, temperature: float | None = None) -> Reply:
         """Gọi một lần, tự gửi lại khi gặp 429 hoặc lỗi hạ tầng.
 
         deadline tính theo time.monotonic(). Hết giờ khi gateway vẫn lỗi thì ném đúng lỗi gốc, vì
         `track2 batch` nhận ra lỗi hạ tầng qua tên lớp lỗi.
         """
         params = thinking_params(self.model, thinking, think)
+        if temperature is not None:
+            params["temperature"] = temperature
         if tools is not None:
             params.update(tools=tools, tool_choice=tool_choice)
         if response_format is not None:
@@ -163,12 +169,14 @@ class Gateway:
             waited += await self.pacer.ready(remaining)
             if deadline - time.monotonic() <= 1 or self.pacer.blocked_until > time.time():
                 continue
-            started, sent_at = time.monotonic(), time.time()
             try:
-                reply = await self._receive(params, FIRST if stalls < 2 else 2 * FIRST, deadline)
+                async with self.slots:
+                    started, sent_at = time.monotonic(), time.time()
+                    reply = await self._receive(params, FIRST if stalls < 2 else 2 * FIRST, deadline)
             except openai.RateLimitError as exc:
                 last = exc
                 retries.append("429")
+                self.limited[self.model] = self.limited.get(self.model, 0) + 1
                 self.pacer.block(sent_at, _retry_after(exc))
                 continue
             except (openai.APIStatusError, openai.APIConnectionError) as exc:

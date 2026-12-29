@@ -1,6 +1,7 @@
 """Đọc lớp chữ trong container, chỉ gửi ảnh khi cần."""
 import asyncio
 import base64
+import copy
 import json
 import re
 import shlex
@@ -120,7 +121,10 @@ def extras(f, folder):
                 elif label := names.get(a.get("/Subtype")):
                     out[i].append((label, str(a.get("/Contents") or "").strip(), [float(x) - (low if n % 2 else left) for n, x in enumerate(a.get("/Rect") or []) if not page.rotation]))
             if fields:
-                out[i].append(("Ô điền trong biểu mẫu", "; ".join(fields)[:1500], None))
+                text = "; ".join(fields)
+                if len(text) > 1500:
+                    text = (text[:1470].rpartition("; ")[0] or text[:1470]) + "… (đã cắt bớt ô điền)"
+                out[i].append(("Ô điền trong biểu mẫu", text, None))
     except Exception:  # thiếu pypdf hoặc PDF lạ: phần nhìn ảnh vẫn thấy các chú thích có hình
         pass
     return out
@@ -446,13 +450,28 @@ _PROMPT = """Chép lại nguyên văn từng trang, đủ mọi dòng, đúng t�
 - Chỗ không đọc chắc: [KHÔNG RÕ: phần đoán được].
 - Riêng ảnh chụp không phải trang giấy (hàng hóa, hiện trường, đồng hồ đo, biển báo, sơ đồ, biểu đồ): mô tả đủ thứ thấy được, từng vật kèm số lượng, tình trạng, vị trí, và mọi chữ, số trên đó.
 Mỗi trang trả về đúng một phần tử, 'so' là số ghi ngay trước ảnh."""
+_FIRST = _PROMPT + "\nChép xong hết mới ghi 'viet_tay': số của các trang mà các ô, các dòng được điền bằng chữ viết tay. Trang in chỉ có thêm dấu tích, nét gạch, con dấu, chữ ký hay một câu ghi chú thì không tính."
 
 _FORMAT = {"type": "json_schema", "json_schema": {"name": "ban_chep", "strict": True, "schema": {
     "type": "object", "additionalProperties": False, "required": ["trang"],
     "properties": {"trang": {"type": "array", "items": {
         "type": "object", "additionalProperties": False, "required": ["so", "noi_dung"],
         "properties": {"so": {"type": "integer"}, "noi_dung": {"type": "string"}}}}}}}}
+_FLAGGED = copy.deepcopy(_FORMAT)  # hỏi viết tay sau cùng: hỏi xen giữa các trang thì v-pro có lượt chép cả trang thành chữ thường
+_FLAGGED["json_schema"]["schema"]["required"].append("viet_tay")
+_FLAGGED["json_schema"]["schema"]["properties"]["viet_tay"] = {"type": "array", "items": {"type": "integer"}}
 _CUT = "\n[THIẾU: bản chép bị cắt cụt]"
+
+
+def _caps(text: str) -> float:
+    """Tỉ lệ chữ hoa. v-pro có lượt chép cả trang thành chữ thường, làm sai mã và tên."""
+    letters = [c for c in text if c.isalpha()]
+    return sum(map(str.isupper, letters)) / max(1, len(letters))
+
+
+_CODES = """Chỉ chép các chữ viết tắt và mã in hoa trên từng trang, đúng từng ký tự, phân biệt D với Đ. Giữ cả hai dạng nếu có.
+Trả JSON, mỗi trang một phần tử, 'so' là số trước ảnh, 'noi_dung' là các mã cách nhau bằng dấu cách."""
+_ABBR = re.compile(r"\b[A-ZĐ]{2,6}(?=\b|\d)")
 
 
 def _image(data):
@@ -489,21 +508,24 @@ def _partial(raw):
         return tail
 
 
-async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000, on_reply=None) -> dict[int, str | None]:
+async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000, on_reply=None, zoom=None) -> dict[int, str | None]:
     result = {n: None for n, _ in pages}
+    handwritten = set()
     slots = asyncio.Semaphore(3)
 
-    async def send(batch, retries=2):
+    async def ask(model, batch, prompt, deadline=deadline):
         async with slots:
+            if time.monotonic() >= deadline:
+                return
             content = []
             for n, kind, data in batch:
                 url = f"data:image/{kind};base64," + base64.b64encode(data).decode()
                 content.extend([{"type": "text", "text": f"Trang {n}:"},
                                 {"type": "image_url", "image_url": {"url": url}}])
-            messages = [{"role": "system", "content": _PROMPT}, {"role": "user", "content": content}]
+            messages = [{"role": "system", "content": prompt}, {"role": "user", "content": content}]
             try:
-                reply = await gateway.chat(messages, None, deadline=deadline, thinking="off",
-                                           max_tokens=16384, response_format=_FORMAT)
+                reply = await model.chat(messages, None, deadline=deadline, thinking="off",
+                                         max_tokens=16384, response_format=_FLAGGED if prompt is _FIRST else _FORMAT)
             except (APIError, TimeoutError):
                 return
             except RuntimeError as exc:
@@ -512,6 +534,11 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
                 return
             if on_reply is not None:
                 on_reply(reply)
+            return reply
+
+    async def send(batch, retries=2):
+        if (reply := await ask(gateway, batch, _FIRST)) is None:
+            return
         if reply.finish_reason == "length":
             mid = len(batch)//2
             if mid:
@@ -529,6 +556,9 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
             if isinstance(row, dict) and type(row.get("so")) is int and row["so"] in wanted:
                 if isinstance(row.get("noi_dung"), str):
                     result[row["so"]] = row["noi_dung"]
+        flags = body.get("viet_tay") if isinstance(body, dict) else None
+        if isinstance(flags, list) and all(type(n) is int for n in flags):
+            handwritten.update(n for n in flags if n in wanted and (result[n] or "").strip())
         if retries:
             await asyncio.gather(*(send([item], retries-1) for item in batch if result[item[0]] is None))
 
@@ -547,6 +577,52 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
     if batch:
         batches.append(batch)
     await asyncio.gather(*(send(b) for b in batches))
+
+    async def reread(n, until):
+        try:
+            if time.monotonic() >= until:
+                return
+            data = await zoom(n)
+            if not data:
+                return
+            reply = await ask(gateway, [(n, _image(data)[0], data)], _PROMPT, until)
+            if reply is None or reply.finish_reason == "length" or time.monotonic() >= until:
+                return
+            match json.loads(reply.content)["trang"]:
+                case [{"so": number, "noi_dung": str(text)}] if type(number) is int and number == n and text.strip():
+                    if _caps(text) >= .5 * _caps(result[n]):
+                        result[n] = text
+        except Exception:  # lỗi riêng trang này thì giữ bản đầu
+            return
+
+    if zoom is not None and handwritten:
+        now = time.monotonic()
+        budget = min(60, .5 * (deadline - now))
+        try:
+            async with asyncio.timeout(budget):
+                await asyncio.gather(*(reread(n, now + budget) for n in sorted(handwritten)[:8]))
+        except TimeoutError:
+            pass
+
+    now = time.monotonic()
+    soon = min(deadline - 10, now + max(8, 0.15 * (deadline - now)))  # chỉ là soát thêm: cổng treo thì bỏ, không được ăn hết giờ quyết và gửi
+
+    async def check(batch):
+        """v-pro tự thêm dấu vào mã in hoa (in HDLD, chép HĐLĐ) còn v-flash đọc đúng D với Đ: hỏi lại riêng mã của các trang như vậy."""
+        batch = [item for item in batch if any("Đ" in code and code != "VNĐ" for code in _ABBR.findall(result[item[0]] or ""))]
+        reply = await ask(gateway.sibling("v-flash"), batch, _CODES, soon) if batch else None
+        try:
+            printed = {row["so"]: set(_ABBR.findall(row["noi_dung"])) for row in json.loads(reply.content)["trang"]} if reply else {}
+        except (ValueError, KeyError, TypeError):
+            return
+        for n in printed.keys() & {item[0] for item in batch}:
+            copied = set(_ABBR.findall(result[n]))
+            def as_printed(code):  # bản chép có cả hai dạng thì để nguyên, trang có thể in cả hai
+                same = [c for c in printed[n] if c.replace("Đ", "D") == code[0].replace("Đ", "D")]
+                return same[0] if len(same) == 1 and "Đ" in code[0] and same[0] not in copied else code[0]
+            result[n] = _ABBR.sub(as_printed, result[n])
+
+    await asyncio.gather(*(check(b) for b in batches))
     return result
 
 
@@ -638,13 +714,25 @@ async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000,
                 p["loi"] = str(exc)
                 return None
 
+    async def zoom(n):
+        p = by_id[n]
+        w, h = p["rong"], p["cao"]
+        scale = min(1.5, 3000 / max(w, h))
+        size = f"{max(1, int(w*scale))}x{max(1, int(h*scale))}!"
+        out = f"{storage.OUT_DIR}/phong_{next(_serial)}.png"
+        cmd = (f"MAGICK_THREAD_LIMIT=1 convert - +repage -resize {size} -strip png:-"
+               f" < {shlex.quote(p['anh'])} > {shlex.quote(out)}")
+        done = await box.run(cmd, timeout, inline=1000)
+        if done.ok:
+            return await box.fetch(out, 32_000_000)
+
     visual = [p for p in rows if p["anh"] and not p["trung_voi"]]
     copies = {p["n"]: seen[p["tep"], p["trang"]] for p in visual if (p["tep"], p["trang"]) in seen}
     fresh = [p for p in visual if p["n"] not in copies]
     images = await asyncio.gather(*(fetch(p) for p in fresh))
     if fresh:
         batch = [(p["n"], data) for p, data in zip(fresh, images) if data]
-        copies |= await transcribe(gateway, batch, deadline, on_reply=on_reply)
+        copies |= await transcribe(gateway, batch, deadline, on_reply=on_reply, zoom=zoom)
         seen.update({(p["tep"], p["trang"]): text for p in fresh
                      if (text := copies.get(p["n"])) is not None and not text.endswith(_CUT)})
 

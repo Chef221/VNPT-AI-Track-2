@@ -1,5 +1,6 @@
 """Kiểm tra đọc tài liệu bằng PDF tự tạo và gateway giả."""
 import asyncio
+import base64
 import json
 import shutil
 import struct
@@ -9,7 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import openai
 
@@ -20,14 +21,21 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"\0"*8 + struct.pack(">II", 320, 320)
 JPEG = b"\xff\xd8\xff\xe0\0\x04xx\xff\xc0\0\x11\x08" + struct.pack(">HH", 320, 320)
 
 
+def pages(texts, **extra):
+    return json.dumps({"trang": [{"so": n, "noi_dung": text} for n, text in texts.items()], **extra})
+
+
 class Fake:
     def __init__(self, script):
         self.script = iter(script)
         self.calls, self.replies = [], []
+        self.requests = []
+        self.models, self.deadlines = [], []
         self.active = self.peak = 0
 
     def sibling(self, name):
         assert name == "v-flash"
+        self.models.append(name)
         return self
 
     async def chat(self, messages, tools, *, deadline, thinking, max_tokens, response_format):
@@ -37,6 +45,8 @@ class Fake:
         assert all(p["type"] == "image_url" for p in content[1::2])
         ids = [int(p["text"][6:-1]) for p in content[::2]]
         self.calls.append(ids)
+        self.requests.append((messages, response_format))
+        self.deadlines.append(deadline)
         self.active += 1
         self.peak = max(self.peak, self.active)
         await asyncio.sleep(0)
@@ -66,6 +76,82 @@ class TranscribeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.gw.calls, [[1,2],[3,4],[5,6],[7,8],[9]])
             self.assertEqual(self.gw.peak, 3)
             self.assertEqual(result, {i:str(i) for i in range(1,10)})
+
+    async def test_doc_rieng_trang_viet_tay(self):
+        zoom = AsyncMock(return_value=PNG)
+        first = pages({1: "in", 2: "sai", 3: " "}, viet_tay=[2, 2, 3, 4])
+        result = await self.check_calls(3, [first, pages({2: "đúng\nđủ dòng"})], zoom=zoom)
+        zoom.assert_awaited_once_with(2)
+        self.assertEqual(result, {1: "in", 2: "đúng\nđủ dòng", 3: " "})
+        self.assertEqual(self.gw.calls, [[1, 2, 3], [2]])
+        self.assertEqual(self.gw.models, [])
+        self.assertEqual([(m[0]["content"], f) for m, f in self.gw.requests],
+                         [(docs._FIRST, docs._FLAGGED), (docs._PROMPT, docs._FORMAT)])
+        self.assertAlmostEqual(self.gw.deadlines[0] - self.gw.deadlines[1], 15, delta=.2)
+
+    async def test_doc_lai_hong_giu_ban_dau(self):
+        first = pages({1: "đầu"}, viet_tay=[1])
+        for error in ("{", [], [2], [1, 1], pages({True: "sai"}), pages({1: " "}), pages({1: 3}),
+                      '{"cut":true,"trang":[{"so":1,"noi_dung":"dở"}]}', TimeoutError(), RuntimeError("cổng")):
+            with self.subTest(error=error):
+                result = await self.check_calls(1, [first, error], zoom=AsyncMock(return_value=PNG))
+                self.assertEqual(result, {1: "đầu"})
+                self.assertEqual(self.gw.calls, [[1], [1]])
+        self.assertEqual(await self.check_calls(1, [first], zoom=AsyncMock(side_effect=OSError())), {1: "đầu"})
+        self.assertEqual(self.gw.calls, [[1]])
+        with self.assertRaises(asyncio.CancelledError):
+            await self.check_calls(1, [first, asyncio.CancelledError()], zoom=AsyncMock(return_value=PNG))
+
+    async def test_doc_lai_mat_chu_hoa_giu_ban_dau(self):
+        first = pages({1: "Số giấy: GN-9049K, Xưởng gỗ Mộc An"}, viet_tay=[1])
+        for text, kept in (("số giấy: gn-9049k, xưởng gỗ mộc an", False), ("Số giấy: GN-9048K, Xưởng gỗ Mộc An", True)):
+            result = await self.check_calls(1, [first, pages({1: text})], zoom=AsyncMock(return_value=PNG))
+            self.assertEqual(result[1] == text, kept)
+
+    async def test_khong_co_trang_viet_tay(self):
+        zoom = AsyncMock()
+        for extra in ({}, {"viet_tay": []}, {"viet_tay": "1"}, {"viet_tay": [True]}, {"viet_tay": [1, "2"]}):
+            self.assertEqual(await self.check_calls(1, [pages({1: "in"}, **extra)], zoom=zoom), {1: "in"})
+            self.assertEqual(self.gw.calls, [[1]])
+        zoom.assert_not_awaited()
+
+    async def test_doc_lai_toi_da_tam_trang(self):
+        nums = list(range(1, 9))
+        script = [pages(dict.fromkeys(nums, "đầu"), viet_tay=nums[::-1]), pages({9: "đầu"}, viet_tay=[9])]
+        result = await self.check_calls(9, script, zoom=AsyncMock(return_value=PNG))
+        self.assertEqual(self.gw.calls, [nums, [9]] + [[i] for i in nums])
+        self.assertEqual(result[9], "đầu")
+
+    async def test_soat_d_sau_khi_doc_lai(self):
+        script = [pages({1: "đầu"}, viet_tay=[1]), pages({1: "HĐLĐ 4"}), pages({1: "HDLD"})]
+        result = await self.check_calls(1, script, zoom=AsyncMock(return_value=PNG))
+        self.assertEqual(result, {1: "HDLD 4"})
+        self.assertEqual(self.gw.models, ["v-flash"])
+
+    async def test_soat_tien(self):
+        await self.check_calls(1, [pages({1: "Tổng 100 VNĐ"}), pages({1: "VNĐ"})])
+        self.assertEqual(self.gw.calls, [[1]])
+
+    async def test_doi_chieu_d_tung_trang(self):
+        pro = {1: "  ~~HĐLĐ~~ | ĐVT\nĐĐH-105, HĐLĐ. HĐ01 HD02", 2: "ĐƠN HÀNG", 3: "HĐLĐ | ĐVT | ĐX"}
+        flash = {3: "HDLD HĐLĐ DVT", 1: "HDLD HDLD ĐVT DDH-105 HĐXX HD02"}  # sót HĐ01, bản chép có cả hai dạng thì để nguyên
+        result = await self.check_calls(3, [pages(pro), pages(flash)])
+        self.assertEqual(result, {1: "  ~~HDLD~~ | ĐVT\nDDH-105, HDLD. HĐ01 HD02", 2: "ĐƠN HÀNG", 3: "HĐLĐ | DVT | ĐX"})
+        self.assertEqual(self.gw.calls, [[1, 2, 3], [1, 3]])
+        self.assertEqual(self.gw.models, ["v-flash"])
+        self.assertLess(self.gw.deadlines[1], self.gw.deadlines[0] - 15)  # lượt soát chỉ được một phần nhỏ giờ
+
+    async def test_khong_can_doi_chieu(self):
+        pro = {1: "ĐƠN HÀNG, ĐIỀU, Điều", 2: "HDLD DDH-105 Đ ABCĐEFG"}
+        self.assertEqual(await self.check_calls(2, [pages(pro)]), pro)
+        self.assertEqual(self.gw.calls, [[1, 2]])
+
+    async def test_doi_chieu_loi(self):
+        pro = {1: "HĐLĐ"}
+        for error in (TimeoutError(), RuntimeError(docs.NO_CHOICES), "{", pages({1: ["HDLD"]})):
+            with self.subTest(error=error):
+                self.assertEqual(await self.check_calls(1, [pages(pro), error]), pro)
+                self.assertEqual(self.gw.calls, [[1], [1]])
 
     async def test_cut(self):
         cut = '{"cut":true,"trang":[{"so":1,"noi_dung":"abc'
@@ -136,6 +222,17 @@ class RemoteTest(unittest.IsolatedAsyncioTestCase):
         (sub/"doc10.pdf").write_bytes(pdf())
         (sub/"other.txt").touch()
 
+    async def test_phong_anh_viet_tay(self):
+        path = self.root / "ảnh [1].png"
+        subprocess.run(["convert", "-size", "200x100", "gradient:black-white", path], check=True)
+        gw = Fake([pages({1: "đầu"}, viet_tay=[1]), pages({1: "sau"})])
+        with patch.object(docs.storage, "OUT_DIR", str(self.root)):
+            out = await docs.read(LocalBox(), gw, [str(path)], "", time.monotonic()+60)
+        self.assertIn("sau", Path(out.saved).read_text())
+        urls = [m[1]["content"][1]["image_url"]["url"] for m, _ in gw.requests]
+        self.assertEqual([docs._image(base64.b64decode(url.split(",")[1])) for url in urls],
+                         [("png", 400, 200), ("png", 600, 300)])
+
     def test_pages(self):
         script = self.root/"doc.py"
         script.write_text(docs._REMOTE)
@@ -173,6 +270,14 @@ class RemoteTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("con dấu:\n1", out.text)
         self.assertIn("trang 4\n2", out.text)
         self.assertTrue(out.text.endswith(Path(out.saved).read_text()))
+
+    async def test_doc_xong_khi_flash_loi(self):
+        gw = Fake([pages({1: "HĐLĐ"}), openai.APIError("lỗi", request=SimpleNamespace(headers={}), body=None)])
+        with patch.object(docs.storage, "OUT_DIR", str(self.root)):
+            out = await docs.read(LocalBox(), gw, [str(self.file)], "4", time.monotonic()+60)
+        self.assertTrue(out.ok, out.text)
+        self.assertIn("HĐLĐ", Path(out.saved).read_text())
+        self.assertEqual(gw.calls, [[1], [1]])
 
     async def test_nhieu_anh_qua_thi_van_dua_phan_chu(self):
         """Vượt số ảnh cho phép: chỉ nhìn thử trang đầu, trang quét khác được nêu tên, trang có lớp chữ vẫn đưa chữ kèm lời báo chưa nhìn ảnh."""

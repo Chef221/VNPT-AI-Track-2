@@ -84,7 +84,7 @@ FINISH = ok(calls=[call("finish", {"summary": "xong"}, "f")])
 
 
 class FakeEnv:
-    """Đủ hai hàm mà harness dùng. Lệnh do chính test viết, chạy trong thư mục tạm."""
+    """Lệnh do chính test viết, chạy trong thư mục tạm."""
 
     def __init__(self, root):
         self.root = root
@@ -94,6 +94,9 @@ class FakeEnv:
         done = await asyncio.to_thread(subprocess.run, ["bash", "-c", command], capture_output=True,
                                        timeout=timeout_sec, cwd=self.root)
         return SimpleNamespace(stdout=done.stdout.decode(errors="replace"), stderr="", return_code=done.returncode)
+
+    async def upload_dir(self, source, target):
+        shutil.copytree(source, target, dirs_exist_ok=True)
 
     async def download_file(self, source, target):
         shutil.copy(source, target)
@@ -170,6 +173,21 @@ class Base(unittest.IsolatedAsyncioTestCase):
 
 
 class GatewayTest(Base):
+    async def test_khong_qua_nam_loi_goi_cung_luc(self):
+        """Vòng 2 cho mỗi đề 5 lời gọi cùng lúc, tính chung mọi model."""
+        flash, now, most = self.gateway([]), 0, 0
+
+        async def receive(*_):
+            nonlocal now, most
+            now, most = now + 1, max(most, now + 1)
+            for _ in range(5):
+                await REAL_SLEEP(0)
+            now -= 1
+            return gw.Reply(content="", tool_calls=[], finish_reason="stop", response_id="r", model="m", prompt_tokens=0, completion_tokens=0, cached_tokens=None, seconds=0.0, waited=0.0)
+        with mock.patch.object(gw.Gateway, "_receive", receive):
+            await asyncio.gather(*(g.chat([], None, deadline=time.monotonic() + 100) for g in [flash, flash.sibling("v-pro")] * 6))
+        self.assertLess(most, 5)
+
     async def chat(self, gateway, seconds=560, **kwargs):
         return await gateway.chat([{"role": "user", "content": "x"}], agent_mod.TOOLS,
                                   deadline=self.clock.monotonic() + seconds, **kwargs)
@@ -232,8 +250,10 @@ class GatewayTest(Base):
         self.assertGreater(reply.waited, 0)
 
     async def test_429_keo_dai_nem_dung_loai_loi(self):
+        gateway = self.gateway([err(429)])
         with self.assertRaises(openai.RateLimitError):
-            await self.chat(self.gateway([err(429)]), seconds=150)
+            await self.chat(gateway.sibling("v-pro"), seconds=150)
+        self.assertGreater(sum(gateway.limited.values()), 1)  # lời gọi bỏ hẳn không vào nhật ký nhưng vẫn phải đếm được
         self.assertEqual(len(self.requests), 5)  # Hai phút mới, mỗi phút thêm một lần thử sớm.
 
     async def test_moc_cho_bi_day_xa_trong_luc_ngu(self):
@@ -591,6 +611,7 @@ class AgentTest(Base):
         with mock.patch.object(box_mod, "_INSTALL", "true"):
             await harness.setup(FakeEnv(self.root))
         self.assertIn("python3", harness.machine)
+        self.assertNotIn("Không cài được", harness.machine)
         for error in (RuntimeError(), TimeoutError()):
             with mock.patch.object(box_mod.Box, "prepare", side_effect=error), \
                     mock.patch.object(asyncio, "wait_for", wraps=asyncio.wait_for) as wait:

@@ -1,6 +1,7 @@
 """Chạy lệnh và lấy tệp trong container của đề, chỉ qua API môi trường của Harbor."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import posixpath
 import re
@@ -28,7 +29,7 @@ else echo $((at + {limit})) > $seen; printf '[Đoạn kế tiếp, từ byte %s 
 
 # Chạy trong setup(), nằm ngoài 600 giây của lượt. Không cài pandas: nó tự đổi kiểu dữ liệu khi đọc và làm mất
 # định dạng khi ghi lại Excel.
-_INSTALL = ("python3 -m pip install -q --disable-pip-version-check --root-user-action=ignore --retries 2 "
+_INSTALL = ("python3 -m pip install -q --disable-pip-version-check --root-user-action=ignore --no-index --find-links @GOI "
             "openpyxl requests beautifulsoup4 pypdf $(command -v convert > /dev/null || echo pillow)")  # xử lý ảnh cần một trong hai
 _DESCRIBE = r"""echo "Tệp trong /app (số byte, đường dẫn):"
 find -L /app \( -name .git -o -name node_modules \) -prune -o -type f -printf '%s %p\n' 2>/dev/null | sort -k2 > @OUT/files
@@ -78,15 +79,25 @@ class Box:
             output += f"\n[Lệnh bị dừng sau {timeout} giây]"
         return Result(code, output, f"{OUT_DIR}/{self.count}.txt")
 
+    async def _install(self) -> bool:
+        """Máy đề không có mạng, nên gói đi kèm mã nguồn: chép vào rồi cài từ tệp. Bình thường mất khoảng một giây."""
+        folder = f"{OUT_DIR}/goi"
+        await self.run(f"mkdir -p {folder}", 5)
+        for _ in range(2):
+            try:
+                await asyncio.wait_for(self.env.upload_dir(Path(__file__).with_name("goi"), folder), timeout=20)
+            except Exception:
+                continue
+            if (await self.run(_INSTALL.replace("@GOI", folder), 30)).ok:
+                return True
+        return False
+
     async def prepare(self) -> str:
         """Cài gói thường dùng rồi mô tả máy làm việc. Lỗi thì ghi vào mô tả, không làm hỏng lượt chạy."""
-        for _ in range(2):
-            installed = await self.run(_INSTALL, 50)
-            if installed.ok:
-                break
+        installed = await self._install()
         card = await self.run(_DESCRIBE.replace("@OUT", OUT_DIR), 30)
         text = card.output.strip() if card.ok else "Không dò được máy làm việc."
-        return text if installed.ok else f"{text}\nKhông cài được openpyxl, requests, beautifulsoup4 (có thể không có mạng)."
+        return text if installed else f"{text}\nKhông cài được openpyxl, requests, beautifulsoup4, pypdf từ các tệp mang theo."
 
     async def write(self, path: str, content: str) -> Result:
         data = base64.b64encode(content.encode("utf-8", "replace")).decode()

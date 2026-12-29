@@ -104,6 +104,8 @@ class Handler(BaseHTTPRequestHandler):
                        kind='application/json')
         elif self.path=='/hoi':
             self.reply('<form method=post action="/hoi"><input type=hidden name=ma value=P1><button>Duyệt</button></form>')
+        elif self.path=='/lai':
+            self.reply('<form method=post action="/lai"><input name=ghi></form>')
         elif self.path=='/nha':
             self.reply('<title>Nhà</title><a href="/kho">Kho</a><a href="/kho">Kho hàng</a><a href="/phieu/1">1</a><a href="/phieu/2">2</a>')
         elif self.path=='/done':
@@ -124,6 +126,11 @@ class Handler(BaseHTTPRequestHandler):
                        '<input type=hidden name=chac value=1><button>Xác nhận</button></form>')
         elif self.path=='/send':
             self.reply('Thông tin<form><p>Sai số tiền</p></form>')
+        elif self.path=='/lai':
+            self.reply('Đã lưu<form method=post action="/lai"><input name=ghi></form>')
+        elif self.path=='/buoc-1':
+            the = 'MOT-LAN-7' if len(self.server.posts)<5 else f'b{len(self.server.posts)*7919:x}'
+            self.reply(f'Bước 2<form method=post action="buoc-2"><input type=hidden name=the value={the}><input name=ghi_chu required></form>')
         else:
             self.reply('',303,Location='/done')
 
@@ -304,6 +311,42 @@ class Offline(unittest.TestCase):
             again = self.w.page(f'<form method=post action="/a"><input type=hidden name=ma value=P1>{inner}</form>')
             self.assertIsNone(self.w.xac_nhan(dict(again,url=self.url+'/'),dict(url=self.url+'/a',truong=dict(ma='P1'),an=[])))
 
+    def test_xac_nhan_khi_khai_json(self):
+        """Không tự bấm xác nhận cho JSON."""
+        p = dict(self.w.page('<form method=post action="/gia"><input type=hidden name=gia value=576000><input type=hidden name=ma value=P1>'
+                             '<input type=hidden name=xac_nhan value=1><button>Xác nhận</button></form>'),url=self.url+'/gia')
+        r = dict(url=self.url+'/gia',truong={},an=[],ma='gia P1',json=dict(ma='P1',gia=576000))
+        self.assertIsNone(self.w.xac_nhan(p,r))
+        for noi in (dict(ma='P1',gia=1),dict(ma='P1',dong=[dict(gia=576000)]),[dict(ma='P1')],None):
+            self.assertIsNone(self.w.xac_nhan(p,dict(r,json=noi)),noi)
+
+    def test_buoc_sau_nam_o_trang_tra_ve(self):
+        """Biểu mẫu bước hai chỉ có trong trang trả về của bước một: trang đó được lưu và dùng lại làm trang của việc sau."""
+        sent = self.w.gui([dict(ma='b1',method='POST',url='/buoc-1',truong=dict(ten='An'))])[0]
+        job = dict(ma='b2',trang=sent['trang_ve'],truong=dict(ghi_chu='xong'))
+        thu, = self.w.thu([job])
+        gui, = self.w.gui([job])
+        self.assertEqual([thu['ok'],gui['trang_thai'],thu['tu_trang'],gui['tu_trang']],[True,'DA_GUI',sent['trang_ve'],sent['trang_ve']])
+        self.assertEqual(self.http.posts,[('/buoc-1',b'ten=An'),('/buoc-2',b'the=MOT-LAN-7&ghi_chu=xong')])
+        self.assertIn('404',str(self.w.thu([dict(job,trang='/error')])[0]['loi']))
+        # Việc của người khác đi cùng nội dung, chỉ khác trang trả về: không phải là gửi trùng.
+        binh = self.w.gui([dict(ma='b1 Bình',method='POST',url='/buoc-1',truong=dict(ten='Bình'))])[0]
+        khac = dict(job,ma='b2 Bình',trang=binh['trang_ve'])
+        self.assertEqual([r['loi'] for r in self.w.thu([job,khac])],[[],[]])
+        self.assertEqual([r['trang_thai'] for r in self.w.gui([job,khac,khac])],['TRUNG','DA_GUI','TRUNG'])
+        # Kết quả gửi kèm luôn biểu mẫu của bước sau, hàng loạt việc cùng khuôn thì chỉ kèm một lần.
+        rows = self.w.gui([dict(ma=x,method='POST',url='/buoc-1',truong=dict(ten=x)) for x in ('Chi','Dũng')])
+        self.assertIn('Form POST buoc-2',rows[0]['form_ve'])
+        self.assertIn('"ghi_chu"',rows[0]['form_ve'])
+        self.assertNotIn('form_ve',rows[1])
+        row, = self.w.gui([dict(ma='sửa',trang='/lai',truong=dict(ghi='x'))])  # trang trả về vẫn là biểu mẫu vừa gửi
+        self.assertEqual([row['trang_thai'],'trang_ve' in row,'form_ve' in row],['DA_GUI',True,False])
+        self.assertEqual(len(self.http.posts),7)
+        # Đường dẫn không phải trang trả về thì báo, không đem đi mở trên ứng dụng.
+        xem = len(self.http.visits)
+        self.assertIn('không phải trang trả về',str(self.w.thu([dict(job,trang=str(self.w.WEB/'cu.html'))])[0]['loi']))
+        self.assertEqual(len(self.http.visits),xem)
+
     def test_xac_nhan_thao_tac_khac(self):
         """Trang trả về mời hủy thì không bấm, trừ khi việc vừa gửi chính là hủy."""
         p = dict(self.w.page('<form method=post action="/cancel"><input type=hidden name=ma value=P1><input type=hidden name=confirm value=1>'
@@ -319,6 +362,27 @@ class Offline(unittest.TestCase):
         p = dict(self.w.page('<form method=post action="/cong-bo"><input type=hidden name=ma value=P1><input type=hidden name=ban value=2>'
                              '<button>Tiếp tục công bố</button></form>'),url=self.url+'/')
         self.assertIsNone(self.w.xac_nhan(p,dict(r,ma='luu P1',url=self.url+'/luu-nhap')))
+
+    def test_soat_mang_rong(self):
+        check = lambda **data: self.w.thieu('/ds',[dict(json=data)])
+        self.assertIn('2 bản ghi',check(items=[],total=2))
+        self.assertFalse(check(items=[],total=0))
+        self.assertFalse(check(total=200000))
+
+    def test_soat_lo_207(self):
+        check = lambda status: self.w.dang_ngo(dict(ma=207,json=dict(results=[dict(status=201),dict(status=status)])),'')
+        self.assertTrue(check(409))
+        self.assertFalse(check(204))
+
+    def test_soat_lo_200(self):
+        check = lambda errors: self.w.dang_ngo(dict(ma=200,json=dict(success=True,errors=errors)),'')
+        self.assertTrue(check([dict(id=2,message='Khóa sổ')]))
+        self.assertFalse(check([]))
+
+    def test_soat_khong_luu_duoc(self):
+        msg = 'Không lưu được phiếu vì kỳ đã khóa.'
+        self.assertTrue(self.w.dang_ngo({},msg))
+        self.assertFalse(self.w.dang_ngo({},msg,msg.lower()))
 
     def test_dang_ngo(self):
         """HTTP 200 chưa chắc là ứng dụng đã nhận việc."""

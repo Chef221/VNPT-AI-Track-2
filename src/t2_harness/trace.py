@@ -25,6 +25,7 @@ class Trace:
         self.steps: list[dict[str, Any]] = []
         self.prompt = self.completion = self.cached = 0
         self.stopped_reason: str | None = None
+        self.limited: dict[str, int] = {}
         self.session_id = str(uuid4())
         self._secrets = [s for s in {secret, quote(secret, safe=""),
                                      base64.b64encode(secret.encode()).decode()} if s]
@@ -70,7 +71,7 @@ class Trace:
                 "total_prompt_tokens": self.prompt, "total_completion_tokens": self.completion,
                 "total_cached_tokens": self.cached, "total_steps": len(self.steps),
                 "extra": {"total_tokens": self.prompt + self.completion}},
-            "extra": {"stopped_reason": self.stopped_reason}}, ensure_ascii=False, indent=1)
+            "extra": {"stopped_reason": self.stopped_reason, "limited": self.limited}}, ensure_ascii=False, indent=1)
         body = self.redact(body)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")

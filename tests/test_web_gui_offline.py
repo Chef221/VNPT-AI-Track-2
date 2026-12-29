@@ -12,6 +12,75 @@ def form(inner, action="/luu", button="<button>Lưu</button>"):
 
 
 class Sending(WebCase):
+    def test_nhom_khoa_khong_gui(self):
+        """Trình duyệt không gửi ô trong fieldset bị khóa hay trong template. Việc nêu đích danh thì JavaScript đã mở nhóm đó."""
+        w = self.trang_luu(form("<input name=ten><fieldset disabled><legend><input name=ly value=L></legend><input name=thuong value=0 required><select name=kho><option>K1</select></fieldset>"
+                                "<fieldset><input name=ca value=S></fieldset><template><input name='dong[]' required></template>"))
+        sent = lambda **o: (lambda r: (r[0]["truong"], r[1]))(w["chuan_bi"](dict(ma="a", trang="/", truong=o)))
+        self.assertEqual(sent(ten="An"), (dict(ten="An", ly="L", ca="S"), []))
+        self.assertEqual(sent(ten="An", thuong="5"), (dict(ten="An", ly="L", ca="S", thuong="5", kho="K1"), []))
+        self.assertEqual(sent(ten="An", **{"dong[]": "x"})[1], [])
+
+    def test_cau_loi_dang_an_moi_hien(self):
+        cau = "<p {}>Không đủ tồn kho.</p>"
+        for an in ("hidden", "style='display: none'"):
+            for truoc, sau, thay in ((an, "", True), (an, an, False), ("", "", False), (None, an, True)):
+                trang = lambda x: form("<input name=ma>") + ("" if x is None else cau.format(x))
+                w = self.trang_luu(trang(truoc))
+                mo = w["request"]
+                w["request"] = lambda url, method="GET", *a, **kw: mo(url) if method == "GET" else dict(w["page"](trang(sau), True), url=url, ma=200)
+                so = f"P-{an}-{truoc}-{sau}"
+                row = w["gui"]([dict(ma=so, trang="/", truong=dict(ma=so))])[0]
+                self.assertEqual(row["trang_thai"], "DA_GUI")
+                self.assertEqual("tồn kho" in row["moi"], thay, (truoc, sau))
+
+    def test_lo_boc_mot_lop(self):
+        """Phản hồi báo thành công nhưng trong lô có dòng lỗi: việc khác kiểu như chốt sổ phải chờ."""
+        w = self.trang_luu("")
+        dong = [dict(ma="P17", ok=True), dict(ma="P18", ok=False)]
+        ngo = lambda data: w["dang_ngo"](dict(json=data), "")
+        for data in (dict(results=dong), dict(data=dict(results=dong)), dict(ket_qua=dict(items=dong)), dict(data=dict(errors=["P18"])), dict(data=dong)):
+            self.assertTrue(ngo(dict(success=True, **data)), data)
+        for data in (dict(data=dict(results=dong[:1])), dict(data=dict(errors=[])), dict(data=dict(id=5, tags=["a"])), dict(lich_su=dict(items=dong))):
+            self.assertFalse(ngo(dict(success=True, **data)), data)
+
+    def trang_luu(self, html):
+        ns = dict(__file__=str(self.root / "lib/web.py"), __name__="web")
+        exec(web._LIB, ns)
+        page = dict(ns["page"](html, True), url="http://app/don/17", ma=200)
+        ns.update(config=lambda: {"goc": ["http://app"]}, trang_ve=lambda path: page if path.endswith(".html") else None,
+                  request=lambda url, method="GET", *a, **kw: page if method == "GET" else dict(url=url, ma=200, chu="Đã lưu"))
+        return ns
+
+    def test_soat_danh_sach(self):
+        w = self.trang_luu("".join(form(f"<input type=hidden name=id value={i}>", f"/ky/{i}") for i in (1, 2)))
+        jobs = [dict(ma="B", trang="a.html", action="/ky/2", truong=dict(id="2"))]
+        for row in (w["thu"](jobs)[0], w["gui"](jobs)[0]):
+            self.assertTrue(row.get("ok") or row.get("trang_thai") == "DA_GUI", row)
+            self.assertFalse(row.get("tu_trang"))
+
+    def test_soat_hai_nguon(self):
+        w = self.trang_luu(form("<input type=hidden name=id value=17><input name=sl>"))
+        job = dict(ma="A", trang="a.html", truong=dict(sl=2))
+        send = lambda **kw: w["gui"]([dict(job, **kw)])[0]["trang_thai"]
+        self.assertEqual(send(), "DA_GUI")
+        job["trang"] = "http://app/don/17"
+        self.assertEqual(send(), "TRUNG")
+        self.assertEqual(send(gui_lai="Đã kiểm tra"), "DA_GUI")
+        w = self.trang_luu(form("<input type=hidden name=token value=A>"))
+        self.assertEqual(send(ma="B", trang="b.html", truong={}), "DA_GUI")
+        w = self.trang_luu(form("<input type=hidden name=token value=B>"))
+        self.assertEqual(send(ma="C", trang="c.html", truong={}), "DA_GUI")
+
+    def test_hai_trang_dan_ve_mot(self):
+        """Chọn kho A, kho B rồi cùng về /nhap, kho do trang điền sẵn: cùng mã hàng vẫn là hai việc."""
+        w = self.trang_luu(form("<input name=kho readonly value=A><input name=sku>"))
+        jobs = [dict(ma=k, trang=f"http://app/kho/{k}", truong=dict(sku="SP01")) for k in "AB"]
+        goc = w["request"]
+        w["request"] = lambda url, method="GET", *a, **kw: (dict(w["page"](form(f"<input name=kho readonly value={url[-1]}><input name=sku>"), True), url="http://app/nhap", ma=200)
+                                                            if method == "GET" else goc(url, method, *a, **kw))
+        self.assertEqual([r["trang_thai"] for j in jobs for r in w["gui"]([j])], ["DA_GUI", "DA_GUI"])
+
     def test_gioi_han_doc_lai(self):
         ns = dict(__file__=str(self.root / "lib/web.py"), __name__="web")
         exec(web._LIB, ns)
@@ -165,7 +234,7 @@ class Sending(WebCase):
         self.lib({})
         for data in (dict(status="error", message="Hết hạn mức"), dict(data=dict(success=False)), dict(success="false"), dict(error="x")):
             self.assertTrue(self.w.tu_choi(data), data)
-        for data in (dict(ok=True, error=None), dict(ok=True, warnings=["a"]), dict(id=1, errors=[]), dict(status="success"), [1], dict(ok=True, item=dict(valid=False))):
+        for data in (dict(ok=True, error=None), dict(ok=True, warnings=["a"]), dict(id=1, errors=[]), dict(ok=True, errors=[None, None]), dict(status="success"), [1], dict(ok=True, item=dict(valid=False))):
             self.assertEqual(self.w.tu_choi(data), "", data)
         self.assertEqual(self.w.tu_choi(dict(status="error"), "ghi nhận trạng thái error"), "")  # chính việc vừa gửi đặt trạng thái đó
 
