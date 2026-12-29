@@ -372,10 +372,22 @@ def thinking_params(model: str, thinking: str, think: int | None = None,
 
 class Gateway:
     def __init__(self, base_url: str, api_key: str, model: str, *, main_model: str = "",
-                 http_client: Any = None) -> None:
+                 http_client: Any = None, forbid_models: tuple[str, ...] = ()) -> None:
+        raw_forbid = {
+            _short_model(m.strip())
+            for m in (*forbid_models, *os.getenv("T2_FORBID_MODELS", "").split(","))
+            if m.strip()
+        }
+        self.forbid_models: frozenset[str] = frozenset(raw_forbid)
         names = [model, *os.getenv("VNPTAI_MODELS", "").split(",")]
-        self.models = [m.strip().removeprefix("openai/") for m in names if m.strip()]
+        self.models = [
+            m.strip().removeprefix("openai/")
+            for m in names
+            if m.strip() and _short_model(m.strip().removeprefix("openai/")) not in self.forbid_models
+        ]
         self.model = self._find(main_model) or (self.models[0] if self.models else main_model)
+        if _short_model(self.model) in self.forbid_models:
+            raise RuntimeError(f"Model bị cấm bởi T2_FORBID_MODELS: {self.model}")
         self.pacer = pacer_for(base_url)
         raw_conc = os.getenv("T2_MAX_CONCURRENT", "").strip()
         max_concurrent = max(1, int(raw_conc)) if raw_conc.isdigit() else MAX_CONCURRENT_CALLS
@@ -384,10 +396,17 @@ class Gateway:
             base_url=base_url, api_key=api_key, max_retries=0, http_client=http_client)
 
     def _find(self, name: str) -> str | None:
+        if _short_model(name) in self.forbid_models:
+            return None
         return next((m for m in self.models if m.rsplit("/", 1)[-1] == name), None)
 
     def sibling(self, name: str) -> Gateway:
         """Model khác cùng nhà cung cấp, dùng chung kết nối và bộ điều nhịp."""
+        if _short_model(name) in self.forbid_models:
+            # Chặn tuyệt đối model bị cấm: điều hướng về model hiện tại hợp lệ (hoặc ném lỗi nếu cả hai bị cấm)
+            if _short_model(self.model) in self.forbid_models:
+                raise RuntimeError(f"Model bị cấm bởi T2_FORBID_MODELS: {name}")
+            name = _short_model(self.model)
         other = copy.copy(self)
         other.model = self._find(name) or "/".join([*self.model.split("/")[:-1], name])
         return other
@@ -467,6 +486,8 @@ class Gateway:
                 eff_think = None if _short_model(active_model) != "v-pro" else active_think
             else:
                 eff_thinking, eff_think = current_thinking, active_think
+            if _short_model(active_model) in self.forbid_models:
+                raise RuntimeError(f"Chặn gọi model bị cấm bởi T2_FORBID_MODELS: {active_model}")
             params = thinking_params(active_model, eff_thinking, eff_think, temperature=temperature)
             if tools is not None:
                 params.update(tools=tools, tool_choice=tool_choice)

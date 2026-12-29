@@ -249,6 +249,34 @@ class PacerSchedulerTest(Base):
         self.assertEqual(self.requests[-1][1]["model"], pro_name)
         self.assertEqual(r3.waited, 0.0)
 
+    async def test_forbid_models_env_hard_blocks_vpro(self):
+        """T2_FORBID_MODELS=v-pro loại v-pro khỏi models/_find, điều hướng sibling('v-pro') sang model hợp lệ và chặn trực tiếp nếu bị ép."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        swift_name = "vnptai-hackathon-2026/v-swift"
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "T2_FORBID_MODELS": "v-pro",
+                "VNPTAI_MODELS": f"vnptai-hackathon-2026/v-flash,{swift_name},{pro_name}",
+            },
+        ):
+            g = self.gateway([ok("swift_only")], model=swift_name)
+            self.assertTrue(all(not m.endswith("v-pro") for m in g.models))
+            self.assertIsNone(g._find("v-pro"))
+            self.assertEqual(g.sibling("v-pro").model, swift_name)
+            r = await g.chat(
+                [{"role": "user", "content": "x"}],
+                None,
+                deadline=self.clock.monotonic() + 60,
+                fallback_models=(pro_name,),
+                infra_fallbacks=(pro_name,),
+            )
+            self.assertEqual(r.content, "swift_only")
+            self.assertEqual(self.requests[-1][1]["model"], swift_name)
+            with self.assertRaises(RuntimeError):
+                gw.Gateway("https://gateway.invalid/v1", "k", pro_name, main_model="v-pro", http_client=self.client([ok("x")]),
+                           forbid_models=("v-pro", "v-swift", "v-flash"))
+
     async def test_daily_429_regex_marks_exhausted_without_global_block(self):
         """429 mang thông điệp hết quota ngày đánh dấu exhausted ngay với cooldown 180s mà không khóa model khác."""
         pro_name = "vnptai-hackathon-2026/v-pro"
