@@ -7,15 +7,15 @@ import re
 _VERB = r"""["']?(?:POST|PUT|PATCH|DELETE)\b"""
 _ARGS = r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|\\\n|[^|;&\n"'])*"""  # tham số của chính một lệnh, không lấn sang lệnh sau dấu | ; & hay dòng mới
 _CURL_SENDS = rf"""[\s"'](?:-[a-zA-Z]*[dFT]|--data|--form|--json|--upload-file|-[a-zA-Z]*X[\s"',]*{_VERB}|--request[=\s"',]+{_VERB})"""
-_VALUE = r"""(?<=[\s=(,\[])(["'])(?!-|(?:POST|PUT|PATCH|DELETE)\1)(?:\\.|(?!\1|\bcurl\b).)*\1"""  # chuỗi có nháy không phải cờ hay tên phương thức: cookie, địa chỉ, lệnh con
+_VALUE = r"""(?<=[\s=(,\[])(["'])(?!-|(?:POST|PUT|PATCH|DELETE)\1)(?:\\.|(?!\1|\\|\bcurl\b).)*\1"""  # chuỗi có nháy không phải cờ hay tên phương thức: cookie, địa chỉ, lệnh con
 _HTTP_CALL_STRONG = (rf"""\b(?:requests|httpx|session|sess|client|http)\.(?:post|put|patch|delete)\s*\(|\.request\s*\(\s*(?:method\s*=\s*)?{_VERB}"""
                      rf"""|\burlopen\s*\([^)]*\bdata\s*=|\bRequest\s*\([^)]*\b(?:data\s*=|method\s*=\s*{_VERB})|\bweb\.gui\s*\(|\bweb\.py\s+gui\b""")
 _HTTP_S_CALL = r"""\bs\.(?:post|put|patch|delete)\s*\("""
 _HAS_HTTP_IMPORT = re.compile(r"""\b(?:import|from)\s+(?:requests|httpx|urllib|aiohttp|http\.client)\b|\b(?:Session|AsyncClient|Client)\s*\(""")
 _HTTP_CALL = rf"""{_HTTP_CALL_STRONG}|{_HTTP_S_CALL}"""
 _INERT_PY_STR = re.compile(
-    r"""(?<![\w.])(?:in|==|!=|startswith|endswith|count|find|replace|search|match|findall)\s*\(?\s*[rRbBuUfF]{0,2}(["'])(?:\\.|(?!\1).)*\1"""
-    r"""|[rRbBuUfF]{0,2}(["'])(?:\\.|(?!\2).)*\2\s+(?:not\s+)?(?:in|==|!=)\b"""
+    r"""(?<![\w.])(?:in|==|!=|startswith|endswith|count|find|replace|search|match|findall)\s*\(?\s*[rRbBuUfF]{0,2}(["'])(?:\\.|(?!\1|\\).)*\1"""
+    r"""|[rRbBuUfF]{0,2}(["'])(?:\\.|(?!\2|\\).)*\2\s+(?:not\s+)?(?:in|==|!=)\b"""
 )
 _READONLY_OUTPUT_SH = re.compile(r"""\b(?:ls|cat|head|tail|stat|file|find|wc|du|test)\b[^|;&\n]*""")
 _READONLY_OUTPUT_PY = re.compile(

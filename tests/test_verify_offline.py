@@ -37,6 +37,8 @@ class VerifyBeforeCommitTest(Base):
         self.enterContext(patch.object(desk, "time", self.clock))
         self.enterContext(patch.object(verify, "time", self.clock))
 
+        self.real_read_replies = decide._read_replies
+
         async def keep(*args):
             pass
 
@@ -545,6 +547,169 @@ class VerifyBeforeCommitTest(Base):
         self.assertIsNotNone(info)
         self.assertTrue(wrote_paths, "Large inspect payload should be written via box.write()")
         self.assertEqual(info["hard_issues"], [])
+
+    async def test_layer1_instr_vn_codes_not_polluted_by_data(self):
+        from t2_harness import box as box_mod
+        from tests.test_desk_offline import FakeEnv
+
+        stage = Path(decide.STAGE) / "vn_code_polluted"
+        fp = stage / "app/output/answer.json"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(json.dumps({"hop_le": ["GPKD", "HĐTT", "CCNL"]}, ensure_ascii=False), encoding="utf-8")
+        data = (
+            "===== /app/files/thu_moi.pdf | trang 1/1 | ảnh\n"
+            "HDTT | Hợp đồng tương tự\n"
+            "Thư M-404: Tiêu chuẩn BCTC, HĐTT và lịch mở thầu\n"
+        )
+        info = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code="print(1)", instruction="Ghi /app/output/answer.json theo danh mục", data=data,
+        )
+        self.assertIsNotNone(info)
+        self.assertTrue(any("HĐTT" in s and "HDTT" in s for s in info["soft_issues"]), info)
+
+        # Nếu chính instruction dùng mã có Đ thì vẫn được phép
+        fp.write_text(json.dumps({"ma": ["GPKD", "ĐH-01"]}, ensure_ascii=False), encoding="utf-8")
+        info_ok = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code="print(1)", instruction="Ghi mã ĐH-01 vào /app/output/answer.json", data="DH-01",
+        )
+        self.assertIsNotNone(info_ok)
+        self.assertEqual(info_ok["soft_issues"], [])
+
+    async def test_layer1_sibling_code_consistency_catches_mixed_vn_d(self):
+        from t2_harness import box as box_mod
+        from tests.test_desk_offline import FakeEnv
+
+        stage = Path(decide.STAGE) / "sibling_vn_d"
+        fp = stage / "app/output/answer.json"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+
+        # Ngay cả khi data KHÔNG có HDTT (OCR sai hết thành HĐTT), vẫn bắt mã có Đ lẫn giữa các mã ASCII anh em
+        fp.write_text(json.dumps({"hop_le": ["GPKD", "HĐTT", "CCNL", "CKBH"]}, ensure_ascii=False), encoding="utf-8")
+        info = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code="print(1)", instruction="Ghi /app/output/answer.json", data="GPKD HĐTT CCNL CKBH",
+        )
+        self.assertIsNotNone(info)
+        self.assertTrue(any("HĐTT" in s and "doc_anh" in s for s in info["soft_issues"]), info)
+
+        # Dict key có mã Đ lẫn mã ASCII anh em cũng bị bắt
+        fp.write_text(json.dumps({"ket_qua": {"GPKD": 1, "HĐLĐ": 2, "CCNL": 3}}, ensure_ascii=False), encoding="utf-8")
+        info_dict = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code="print(1)", instruction="Ghi /app/output/answer.json", data="",
+        )
+        self.assertIsNotNone(info_dict)
+        self.assertTrue(any("HĐLĐ" in s for s in info_dict["soft_issues"]), info_dict)
+
+        # Thuần ASCII hoặc chuỗi tiếng Việt thường -> 0 cảnh báo
+        fp.write_text(json.dumps({"hop_le": ["GPKD", "HDTT", "CCNL"], "trang_thai": ["Đã duyệt", "Từ chối"]}, ensure_ascii=False), encoding="utf-8")
+        info_clean = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code="print(1)", instruction="Ghi /app/output/answer.json", data="",
+        )
+        self.assertIsNotNone(info_clean)
+        self.assertEqual(info_clean["soft_issues"], [])
+
+    async def test_layer1_hardcoded_cancelled_row_guard(self):
+        from t2_harness import box as box_mod
+        from tests.test_desk_offline import FakeEnv
+
+        stage = Path(decide.STAGE) / "cancelled_row_guard"
+        fp = stage / "app/output/answer.json"
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text('{"ok": true}', encoding="utf-8")
+        doc_data = (
+            "===== /app/files/don_mua/PO-2100.pdf | trang 1/1 | ảnh\n"
+            "ĐƠN ĐẶT MUA HÀNG SỐ PO-2100\n"
+            "Công ty A | 0102345601 | ✓\n"
+            "Công ty A | 0102345688 | ✗\n"
+            "VT-06 | Tủ rack | tủ | 10 | 7.750.000 | 77.500.000 | ✗\n"
+            "VT-06 | Tủ rack | tủ | 10 | 7.600.000 | 76.000.000 | ✓\n"
+            "Lưu ý: Chỉ áp dụng dòng ✓; bỏ qua dòng ✗.\n"
+        )
+        # Case 1: gõ tay sai số dòng ✗ (7750000) và không đọc tai_lieu_*.txt -> bắt!
+        bad_code = 'po_data = {\n    "PO-2100": {"mst": "0102345601", "dg": 7750000, "tt": 77500000},\n}\n'
+        info_bad = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code=bad_code, instruction="Đối chiếu", data=doc_data,
+        )
+        self.assertIsNotNone(info_bad)
+        self.assertTrue(any("PO-2100" in s and "7750000" in s for s in info_bad["soft_issues"]), info_bad)
+
+        # Case 2: gõ tay đúng số dòng ✓ (7600000) -> 0 cảnh báo
+        good_code = 'po_data = {\n    "PO-2100": {"mst": "0102345601", "dg": 7600000, "tt": 76000000},\n}\n'
+        info_good = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code=good_code, instruction="Đối chiếu", data=doc_data,
+        )
+        self.assertEqual(info_good["soft_issues"], [])
+
+        # Case 3: gõ tay cả PO (7600000) lẫn XML (7750000) cho PO-2100 -> 0 báo oan vì giá trị ✓ có mặt
+        both_code = (
+            'po_data = {"PO-2100": {"dg": 7600000}}\n'
+            'xml_data = {"PO-2100": {"dg": 7750000}}\n'
+        )
+        info_both = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code=both_code, instruction="Đối chiếu", data=doc_data,
+        )
+        self.assertEqual(info_both["soft_issues"], [])
+
+        # Case 4: code tự mở và parse /tmp/.t2/tai_lieu_45.txt -> bỏ qua guard (0 báo oan)
+        parser_code = 'txt = open("/tmp/.t2/tai_lieu_45.txt").read()\n# "PO-2100" 7750000\n'
+        info_parser = await verify._inspect_staged(
+            box_mod.Box(FakeEnv(self.root)), stage=str(stage), plan=decide.PLAN, ops=decide.OPS,
+            code=parser_code, instruction="Đối chiếu", data=doc_data,
+        )
+        self.assertEqual(info_parser["soft_issues"], [])
+
+    async def test_decide_unread_gaps_warns_once_and_confirms_on_second_chot(self):
+        from t2_harness import box as box_mod
+        from tests.test_desk_offline import FakeEnv
+        from t2_harness.trace import Trace
+
+        good = "from pathlib import Path\np = Path('ra/app/output/answer.json')\np.parent.mkdir(parents=True, exist_ok=True)\np.write_text('{\"ok\": true}')\n"
+        gaps = {"/app/files/doc_01.pdf": "trang quét hoặc ảnh chưa đọc: trang 2-5"}
+        gw = self.gateway([self._run_code(good), CHOT, CHOT])
+        trace = Trace(self.root / "ug.json", agent={}, secret="")
+        verdict = await decide.decide(
+            box_mod.Box(FakeEnv(self.root)), None, gw, trace,
+            "Ghi /app/output/answer.json", "dữ liệu", self.clock.monotonic() + 200, "low",
+            verify_llm="off", unread_gaps=lambda: dict(gaps),
+        )
+        self.assertTrue(verdict.ok, verdict.text)
+        tool_msgs = [
+            r["content"]
+            for s in trace.steps
+            for r in (s.get("observation") or {}).get("results", [])
+        ]
+        self.assertTrue(any("chưa đọc hết" in m and "doc_01.pdf" in m for m in tool_msgs), tool_msgs)
+        self.assertEqual(json.loads(self.out.read_text()), {"ok": True})
+
+    async def test_read_replies_routes_to_vswift_and_falls_back_to_vpro(self):
+        from types import SimpleNamespace
+
+        rows = [{"ma": "V1", "trang_thai": "DA_GUI", "moi": "Đã nhận", "ngo": "kiểm tra"}]
+        logged = SimpleNamespace(add_reply=lambda reply, thinking: {"extra": {}})
+        gw_swift = self.gateway([ok('{"cac_nhom": [{"nhom": 1, "cau_ung_dung": "Đã nhận", "ket_luan": "DA_NHAN"}]}')])
+        await self.real_read_replies(gw_swift, logged, rows, self.clock.monotonic() + 300)
+        self.assertEqual(self.requests[-1][1]["model"].split("/")[-1], "v-swift")
+        self.assertEqual(rows[0]["ngo"], "")
+
+        # Khi không có v-swift trong VNPTAI_MODELS -> fallback sang v-pro
+        rows2 = [{"ma": "V2", "trang_thai": "DA_GUI", "moi": "Đã nhận", "ngo": "kiểm tra"}]
+        with patch.dict("os.environ", {"VNPTAI_MODELS": "vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-pro"}):
+            gw_pro = self.gateway([ok('{"cac_nhom": [{"nhom": 1, "cau_ung_dung": "Đã nhận", "ket_luan": "DA_NHAN"}]}')])
+            await self.real_read_replies(gw_pro, logged, rows2, self.clock.monotonic() + 300)
+        self.assertEqual(self.requests[-1][1]["model"].split("/")[-1], "v-pro")
+
+    def test_decide_system_prompt_contains_general_safeguards(self):
+        self.assertIn("tai_lieu_*.txt", decide.SYSTEM)
+        self.assertIn("không gõ tay lại bảng số liệu thành dict hằng số", decide.SYSTEM)
+        self.assertIn("báo lỗi/kiểm định toàn cục", decide.SYSTEM)
+        self.assertIn("điều khoản loại trừ phạm vi", decide.SYSTEM)
 
 
 if __name__ == "__main__":

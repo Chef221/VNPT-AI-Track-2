@@ -1321,6 +1321,30 @@ class LookTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(wrong == "", right, (answer, wrong))
             self.assertEqual("PC-09" in wrong, "PC-09" in answer)  # báo đúng thứ đang mở để model tìm lại dòng cần mở
 
+    async def test_kiem_anh_deterministic_contradiction_guard(self):
+        """Chặn DUNG giả khi THẤY nêu mã/giá trị khác hoặc trống so với mã in hoa trong claim; giữ nguyên trường hợp hợp lệ."""
+        self.assertIn("BẮT BUỘC ghi SAI", desk.CHECK)
+        cases = [
+            ("Từ chối don_id=4 Võ Trung Duệ, lý do TRUNG_CA_TRUC",
+             "THẤY: đơn 4 Võ Trung Duệ, lý do: THU_VIEC_CHUA_DUYET\nDUNG", False),
+            ("Từ chối don_id=4 Võ Trung Duệ, lý do TRUNG_CA_TRUC",
+             "THẤY: đơn 4 Võ Trung Duệ, lý do: Thử việc chưa duyệt\nDUNG", False),
+            ("Từ chối don_id=4, lý do TRUNG_CA_TRUC",
+             "THẤY: đơn 4, lý do: (trống)\nDUNG", False),
+            ("Từ chối don_id=4, lý do TRUNG_CA_TRUC",
+             "THẤY: đơn 4, lý do: Trùng ca trực\nDUNG", True),
+            ("Duyệt phiếu PC-07",
+             "THẤY: phiếu PC-09, Chưa duyệt\nDUNG", False),
+            ("Duyệt đơn DH-41912",
+             "THẤY: hộp thoại Xác nhận duyệt đơn hàng?\nDUNG", True),
+        ]
+        for claim, answer, expect_ok in cases:
+            async def chat(*args, _ans=answer, **kwargs):
+                return SimpleNamespace(content=_ans)
+            trace = SimpleNamespace(add_reply=lambda *a: {"extra": {}})
+            wrong = await desk.Desk.look(SimpleNamespace(reader=SimpleNamespace(chat=chat), trace=trace), b"png", claim, 40)
+            self.assertEqual(wrong == "", expect_ok, (claim, answer, wrong))
+
 
 class Phase2CoreVerifyRegressionTest(Base):
     def setUp(self):
@@ -1624,3 +1648,91 @@ class Phase2CoreVerifyRegressionTest(Base):
         self.web.sent = [dict(ma="J1", khoa="k2", luc=1_700_000_000.0, trang_thai="DA_GUI", ngo="", url="/x")]
         await desk.Desk._settle(me, decide.Verdict("x", ok=True))
         self.assertFalse(me.owed)
+
+    async def test_desk_read_unread_pages_not_recheck_and_doc_anh_callback(self):
+        """Đọc các trang chưa đọc (kể cả qua doc_anh trong _ask) KHÔNG bị ép recheck=True/max_images=8/seen=None."""
+        files = [f"/app/files/phieu_{i:02}.pdf" for i in range(1, 27)]
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: SimpleNamespace(model=m)), None, "Đề", self.clock.monotonic() + 300)
+        d.done_pages[files[0]] = {1}
+        d.done_pages[files[1]] = {1}
+        d.copies[(files[0], 1)] = "P1"
+        d.copies[(files[1], 1)] = "P1"
+        for f in files:
+            d.gaps[f] = "trang chưa đọc"
+        d.known["/app/files/known.pdf"] = "/tmp/k.txt"
+
+        seen = []
+
+        async def fake_read(b, g, paths, pages, *_, **opts):
+            seen.append((list(paths), pages, opts["force"], opts["max_images"], opts["seen"] is d.copies))
+            return docs.Reading("OK", True, "/tmp/ok.txt")
+
+        with patch.object(docs, "read", fake_read):
+            await d._read({"paths": files, "pages": "1-5"})
+            await d._read({"paths": files, "pages": "2-5"})
+            await d._read({"paths": [files[0]], "pages": "1"})
+
+            captured_read_cb = []
+
+            async def spy_decide(b, w, gw_s, tr, inst, data, dl, lvl, last, until, read_cb, blocks, **kwargs):
+                captured_read_cb.append((read_cb, kwargs.get("unread_gaps")))
+                await read_cb(files[12:18], "2-5", dl)
+                await read_cb([files[0]], "1", dl)
+                await read_cb(["/app/files/known.pdf"], "", dl)
+                return decide.Verdict("xong", ok=True, clear=True)
+
+            with patch.object(desk, "decide", spy_decide):
+                await d._ask("v-pro", "low", "data")
+
+        # 1. doc_tai_lieu 26 files 1-5 -> has unread -> normal read (force=False, max_images=None, seen=d.copies)
+        self.assertEqual(seen[0], (files, "1-5", False, None, True))
+        # 2. doc_tai_lieu 26 files 2-5 -> all unread -> normal read
+        self.assertEqual(seen[1], (files, "2-5", False, None, True))
+        # 3. doc_tai_lieu files[0] page 1 -> already in done_pages -> true recheck
+        self.assertEqual(seen[2], ([files[0]], "1", True, 8, False))
+        # 4. doc_anh callback on unread files[12:18] pages 2-5 -> normal read (NOT max_images=8!)
+        self.assertEqual(seen[3], (files[12:18], "2-5", False, None, True))
+        # 5. doc_anh callback on already-read files[0] page 1 -> true recheck
+        self.assertEqual(seen[4], ([files[0]], "1", True, 8, False))
+        # 6. doc_anh callback on known.pdf pages="" -> true recheck
+        self.assertEqual(seen[5], (["/app/files/known.pdf"], "", True, 8, False))
+        # 7. _ask passes live unread_gaps callable when decide supports it
+        gaps_cb = captured_read_cb[0][1]
+        self.assertTrue(callable(gaps_cb))
+        self.assertEqual(len(gaps_cb()), 26)
+        d.gaps.pop(files[0])
+        self.assertEqual(len(gaps_cb()), 25)
+
+    async def test_desk_read_recheck_updates_copies_with_fresh_text(self):
+        """Recheck có bản chép mới trong Reading.copies thì cập nhật self.copies thay vì xóa trắng."""
+        d = desk.Desk(box.Box(FakeEnv(self.root)), None, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 300)
+        d.gaps["/gap.pdf"] = "trang 2 chưa đọc"
+        d.done_pages["/gap.pdf"] = {1}
+        d.copies[("/gap.pdf", 1)] = "OLD_WRONG_OCR"
+
+        async def fake_read(b, g, paths, pages, *_, **opts):
+            return docs.Reading(
+                "NEW_RIGHT_OCR", True, "/tmp/fixed.txt",
+                done={"/gap.pdf": [1]}, total={"/gap.pdf": 2},
+                copies={("/gap.pdf", 1): "NEW_RIGHT_OCR"},
+            )
+
+        with patch.object(docs, "read", fake_read):
+            await d._read({"paths": ["/gap.pdf"], "pages": "1"})
+        self.assertEqual(d.copies[("/gap.pdf", 1)], "NEW_RIGHT_OCR")
+
+    async def test_desk_open_registers_probe_saved_json_and_web_prompt_forbids_url_guessing(self):
+        """Desk.open() đăng ký tệp JSON do web.probe() lưu vào self.fetched và WEB_PROMPT cấm đoán URL tuần tự."""
+        self.assertIn("KHÔNG tự đoán địa chỉ chi tiết tuần tự", desk.WEB_PROMPT)
+        saved_json = "/tmp/t2/web/do_1.json"
+
+        async def probe_with_saved():
+            return View("Trang đầu", True, saved=saved_json)
+
+        self.web.probe = probe_with_saved
+        app = self.root / "de_probe"
+        app.mkdir()
+        d = desk.Desk(box.Box(FakeEnv(self.root)), self.web, SimpleNamespace(sibling=lambda m: m), None, "Đề", self.clock.monotonic() + 300)
+        with patch.object(desk, "APP", str(app)):
+            await d.open()
+        self.assertIn(saved_json, d.fetched)

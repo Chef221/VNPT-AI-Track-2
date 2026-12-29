@@ -1,6 +1,7 @@
 """Đọc lớp chữ trong container, chỉ gửi ảnh khi cần."""
 import asyncio
 import base64
+import inspect
 import json
 import re
 import shlex
@@ -441,9 +442,13 @@ def picture(page, f, stem):
             if min(a, b) >= 32 and a * b < w * h:
                 source, f, w, h = str(crop), crop, a, b
     forced = bool(page.get("nhin"))
-    target_max = 2000 if forced else 1450
-    grow = min(2, target_max / max(1, w, h)) if (forced or max(w, h) < 1100) else 1.0
-    if grow > 1.2:  # chỉ phóng to trang quét chữ nhỏ (<1100px) lên ~1450px bằng PNG không nén mất dữ liệu
+    if forced:
+        grow = min(2, 2000 / max(1, w, h))
+    elif max(w, h) < 600:
+        grow = min(1.8, 1000 / max(1, w, h))
+    else:
+        grow = 1.0
+    if grow > 1.2:  # chỉ phóng to ảnh thực sự nhỏ (<600px -> <=1000px; force=True lên <=2000px) bằng PNG không nén mất dữ liệu
         f = stem.with_suffix(".to.png")
         w, h = round(w * grow), max(1, round(h * grow))
         run("convert", source, "-filter", "Lanczos", "-resize", f"{w}x{h}!", "-strip", f)
@@ -520,7 +525,8 @@ _PROMPT = """Chép lại nguyên văn từng trang, đủ mọi dòng, đúng t�
 - Dấu hiệu khác làm thay đổi hiệu lực của trang hay của dòng: [GHI NHẬN: mô tả ngắn].
 - Chỗ không đọc chắc: [KHÔNG RÕ: phần đoán được].
 - Mã số, ký hiệu, tiền tố: giữ đúng tuyệt đối chữ không dấu (D, O, A, E, U) hay có dấu (Đ, Ô, Ơ, Ă, Â) và chữ số (0/1) như in trên ảnh; không tự thêm hay bỏ dấu tiếng Việt vào mã.
-- Số tiền: chép cả số bằng chữ lẫn bằng số, nguyên văn. Hai bên khác nhau thì ghi cả hai và đánh dấu, ví dụ [LỆCH: chữ … ≠ số …]. Chữ số viết tay không chắc thì ghi các khả năng, ví dụ 1?0000 (110000 hoặc 190000). Không đoán ngầm.
+- Số tiền: đọc phần bằng số và phần bằng chữ HOÀN TOÀN ĐỘC LẬP nhau, tuyệt đối không tự chỉnh chữ theo số hay chỉnh số theo chữ. Chép nguyên văn cả hai bên; hai bên khác nhau thì ghi cả hai và đánh dấu, ví dụ [LỆCH: chữ … ≠ số …]. Chữ số viết tay không chắc thì ghi các khả năng, ví dụ 1?0000 (110000 hoặc 190000). Không đoán ngầm.
+- Chữ viết tay tiếng Việt (nhất là họ tên, lý do, ghi chú): soi kỹ từng nét phụ âm cuối (-c/-t/-n/-ng/-ch), dấu chấm dưới (ạ/ọ/ụ/ị/ẹ) và dấu thanh (~ / ? / ' / `); giữ đúng từ tiếng Việt có nghĩa khi nét dấu mờ, chỗ thật sự phân vân thì ghi [KHÔNG RÕ: A hoặc B].
 - Riêng ảnh chụp không phải trang giấy (hàng hóa, hiện trường, đồng hồ đo, biển báo, sơ đồ, biểu đồ): mô tả đủ thứ thấy được, từng vật kèm số lượng, tình trạng, vị trí, và mọi chữ, số trên đó.
 Mỗi trang trả về đúng một phần tử, 'so' là số ghi ngay trước ảnh."""
 
@@ -532,19 +538,21 @@ _FORMAT = {"type": "json_schema", "json_schema": {"name": "ban_chep", "strict": 
 _CUT = "\n[THIẾU: bản chép bị cắt cụt]"
 _VN_D_CODE = re.compile(r"\b(?=[A-ZĐ0-9_-]*[A-Z0-9])[A-ZĐ0-9_-]*Đ[A-ZĐ0-9_-]*\b")
 _D_CHECK_PROMPT = (
-    "Soi kỹ ảnh gốc các mã có chữ Đ được liệt kê dưới đây. "
-    "Chữ Đ có gạch ngang rõ trên thân chữ D; chữ D không có gạch ngang. "
-    "CHỈ liệt kê vào `sua` những mã trên ảnh thực sự in chữ D không dấu (sai thành Đ); mã thật sự in Đ thì bỏ qua."
+    "Soi kỹ ảnh gốc từng mã có chữ Đ được liệt kê dưới đây. "
+    "Chữ Đ có gạch ngang rõ cắt qua thân bên trái chữ D; chữ D thường không có gạch ngang. "
+    "Với MỖI mã trong danh sách, trả đúng một mục trong `kiem`: `ma` là mã được hỏi, "
+    "`tren_anh` là đúng mã in thật trên ảnh (ví dụ: ảnh in HDTT thì {\"ma\": \"HĐTT\", \"tren_anh\": \"HDTT\"}; "
+    "ảnh thật sự in NĐ-CP thì {\"ma\": \"NĐ-CP\", \"tren_anh\": \"NĐ-CP\"})."
 )
 _D_CHECK_FORMAT = {"type": "json_schema", "json_schema": {"name": "kiem_d", "strict": True, "schema": {
     "type": "object", "additionalProperties": False, "required": ["trang"],
     "properties": {"trang": {"type": "array", "items": {
-        "type": "object", "additionalProperties": False, "required": ["so", "sua"],
+        "type": "object", "additionalProperties": False, "required": ["so", "kiem"],
         "properties": {
             "so": {"type": "integer"},
-            "sua": {"type": "array", "items": {
-                "type": "object", "additionalProperties": False, "required": ["cu", "moi"],
-                "properties": {"cu": {"type": "string"}, "moi": {"type": "string"}},
+            "kiem": {"type": "array", "items": {
+                "type": "object", "additionalProperties": False, "required": ["ma", "tren_anh"],
+                "properties": {"ma": {"type": "string"}, "tren_anh": {"type": "string"}},
             }},
         }}}}}}}
 
@@ -597,7 +605,7 @@ def _split_crops(data: bytes) -> list[tuple[str, bytes]]:
         for label, y0, y1 in (("nửa trên", 0, int(h * 0.58)), ("nửa dưới", int(h * 0.42), h)):
             crop = img.crop((0, y0, w, y1))
             cw, ch = crop.size
-            scale = min(1.5, 1400.0 / max(1, cw, ch))
+            scale = min(1.5, 2000.0 / max(1, cw, ch))
             if scale > 1.05:
                 crop = crop.resize((max(1, round(cw * scale)), max(1, round(ch * scale))), resamp)
             buf = io.BytesIO()
@@ -606,6 +614,45 @@ def _split_crops(data: bytes) -> list[tuple[str, bytes]]:
         return out
     except Exception:
         return []
+
+
+def _supports_kwarg(fn, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _code_context(text: str, code: str, max_len: int = 100) -> str:
+    for line in text.splitlines():
+        if code in line:
+            clean = " ".join(line.split())
+            if len(clean) <= max_len:
+                return clean
+            idx = clean.find(code)
+            start = max(0, idx - (max_len - len(code)) // 2)
+            return clean[start:start + max_len]
+    return code
+
+
+def _is_strict_d_fix(cu: str, moi: str) -> bool:
+    return len(cu) == len(moi) and cu != moi and all(a == b or (a == "Đ" and b == "D") for a, b in zip(cu, moi))
+
+
+def _extract_d_fix(cu: str, raw_seen: str) -> str | None:
+    """Rút mã đích từ `tren_anh`, chấp nhận chuỗi gọn hoặc bọc nhẹ trong cụm từ khi chỉ đổi Đ -> D."""
+    seen = raw_seen.strip()
+    if _is_strict_d_fix(cu, seen):
+        return seen
+    asc = cu.replace("Đ", "D")
+    has_cu = bool(re.search(rf"(?<![A-ZĐ0-9_-]){re.escape(cu)}(?![A-ZĐ0-9_-])", seen))
+    if has_cu:
+        return None
+    if asc != cu and re.search(rf"(?<![A-ZĐ0-9_-]){re.escape(asc)}(?![A-ZĐ0-9_-])", seen):
+        return asc
+    matches = [tok for tok in re.findall(r"[A-ZĐ0-9_-]+", seen) if _is_strict_d_fix(cu, tok)]
+    return matches[0] if len(set(matches)) == 1 else None
 
 
 async def _verify_d_codes(gateway, pages, result: dict[int, str | None], deadline: float, on_reply=None) -> None:
@@ -618,7 +665,7 @@ async def _verify_d_codes(gateway, pages, result: dict[int, str | None], deadlin
     sibling = getattr(gateway, "sibling", None)
     if not callable(sibling):
         return
-    flagged: list[tuple[int, str, bytes, list[str]]] = []
+    flagged: list[tuple[int, str, bytes, list[str], str]] = []
     for n, data in pages:
         text = result.get(n)
         if not text:
@@ -630,7 +677,7 @@ async def _verify_d_codes(gateway, pages, result: dict[int, str | None], deadlin
             kind, _, _ = _image(data)
         except (ValueError, struct.error):
             continue
-        flagged.append((n, kind, data, codes[:20]))
+        flagged.append((n, kind, data, codes[:20], text))
     if not flagged:
         return
     try:
@@ -639,18 +686,19 @@ async def _verify_d_codes(gateway, pages, result: dict[int, str | None], deadlin
         return
     if flash is None:
         return
-    extra_kw = {"temperature": 0.2} if callable(getattr(flash, "_find", None)) else {}
+    extra_kw = {"temperature": 0.2} if _supports_kwarg(flash.chat, "temperature") else {}
     for start in range(0, len(flagged), 8):
         if deadline - time.monotonic() < 8:
             break
         chunk = flagged[start:start + 8]
         content = []
         wanted_codes: dict[int, set[str]] = {}
-        for n, kind, data, codes in chunk:
+        for n, kind, data, codes, page_text in chunk:
             wanted_codes[n] = set(codes)
             url = f"data:image/{kind};base64," + base64.b64encode(data).decode()
+            items_desc = "\n".join(f"- {c} (ngữ cảnh: {_code_context(page_text, c, 100)})" for c in codes)
             content.extend([
-                {"type": "text", "text": f"Trang {n}: kiểm tra các mã {', '.join(codes)}"},
+                {"type": "text", "text": f"Trang {n}: kiểm tra từng mã sau trên ảnh:\n{items_desc}"},
                 {"type": "image_url", "image_url": {"url": url}},
             ])
         try:
@@ -675,14 +723,16 @@ async def _verify_d_codes(gateway, pages, result: dict[int, str | None], deadlin
             allowed = wanted_codes.get(n)
             if not text or not allowed:
                 continue
-            for fix in row.get("sua") if isinstance(row.get("sua"), list) else []:
+            checks = row.get("kiem") if isinstance(row.get("kiem"), list) else row.get("sua") if isinstance(row.get("sua"), list) else []
+            for fix in checks:
                 if not isinstance(fix, dict):
                     continue
-                cu, moi = fix.get("cu"), fix.get("moi")
-                if not (isinstance(cu, str) and isinstance(moi, str) and cu in allowed and len(cu) == len(moi) and cu != moi):
+                cu = fix.get("ma") if "ma" in fix else fix.get("cu")
+                raw_seen = fix.get("tren_anh") if "tren_anh" in fix else fix.get("moi")
+                if not (isinstance(cu, str) and isinstance(raw_seen, str) and cu in allowed):
                     continue
-                # Chỉ cho phép đổi đúng ký tự Đ -> D, cấm mọi biến đổi khác.
-                if all(a == b or (a == "Đ" and b == "D") for a, b in zip(cu, moi)):
+                moi = _extract_d_fix(cu, raw_seen)
+                if moi:
                     text = re.sub(rf"(?<![A-ZĐ0-9_-]){re.escape(cu)}(?![A-ZĐ0-9_-])", moi, text)
             result[n] = text
 
@@ -694,10 +744,12 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
     finder = getattr(gateway, "_find", None)
     cur_model = getattr(gateway, "model", None)
     fb = tuple(m for name in ("v-swift",) if callable(finder) and (m := finder(name)) and m != cur_model)
-    chat_extra = (
+    chat_extra: dict[str, object] = (
         {"fallback_models": fb, "emergency_after_429": 2, "infra_fallbacks": fb, "fallback_thinking": "off"}
         if fb else {}
     )
+    if _supports_kwarg(gateway.chat, "temperature"):
+        chat_extra["temperature"] = 0.1
     pacer = getattr(gateway, "pacer", None)
     is_exh = getattr(pacer, "is_exhausted", None)
 
@@ -727,7 +779,7 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
                     for lbl, cdata in _split_crops(data):
                         curl = "data:image/png;base64," + base64.b64encode(cdata).decode()
                         content.extend([
-                            {"type": "text", "text": f"Trang {n} (phóng to {lbl} — kiểm tra kỹ từng chữ số và họ tên viết tay):"},
+                            {"type": "text", "text": f"Trang {n} (ảnh phóng to bổ sung {lbl} của CÙNG trang {n} — chỉ để soi kỹ chữ nhỏ/viết tay, CHỈ trả ĐÚNG MỘT phần tử so={n} gộp cả trang):"},
                             {"type": "image_url", "image_url": {"url": curl}},
                         ])
             messages = [{"role": "system", "content": _PROMPT}, {"role": "user", "content": content}]
@@ -759,8 +811,18 @@ async def transcribe(gateway, pages, deadline, batch_pages=8, batch_tokens=20000
         wanted = {item[0] for item in batch}
         for row in rows if isinstance(rows, list) else []:
             if isinstance(row, dict) and type(row.get("so")) is int and row["so"] in wanted:
-                if isinstance(row.get("noi_dung"), str):
-                    result[row["so"]] = row["noi_dung"]
+                text = row.get("noi_dung")
+                if isinstance(text, str):
+                    prev = result[row["so"]]
+                    if prev is None:
+                        result[row["so"]] = text
+                    elif text.strip():
+                        if not prev.strip():
+                            result[row["so"]] = text
+                        elif text.strip() not in prev and prev.strip() not in text:
+                            result[row["so"]] = prev + "\n" + text
+                        elif len(text.strip()) > len(prev.strip()):
+                            result[row["so"]] = text
         if retries and not (state and state.get("exhausted")):
             await asyncio.gather(*(send([item], retries-1) for item in batch if result[item[0]] is None))
 
@@ -799,6 +861,7 @@ class Reading:
     lost: dict[str, list[int]] = field(default_factory=dict)  # tệp -> trang không chép được
     done: dict[str, list[int]] = field(default_factory=dict)  # tệp -> trang đã chép xong, kể cả trang trống
     total: dict[str, int] = field(default_factory=dict)       # tệp -> tổng số trang của tệp
+    copies: dict[tuple[str, int], str] = field(default_factory=dict)  # (tệp, trang) -> bản chép mới đọc được
     exhausted: bool = False  # mọi model đọc ảnh đều dính hạn mức 429 dai dẳng -> dừng thử lặp lại
 
     @property
@@ -837,15 +900,33 @@ async def find(box, paths, skip="") -> tuple[list[str], list[str]]:
 
 def _look_first(need, limit, task):
     """Số thứ tự các trang nhìn trước khi có quá nhiều trang phải nhìn ảnh. Tệp đề gọi tên đi đầu, rồi tới nhóm tệp cùng kiểu tên, nhóm ít trang trước.
-    Nhóm vượt chỗ còn lại thì chỉ nhìn trang đầu của hai tệp, đủ để biết nhóm đó là gì và có cần đọc tiếp không."""
+    Nhóm vượt chỗ còn lại thì lấy vòng tròn qua từng tệp trong nhóm cho đủ phần hạn mức còn lại thay vì cắt xuống 2 trang."""
     groups = {}
     for p in need:
         name = p["tep"].rsplit("/", 1)[-1]
         groups.setdefault((0, p["tep"]) if name in task else (1, re.sub(r"\d+", "#", p["tep"])), []).append(p)
     first = set()
     for _, group in sorted(groups.items(), key=lambda g: (g[0][0], len(g[1]))):
-        if len(first) + len(group) > limit:
-            group = list({p["tep"]: p for p in reversed(group)}.values())[-2:] if len(first) < limit else []
+        rem = limit - len(first)
+        if rem <= 0:
+            break
+        if len(group) > rem:
+            by_file = {}
+            for p in group:
+                by_file.setdefault(p["tep"], []).append(p)
+            picked, idx = [], 0
+            while len(picked) < rem:
+                added = False
+                for file_pages in by_file.values():
+                    if idx < len(file_pages):
+                        picked.append(file_pages[idx])
+                        added = True
+                        if len(picked) >= rem:
+                            break
+                if not added:
+                    break
+                idx += 1
+            group = picked
         first.update(p["n"] for p in group)
     return first
 
@@ -901,12 +982,14 @@ async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000,
     fresh = [p for p in visual if p["n"] not in copies]
     images = await asyncio.gather(*(fetch(p) for p in fresh))
     state: dict[str, bool] = {}
+    fresh_copies: dict[tuple[str, int], str] = {}
     if fresh:
         batch = [(p["n"], data) for p, data in zip(fresh, images) if data]
         copies |= await transcribe(gateway, batch, deadline, on_reply=on_reply,
                                    zoom_detail=bool(force and len(batch) <= 4), state=state)
-        seen.update({(p["tep"], p["trang"]): text for p in fresh
-                     if (text := copies.get(p["n"])) is not None and not text.endswith(_CUT)})
+        fresh_copies = {(p["tep"], p["trang"]): text for p in fresh
+                        if (text := copies.get(p["n"])) is not None and not text.endswith(_CUT)}
+        seen.update(fresh_copies)
 
     def render(p):
         first = by_id[p["trung_voi"] or p["n"]]
@@ -967,4 +1050,4 @@ async def read(box, gateway, paths, pages, deadline, on_reply=None, inline=6000,
     total = {p["tep"]: p["tong_trang"] for p in by_id.values() if p["tong_trang"]}
     return Reading(summary + "\n" + full, bool(rows) and not missing, saved,
                    missing=list(lost), unread=list(off), attached=got["kem"], off=off, lost=lost, done=fine, total=total,
-                   exhausted=bool(state.get("exhausted")))
+                   copies=fresh_copies, exhausted=bool(state.get("exhausted")))

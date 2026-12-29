@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import json
 import re
 import shlex
 import time
 import traceback
+import unicodedata
 from typing import Any
 
 from . import decide as decide_mod, docs, verify as verify_mod
@@ -64,9 +66,9 @@ REASON_TOOL = make_tool(
 CHECK = """Ảnh là màn hình một phần mềm lúc này. Người đang thao tác cho rằng: {claim}
 
 Trả lời đúng hai dòng.
-Dòng 1: "THẤY: " rồi chép từ ảnh: mã, tên của mục đang mở hoặc đang được chọn; việc đang chờ xác nhận nếu có; giá trị hiện có trong từng ô được nhắc tới, ô trống thì ghi là trống.
-Dòng 2: DUNG hoặc SAI. SAI khi một thứ ở dòng 1 khác với điều người đó cho rằng. Thứ không thấy trong ảnh thì bỏ qua. \
-Viết không dấu, viết tắt, khác chữ hoa, khác dấu phân nhóm số, chữ bị cắt ở mép khung vẫn là DUNG."""
+Dòng 1: "THẤY: " rồi chép nguyên văn từ ảnh: mã, tên của mục đang mở hoặc đang được chọn; việc đang chờ xác nhận nếu có; giá trị hiện có trong từng ô/hộp chọn được nhắc tới (ô trống thì ghi là trống; nếu mã/giá trị người đó nêu không thấy trên ảnh thì ghi rõ là không thấy).
+Dòng 2: DUNG hoặc SAI. BẮT BUỘC ghi SAI nếu bất kỳ mã, trạng thái, lý do hay giá trị ô/hộp chọn nào người đó nêu bị khác với ảnh, đang trống, hoặc không thấy trên ảnh trong khi ảnh hiện giá trị khác. \
+Chỉ bỏ qua chi tiết không có trên màn hình khi không mâu thuẫn với ô đang hiện; viết không dấu, viết tắt, khác chữ hoa, khác dấu phân nhóm số, chữ bị cắt ở mép khung vẫn là DUNG."""
 CONCLUSION = "/tmp/t2/ket_luan.txt"
 ON_SCREEN = """### Cách làm riêng cho đề này
 Phần mềm của đề chỉ dùng được bằng màn hình, đồng nghiệp sẽ bấm theo kết luận của bạn. {web}
@@ -99,6 +101,7 @@ WEB_PROMPT = """
 Chỉ khi web_tai không lấy được mới tự viết script Python, dùng `import web; web.lay(url)`, phiên đăng nhập gắn sẵn, trả dict có \
 thong_tin, chu, bang, form, link.
 - Ứng dụng JavaScript có API JSON thì harness đã liệt kê địa chỉ API: dùng thẳng, không mở trình duyệt.
+- Khi bảng danh sách bị rút gọn dòng, KHÔNG tự đoán địa chỉ chi tiết tuần tự (như /0001../0006) — phải đọc tệp JSON đầy đủ của trang hoặc dùng web_tai để lấy đủ mọi liên kết thật.
 - Đề có thao tác trên web thì mở trang chứa biểu mẫu sẽ dùng để biết địa chỉ và tên trường. Không tự gửi, `quyet` sẽ gửi."""
 
 SCREEN_WEB = """
@@ -146,6 +149,81 @@ def _is_later(g_luc: Any, r_luc: Any) -> bool:
         return True
     # Lệch đồng hồ host/container (<= 2 giây) chỉ áp cho Unix epoch thực tế.
     return gl > 1_000_000_000 and rl > 1_000_000_000 and gl >= rl - 2.0
+
+
+def _supports_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _parse_page_nums(pages: str) -> set[int] | None:
+    text = (pages or "").strip()
+    if not text:
+        return None
+    nums: set[int] = set()
+    for part in text.split(","):
+        a, _, b = part.partition("-")
+        a, b = a.strip(), (b or a).strip()
+        if not (a.isdigit() and b.isdigit()):
+            return None
+        lo, hi = int(a), int(b)
+        if lo < 1 or lo > hi or hi - lo > 2000:
+            return None
+        nums.update(range(lo, hi + 1))
+    return nums or None
+
+
+_CLAIM_CODE_RE = re.compile(r"(?<![A-Z0-9_-])[A-Z][A-Z0-9_-]{3,}(?![A-Z0-9_-])")
+_ABSENT_MARK_RE = re.compile(r"\b(?:không thấy|không có|chưa chọn|để trống|trống|rỗng)\b", re.I)
+_FIELD_VALUE_RE = re.compile(r"(?:lý do|trạng thái|mã lý do|giá trị|hộp chọn|ô\s+\S+)\s*[:=]", re.I)
+
+
+def _fold_vn(text: str) -> str:
+    norm = unicodedata.normalize("NFD", text.replace("Đ", "D").replace("đ", "d"))
+    stripped = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn")
+    return re.sub(r"[^A-Z0-9]+", "_", stripped.upper()).strip("_")
+
+
+def _extract_codes(text: str) -> list[str]:
+    return [
+        tok for tok in dict.fromkeys(_CLAIM_CODE_RE.findall(text))
+        if ("_" in tok or "-" in tok or any(ch.isdigit() for ch in tok))
+    ]
+
+
+def _code_in_seen(code: str, seen_upper: str, seen_folded: str) -> bool:
+    if re.search(rf"(?<![A-Z0-9_-]){re.escape(code)}(?![A-Z0-9_-])", seen_upper):
+        return True
+    folded_code = _fold_vn(code)
+    if folded_code and re.search(rf"(?<![A-Z0-9]){re.escape(folded_code)}(?![A-Z0-9])", seen_folded):
+        return True
+    for m in re.finditer(r"([A-Z0-9_-]{4,})(?:\.\.\.|…)", seen_upper):
+        if code.startswith(m.group(1)):
+            return True
+    return False
+
+
+def _look_contradicts_claim(claim: str, seen_text: str) -> list[str]:
+    """Chặn câu DUNG giả khi dòng THẤY mâu thuẫn hoặc báo thiếu mã/giá trị in hoa mà model đang khẳng định."""
+    if not seen_text.strip() or not claim.strip():
+        return []
+    claim_codes = _extract_codes(claim)
+    if not claim_codes:
+        return []
+    seen_upper = seen_text.upper()
+    seen_folded = _fold_vn(seen_text)
+    missing = [code for code in claim_codes if not _code_in_seen(code, seen_upper, seen_folded)]
+    if not missing:
+        return []
+    seen_codes = [c for c in _extract_codes(seen_upper) if c not in claim_codes]
+    has_absent = bool(_ABSENT_MARK_RE.search(seen_text))
+    has_field_conflict = any("_" in c for c in missing) and bool(_FIELD_VALUE_RE.search(seen_text))
+    if seen_codes or has_absent or has_field_conflict:
+        return missing
+    return []
 
 
 class Desk:
@@ -261,6 +339,8 @@ class Desk:
                 parts.append("Harness chưa đọc được tài liệu trong /app, tự đọc bằng `doc_tai_lieu`: " + best.text[:300])
         if self.web:
             seen = await self.web.probe()
+            if seen.saved:
+                self.fetched[seen.saved] = "Trang đầu ứng dụng web harness đã mở sẵn (bảng danh sách đầy đủ các dòng trang đầu)"
             parts.append("Trang web harness đã mở sẵn:\n" + seen.text + await self._attachments(seen.links, 12))
         return "\n\n".join(parts)
 
@@ -445,10 +525,17 @@ class Desk:
         if known and not (pages or again):
             return Outcome("Đã đọc rồi, không đọc lại. Cần xem thì dùng grep hoặc sed trên: "
                            + ", ".join(dict.fromkeys(self.known[p] for p in paths)) + ". Nghi bản chép sai thì nêu pages để nhìn lại ảnh trang.")
-        recheck = known or (bool(pages) or again) and any(
-            p in self.known or p in self.done_pages or any(k[0] == p for k in self.copies)
-            for p in paths
-        )
+        req_nums = _parse_page_nums(pages)
+
+        def _already_read(p: str) -> bool:
+            if p in self.known:
+                return True
+            if req_nums:
+                done = self.done_pages.get(p, set()) | {pg for fp, pg in self.copies if fp == p}
+                return req_nums <= done
+            return False
+
+        recheck = bool(paths) and (known or bool(pages) or again) and all(_already_read(p) for p in paths)
         links = [p for p in paths if re.match(r"https?://", p) or self.web and p.startswith("/") and "?" in p]
         cannot = ""
         if links and not self.web:
@@ -475,9 +562,14 @@ class Desk:
         elif read.saved:
             self._reconcile(read, subset=bool(pages))
             if recheck and not known:
+                fresh_map = getattr(read, "copies", None) or {}
                 for name, nums in read.done.items():
                     for num in nums:
-                        self.copies.pop((name, num), None)
+                        fresh_text = fresh_map.get((name, num))
+                        if isinstance(fresh_text, str) and fresh_text.strip():
+                            self.copies[(name, num)] = fresh_text
+                        else:
+                            self.copies.pop((name, num), None)
             if not known:
                 self.texts.append(read.saved)
         return Outcome(f"{cannot}\n{read.text}".strip(), ok=read.ok or bool(read.saved), saved=read.saved)
@@ -645,9 +737,14 @@ class Desk:
                                    None, deadline=time.monotonic() + limit, thinking="off", max_tokens=300)
         self.trace.add_reply(reply, "off")["extra"]["phase"] = "kiem_anh"
         *seen, last = reply.content.strip().splitlines() or [""]
+        seen_text = " ".join(seen)
         if re.fullmatch(r"\W*(?:dòng 2\W*)?(?:DUNG|ĐÚNG)\W*", last, re.I):  # "Đúng mã phiếu, nhưng số tiền là..." vẫn là sai
-            return ""
-        return (" ".join(seen) or last)[:400] + ("\nKhông khớp với điều bạn ghi. Mở nhầm mục thì tìm lại đúng dòng cần mở, đừng dùng lại y cũ.")
+            missing = _look_contradicts_claim(claim, seen_text)
+            if not missing:
+                return ""
+            return (f"{seen_text[:320]}\nThiếu hoặc khác mã đã nêu ({', '.join(missing[:4])}). "
+                    "Không khớp với điều bạn ghi. Mở nhầm mục hoặc chọn sai hộp chọn thì sửa lại trước khi xác nhận.")
+        return (seen_text or last)[:400] + ("\nKhông khớp với điều bạn ghi. Mở nhầm mục thì tìm lại đúng dòng cần mở, đừng dùng lại y cũ.")
 
     async def _reason(self) -> Outcome:
         if self._left() < REASON_TIME:
@@ -762,10 +859,14 @@ class Desk:
         else:
             data = data + draft_block
         async def read(paths: list[str], pages: str, until: float) -> str:
-            return (await self._read({"paths": paths, "pages": pages}, until, again=True)).text
+            all_known = bool(paths) and all(p in self.known for p in paths)
+            return (await self._read({"paths": paths, "pages": pages}, until, again=all_known)).text
+        decide_kw: dict[str, Any] = {"first_required": first_required, "verify_llm": self.verify_llm}
+        if _supports_kwarg(decide, "unread_gaps"):
+            decide_kw["unread_gaps"] = lambda: dict(self.gaps)
         verdict = await decide(self.box, self.web, self.gateway.sibling(model), self.trace, self.instruction, data,
                                self.deadline - reserve, level, self.last, self.deadline, read if look else None, self.blocks,
-                               first_required=first_required, verify_llm=self.verify_llm)
+                               **decide_kw)
         if verdict.filtered:
             self.draft = ""
         elif verdict.draft:

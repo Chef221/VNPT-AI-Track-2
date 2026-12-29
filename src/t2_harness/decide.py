@@ -47,6 +47,9 @@ Việc cần mã hay trang do một việc khác sinh ra, như thêm dòng hàng
 - Đề đòi đổi trạng thái máy mà ghi tệp không làm được (xóa, đổi tên, phân quyền, cơ sở dữ liệu, git, dịch vụ) thì ghi lệnh bash vào {OPS}: \
 harness chạy đúng một lần khi chốt, sau khi chép tệp, bắt đầu ở /app, lệnh nào lỗi thì dừng ở đó. Chương trình không tự chạy các lệnh đó. Đề không đòi thì không tạo tệp này.
 - Lấy mã, ngày, số tiền, tên từ biến đã tính, không gõ tay lại vào kết quả hay nội dung gửi.
+- Dữ liệu đã có trong tệp (`/tmp/.t2/tai_lieu_*.txt`, JSON, CSV, Excel, XML): PHẢI đọc và phân tích trực tiếp bằng mã Python (lọc dòng `✓`/`ÁP DỤNG`, bỏ dòng `✗`/`ĐÃ HỦY`/`~~...~~` trong code), không gõ tay lại bảng số liệu thành dict hằng số; khi trang danh sách báo tổng N bản ghi, đối chiếu đủ N chi tiết và thiếu thì đọc bổ sung bằng `xem`.
+- Các danh sách báo lỗi/kiểm định toàn cục trong tệp kết quả (tệp hỏng, sai mã băm, không hợp lệ) phải bao quát mọi bản ghi hợp lệ trong phạm vi đã kiểm tra, trừ khi quy định nói rõ chỉ báo trong phương án được chọn.
+- Với điều khoản loại trừ phạm vi (như "Thư chỉ ... thì không ..., không thực hiện thao tác nào khác"): không tạo thao tác hay gửi thư cho các mục thuộc diện loại trừ trừ khi mục đó đáp ứng tường minh điều kiện bắt buộc của đề.
 - Đọc bảng từ PDF dễ bị gãy mã sau dấu gạch nối (như 'ABC-\n123' thành 'ABC- 123'): luôn ghép lại mã gãy và đối chiếu mọi mã parse được với danh mục gốc (DB/Excel/bảng chuẩn); nếu có mã không khớp danh mục thì in cảnh báo và sửa parser trước khi chốt.
 - Cài đủ mọi vế đã liệt kê trong quy_tac, gồm vế ngoại lệ và vế chuyển sang kỳ khác, đối tượng khác.
 - Hiểu chữ viết tự do (ghi chú, lý do, nội dung thư) theo nghĩa: đọc hết các giá trị khác nhau rồi ghi trong mã bảng giá trị → kết luận. Không dò từ khóa, vì cùng một ý có nhiều cách viết, và câu có chữ "hủy" vẫn có thể nghĩa là không hủy. \
@@ -196,13 +199,14 @@ def missing_outputs(instruction: str, files: list[str]) -> list[str]:
 async def decide(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction: str, data: str, deadline: float,
                  thinking: str, last: _Run | None = None, until: float | None = None, read: Reader | None = None,
                  blocks: Callable[[str], str | None] | None = None, *, first_required: bool = False,
-                 verify_llm: str = "always") -> Verdict:
+                 verify_llm: str = "always",
+                 unread_gaps: Callable[[], dict[str, str]] | None = None) -> Verdict:
     """last giữ lần chạy gần nhất qua nhiều phiên: vùng tạm vẫn còn trên máy nên phiên sau chốt luôn được.
 
     deadline là hạn của phiên, until là hạn của cả đề: bước chép và gửi được dùng tới đó. blocks: phép dò lệnh chạm tới màn hình."""
     last = last if last is not None else _Run()
     verdict = await _session(box, web, gateway, trace, instruction, data, deadline, thinking, last, until or deadline, read, blocks,
-                             first_required=first_required, verify_llm=verify_llm)
+                             first_required=first_required, verify_llm=verify_llm, unread_gaps=unread_gaps)
     if verdict.failed and last.settled and not verdict.filtered:  # hỏng giữa lúc xem lại: phần đã chốt vẫn có hiệu lực, chương trình làm nốt đã chạy đạt thì chốt luôn
         verdict = await salvage(box, web, last, instruction, until or deadline, gateway, trace) or last.settled
     verdict.shown = last.shown if verdict.ok else ""
@@ -340,7 +344,8 @@ def _join(before: Verdict | None, verdict: Verdict) -> Verdict:
 async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instruction: str, data: str, deadline: float,
                    thinking: str, last: _Run, until: float, read: Reader | None = None,
                    blocks: Callable[[str], str | None] | None = None, *, first_required: bool = False,
-                   verify_llm: str = "always") -> Verdict:
+                   verify_llm: str = "always",
+                   unread_gaps: Callable[[], dict[str, str]] | None = None) -> Verdict:
     tools = TOOLS if read else [t for t in TOOLS if t["function"]["name"] not in ("xem", "doc_anh")]  # không có gì để đọc thêm
     history = History(gateway.model, 16_384, tools)
     messages = history.messages
@@ -442,7 +447,7 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
             choice = "required"
             continue
         verdict, ran, late = None, "", turn >= limit - 3 and not (last.ok or last.code or last.settled)
-        prev_vblocks, prev_ktold = last.verify_blocks, last.told.get("kiem_dinh")
+        prev_vblocks, prev_ktold, prev_gtold = last.verify_blocks, last.told.get("kiem_dinh"), last.told.get("chua_doc_het")
         for call in calls:
             started = time.monotonic()
             if ran and call["name"] == "chot":
@@ -451,7 +456,7 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
                 text = "Hết lượt xem. " + WRITE
             else:
                 text, verdict = await _execute(box, web, call, last, instruction, deadline, until, gateway, trace, read, blocks, data,
-                                               verify_llm=verify_llm)
+                                               verify_llm=verify_llm, unread_gaps=unread_gaps)
                 if verdict and verdict.review and deadline - time.monotonic() > 45:
                     # Người vừa quyết còn nhớ quy định và dữ liệu nên xử lý tiếp nhanh và chắc hơn là giao lại từ đầu.
                     verdict.draft = _draft(last)  # hết giờ giữa lúc xem lại thì phiên sau nhận đúng chương trình đã chốt
@@ -471,7 +476,7 @@ async def _session(box: Box, web: Any, gateway: Gateway, trace: Trace, instructi
         held, left = last.ok or last.settled, int(deadline - time.monotonic())
         if left > 90 and any(c["name"] in ("chay", "sua_ma") for c in calls):
             limit = max(limit, turn + 5)
-        if left > 45 and (last.verify_blocks > prev_vblocks or last.told.get("kiem_dinh") != prev_ktold):
+        if left > 45 and (last.verify_blocks > prev_vblocks or last.told.get("kiem_dinh") != prev_ktold or last.told.get("chua_doc_het") != prev_gtold):
             limit = max(limit, turn + 3)
         note = LAST_CALL if held and turn == limit - 1 else ""
         if not held and (turn == limit - 4 or turn == 4 and not last.code or left < 110 and not warned):
@@ -504,7 +509,8 @@ async def _verify_before_commit(
 async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruction: str, deadline: float,
                    until: float, gateway: Gateway, trace: Trace, read: Reader | None = None,
                    blocks: Callable[[str], str | None] | None = None, data: str = "", *,
-                   verify_llm: str = "always") -> tuple[str, Verdict | None]:
+                   verify_llm: str = "always",
+                   unread_gaps: Callable[[], dict[str, str]] | None = None) -> tuple[str, Verdict | None]:
     before = replace(last) if last.ok else None
     last.fixing = last.fixing or call["name"] in ("chay", "sua_ma") or "ma_python" in (call["arguments"] or "")  # bản sửa chưa chạy, kết quả đang giữ vẫn là bản trước
     try:
@@ -628,6 +634,18 @@ async def _execute(box: Box, web: Any, call: dict[str, Any], last: _Run, instruc
             "Bổ sung rồi chạy lại. Nếu đề không cần tệp đó thì gọi chot lần nữa.")
         ask("buoc_loi", before.broken if before and not fresh else "", f"lần chốt trước {before.broken if before else ''} nên các phần sau đó chưa làm. "
             "Còn thiếu thì chạy chương trình chỉ sinh phần còn lại rồi chốt. Đã xem và trạng thái máy đúng hết như đề đòi thì gọi chot lần nữa.")
+        gaps = unread_gaps() if callable(unread_gaps) else {}
+        if isinstance(gaps, dict) and gaps:
+            gap_summary = sorted(f"{k}: {v}" for k, v in gaps.items())[:15]
+            ask(
+                "chua_doc_het",
+                gap_summary,
+                "còn tệp hoặc trang tài liệu chưa đọc hết ("
+                + "; ".join(gap_summary[:8])
+                + (f"; ... còn {len(gaps) - 8} mục" if len(gaps) > 8 else "")
+                + "). Nếu liên quan tới đề hãy đọc tiếp bằng `doc_anh` hoặc `xem` trước khi chốt; "
+                "nếu chắc chắn không ảnh hưởng kết quả thì gọi chot lần nữa.",
+            )
         if why:
             return "Chưa chốt:\n" + "\n".join(f"- {w}" for w in why), None
         missing = []  # đã hỏi lại, model khẳng định đề không cần
@@ -854,18 +872,20 @@ async def _read_replies(gateway: Gateway, trace: Trace, results: list[dict[str, 
                            f"Ứng dụng trả về: {g[0].get('moi') or '(không có chữ mới)'}"
                            + (f"\nMáy dò từ khóa nghi chỗ: {g[0]['ngo']}" if g[0].get("ngo") else "") for i, g in enumerate(batch, 1))
         try:
-            reader_gw = gateway.sibling("v-pro")
+            finder = getattr(gateway, "_find", None)
+            has_swift = callable(finder) and bool(finder("v-swift"))
+            reader_gw = gateway.sibling("v-swift") if has_swift else gateway.sibling("v-pro")
             read_opts: dict[str, Any] = {
                 "deadline": min(until - 20, time.monotonic() + 60),
                 "thinking": "off",
                 "max_tokens": 4096,
                 "response_format": _READ_FORMAT,
             }
-            finder = getattr(gateway, "_find", None)
-            if callable(finder) and (swift := finder("v-swift")) and swift != reader_gw.model:
-                read_opts["fallback_models"] = (swift,)
+            fb_target = "v-pro" if has_swift else "v-swift"
+            if callable(finder) and (fb := finder(fb_target)) and fb != reader_gw.model:
+                read_opts["fallback_models"] = (fb,)
                 read_opts["emergency_after_429"] = 2
-                read_opts["infra_fallbacks"] = (swift,)
+                read_opts["infra_fallbacks"] = (fb,)
                 if _supports_kwarg(reader_gw.chat, "fallback_thinking"):
                     read_opts["fallback_thinking"] = "off"
             reply = await reader_gw.chat([{"role": "system", "content": READ}, {"role": "user", "content": text}], None, **read_opts)

@@ -93,9 +93,58 @@ class TranscribeTest(unittest.IsolatedAsyncioTestCase):
 
     def test_prompt_has_ascii_diacritic_rule(self):
         self.assertIn("không tự thêm hay bỏ dấu tiếng Việt vào mã", docs._PROMPT)
+        self.assertIn("HOÀN TOÀN ĐỘC LẬP", docs._PROMPT)
+        self.assertIn("phụ âm cuối", docs._PROMPT)
+
+    async def test_transcribe_duplicate_so_does_not_blank_overwrite(self):
+        """Zoom trả nhiều mục trùng `so` kèm mục rỗng (nửa dưới trống) không được ghi đè mất chữ đã đọc."""
+        script = [
+            json.dumps({"trang": [
+                {"so": 1, "noi_dung": "POOL_SIZE=14"},
+                {"so": 1, "noi_dung": "POOL_SIZE=14"},
+                {"so": 1, "noi_dung": ""},
+                {"so": 2, "noi_dung": ""},
+                {"so": 2, "noi_dung": "Dòng nửa trên"},
+                {"so": 2, "noi_dung": "Dòng nửa dưới"},
+            ]})
+        ]
+        result = await self.check_calls(2, script)
+        self.assertEqual(result[1], "POOL_SIZE=14")
+        self.assertEqual(result[2], "Dòng nửa trên\nDòng nửa dưới")
+
+    async def test_transcribe_passes_low_temperature_when_supported(self):
+        """transcribe truyền temperature<=0.2 khi gateway hỗ trợ và không lỗi với mock không nhận temperature."""
+        seen_temps = []
+
+        class TempGateway:
+            async def chat(self, messages, tools, *, deadline, thinking, max_tokens, response_format, temperature=None):
+                seen_temps.append(temperature)
+                return SimpleNamespace(content=json.dumps({"trang": [{"so": 1, "noi_dung": "OK"}]}), finish_reason="stop")
+
+        res = await docs.transcribe(TempGateway(), [(1, PNG)], time.monotonic() + 30)
+        self.assertEqual(res, {1: "OK"})
+        self.assertEqual(seen_temps, [0.1])
+
+    def test_split_crops_scale_cap_2000(self):
+        """_split_crops nâng trần phóng từ 1400 lên 2000px để không thu nhỏ ảnh 2000px và phóng đủ ảnh 1000px."""
+        try:
+            import io
+            from PIL import Image
+        except ImportError:
+            self.skipTest("máy này không có PIL")
+        for w, h, expected_w in ((1000, 680, 1500), (2000, 1360, 2000)):
+            buf = io.BytesIO()
+            Image.new("RGB", (w, h), "white").save(buf, "PNG")
+            crops = docs._split_crops(buf.getvalue())
+            self.assertEqual(len(crops), 2)
+            for _, cbytes in crops:
+                kind, cw, ch = docs._image(cbytes)
+                self.assertEqual(kind, "png")
+                self.assertEqual(cw, expected_w)
+                self.assertGreater(ch, 300)
 
     async def test_targeted_vflash_d_code_verification_and_guard(self):
-        """Chỉ gọi v-flash soi mã chứa Đ và chỉ chấp nhận sửa đúng Đ -> D, chặn mọi sửa đổi khác."""
+        """Chỉ gọi v-flash soi mã chứa Đ theo schema per-code `kiem`, kèm ngữ cảnh, xử lý bọc cụm từ và chặn sửa ngoài Đ -> D."""
         calls = []
 
         class SplitGateway:
@@ -107,26 +156,30 @@ class TranscribeTest(unittest.IsolatedAsyncioTestCase):
                 return SplitGateway("vnptai-hackathon-2026/v-flash")
 
             async def chat(self, messages, tools, *, deadline, thinking, max_tokens, response_format):
-                calls.append((self.model, messages[-1]["content"]))
+                calls.append((self.model, messages[-1]["content"], response_format))
                 if self.model.endswith("v-pro"):
                     body = {"trang": [
-                        {"so": 1, "noi_dung": "Mã HĐLĐ-01 và ĐN-99 tổng 50000"},
+                        {"so": 1, "noi_dung": "Mã HĐLĐ-01 | Hợp đồng tương tự (HĐTT) | NĐ-CP và ĐN-99 tổng 50000"},
                         {"so": 2, "noi_dung": "Không có mã có dấu: HD-02"},
                     ]}
                 else:
-                    body = {"trang": [{"so": 1, "sua": [
-                        {"cu": "HĐLĐ-01", "moi": "HDLD-01"},
-                        {"cu": "ĐN-99", "moi": "HACKED"},
-                        {"cu": "50000", "moi": "99999"},
+                    body = {"trang": [{"so": 1, "kiem": [
+                        {"ma": "HĐLĐ-01", "tren_anh": "HDLD-01"},
+                        {"ma": "HĐTT", "tren_anh": "Hợp đồng tương tự (HDTT)"},
+                        {"ma": "NĐ-CP", "tren_anh": "NĐ-CP"},
+                        {"ma": "ĐN-99", "tren_anh": "HACKED"},
+                        {"ma": "50000", "tren_anh": "99999"},
                     ]}]}
                 return SimpleNamespace(content=json.dumps(body), finish_reason="stop")
 
         res = await docs.transcribe(SplitGateway(), [(1, PNG), (2, JPEG)], time.monotonic() + 30)
-        self.assertEqual(res[1], "Mã HDLD-01 và ĐN-99 tổng 50000")
+        self.assertEqual(res[1], "Mã HDLD-01 | Hợp đồng tương tự (HDTT) | NĐ-CP và ĐN-99 tổng 50000")
         self.assertEqual(res[2], "Không có mã có dấu: HD-02")
-        flash_calls = [c for m, c in calls if m.endswith("v-flash")]
+        flash_calls = [(c, fmt) for m, c, fmt in calls if m.endswith("v-flash")]
         self.assertEqual(len(flash_calls), 1)
-        self.assertEqual(len(flash_calls[0]), 2)  # chỉ 1 trang có Đ được gửi cho v-flash (1 text + 1 image)
+        self.assertEqual(len(flash_calls[0][0]), 2)  # chỉ 1 trang có Đ được gửi cho v-flash (1 text + 1 image)
+        self.assertIn("ngữ cảnh:", flash_calls[0][0][0]["text"])
+        self.assertIn("kiem", flash_calls[0][1]["json_schema"]["schema"]["properties"]["trang"]["items"]["properties"])
 
     async def test_daily_429_falls_back_to_vswift_and_marks_exhausted_when_all_dead(self):
         """v-pro dính daily 429 -> docs.transcribe chuyển ngay sang v-swift (thinking=off); cả hai hết quota -> state['exhausted']=True."""
@@ -163,7 +216,7 @@ class TranscribeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out1, {1: "ND-1"})
             self.assertFalse(st1.get("exhausted", False))
             self.assertEqual(reqs[-1]["model"], "vnptai-hackathon-2026/v-swift")
-            self.assertEqual(reqs[-1]["temperature"], 0.7)
+            self.assertEqual(reqs[-1]["temperature"], 0.1)
             await g1.close()
 
             # Case 2: cả v-pro lẫn v-swift đều daily 429 -> state["exhausted"]=True tức thì (0 sleep)
@@ -277,15 +330,25 @@ class RemoteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((full.count("Document number"), full.count("CHƯA NHÌN ẢNH")), (4, 2))
 
     def test_nhin_trang_nao_truoc(self):
-        """Hàng trăm trang quét: tài liệu đề gọi tên và nhóm nhỏ được đọc ngay, nhóm lớn chỉ xem thử hai trang đầu."""
+        """Hàng trăm trang quét: tài liệu đề gọi tên và nhóm nhỏ được đọc ngay, nhóm lớn lấy vòng tròn đủ hạn mức còn lại (không tụt xuống 2 trang)."""
         pages = [(f"/app/kiem_tra_{i:02}.pdf", t) for i in range(1, 27) for t in range(1, 6)] + [("/app/a1.png", 1), ("/app/a2.png", 1), ("/app/chinh_sach.pdf", 1)]
         need = [dict(n=n, tep=f, trang=t) for n, (f, t) in enumerate(pages, 1)]
         look = lambda limit, task: {pages[n - 1] for n in docs._look_first(need, limit, task)}
         small = {("/app/a1.png", 1), ("/app/a2.png", 1), ("/app/chinh_sach.pdf", 1)}
-        peek = {("/app/kiem_tra_01.pdf", 1), ("/app/kiem_tra_02.pdf", 1)}
-        self.assertEqual(look(100, "Đọc `/app/chinh_sach.pdf`."), small | peek)
+        got100 = look(100, "Đọc `/app/chinh_sach.pdf`.")
+        self.assertEqual(len(got100), 100)
+        self.assertTrue(small <= got100)
+        # Vòng tròn qua toàn bộ 26 tệp (mỗi tệp đều có ít nhất 3 trang được đọc thay vì chỉ 2 trang cho cả 26 tệp)
+        per_file = {f: sum(1 for fp, _ in got100 if fp == f) for f in {f"/app/kiem_tra_{i:02}.pdf" for i in range(1, 27)}}
+        self.assertTrue(all(cnt >= 3 for cnt in per_file.values()), per_file)
         self.assertEqual(look(1, "Đọc `/app/chinh_sach.pdf`.") & small, {("/app/chinh_sach.pdf", 1)})
         self.assertEqual(len([p for p in look(100, "Xem kiem_tra_07.pdf") if p[0] == "/app/kiem_tra_07.pdf"]), 5)
+        # Nhóm 6 tệp x 4 trang với limit=8 -> dùng trọn 8 trang vòng tròn qua đủ 6 tệp (không tụt về 2)
+        sub_pages = [(f"/app/kiem_tra_{i:02}.pdf", t) for i in range(13, 19) for t in range(2, 6)]
+        sub_need = [dict(n=n, tep=f, trang=t) for n, (f, t) in enumerate(sub_pages, 1)]
+        got8 = {sub_pages[n - 1] for n in docs._look_first(sub_need, 8, "")}
+        self.assertEqual(len(got8), 8)
+        self.assertEqual({f for f, _ in got8}, {f"/app/kiem_tra_{i:02}.pdf" for i in range(13, 19)})
 
     async def test_tim(self):
         with patch.object(docs.storage, "OUT_DIR", str(self.root)):
@@ -306,11 +369,11 @@ class RemoteTest(unittest.IsolatedAsyncioTestCase):
         request = dict(paths=[str(folder)], pages="")
         rows = json.loads(subprocess.check_output(["python3", script], input=json.dumps(request).encode()).split(b"T2:", 1)[1])["trang"]
         self.assertTrue(rows[0]["loi"])
-        self.assertEqual([(r["rong"], r["cao"]) for r in rows[1:]], [(240, 140), (2000, 100)])  # cắt lề rồi phóng đôi, ảnh to thì thu về 2000
-        self.assertEqual(docs._image(Path(rows[1]["anh"]).read_bytes()), ("png", 240, 140))
+        self.assertEqual([(r["rong"], r["cao"]) for r in rows[1:]], [(216, 126), (2000, 100)])  # cắt lề rồi phóng 1.8x (<600px), ảnh to thì thu về 2000
+        self.assertEqual(docs._image(Path(rows[1]["anh"]).read_bytes()), ("png", 216, 126))
 
     def test_remote_ocr_resolution_cap_zero_mediabox_and_no_upscale_medium_scan(self):
-        """Ngăn hồi quy 3.37x token OCR: render_dpi mặc định giới hạn <=1600px, không phóng to ảnh >=1100px, ảnh nhỏ phóng ra PNG, và không lỗi chia 0."""
+        """Ngăn hồi quy token OCR: render_dpi mặc định <=1600px, ảnh 840x380 (>=600px) KHÔNG phóng to, ảnh 400x250 (<600px) phóng <=1000px ra PNG, force=True vẫn phóng <=2000px."""
         ns = {}
         exec(compile(docs._REMOTE, "<docs_remote>", "exec"), ns)
         # Zero MediaBox không gây ZeroDivisionError
@@ -325,19 +388,25 @@ class RemoteTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(ns["_cpu_workers"](), 2)
         self.assertGreaterEqual(ns["_cpu_workers"](), 1)
 
-        # Kiểm tra picture(): ảnh 1200x1500 (>=1100px) KHÔNG bị phóng lên 2000px; ảnh 800x600 JPG (<1100px) phóng lên ~1450px dưới dạng PNG
+        # Kiểm tra picture(): 840x380 (forced=False) không phóng to; 400x250 (<600px) phóng <=1000px ra PNG; forced=True phóng <=2000px
         script = self.root / "doc_res.py"
         script.write_text(docs._REMOTE)
         folder = self.root / "res_imgs"
         folder.mkdir()
-        subprocess.run(["convert", "-size", "1200x1500", "xc:white", "-fill", "black",
-                        "-draw", "rectangle 10,10 1190,1490", folder / "1_med.png"], check=True)
-        subprocess.run(["convert", "-size", "800x600", "xc:white", "-fill", "black",
-                        "-draw", "rectangle 10,10 790,590", folder / "2_small.jpg"], check=True)
-        rows = json.loads(subprocess.check_output(["python3", script], input=json.dumps(dict(paths=[str(folder)], pages="")).encode()).split(b"T2:", 1)[1])["trang"]
-        self.assertLessEqual(max(rows[0]["rong"], rows[0]["cao"]), 1520)  # không bị phình lên 2000
-        self.assertLessEqual(max(rows[1]["rong"], rows[1]["cao"]), 1460)
+        subprocess.run(["convert", "-size", "840x380", "xc:white", "-fill", "black",
+                        "-draw", "rectangle 10,10 830,370", folder / "1_card.png"], check=True)
+        subprocess.run(["convert", "-size", "400x250", "xc:white", "-fill", "black",
+                        "-draw", "rectangle 10,10 390,240", folder / "2_tiny.jpg"], check=True)
+        rows = json.loads(subprocess.check_output(["python3", script], input=json.dumps(dict(paths=[str(folder)], pages="", force=False)).encode()).split(b"T2:", 1)[1])["trang"]
+        self.assertLessEqual(max(rows[0]["rong"], rows[0]["cao"]), 850)  # 840x380 giữ nguyên không phóng to
+        self.assertGreater(rows[1]["rong"], 400)                         # 400x250 (<600px) được phóng to
+        self.assertLessEqual(max(rows[1]["rong"], rows[1]["cao"]), 1000)
         self.assertTrue(rows[1]["anh"].endswith(".to.png"))
+
+        rows_forced = json.loads(subprocess.check_output(["python3", script], input=json.dumps(dict(paths=[str(folder / "1_card.png")], pages="", force=True)).encode()).split(b"T2:", 1)[1])["trang"]
+        self.assertGreater(rows_forced[0]["rong"], 1400)
+        self.assertLessEqual(max(rows_forced[0]["rong"], rows_forced[0]["cao"]), 2000)
+        self.assertTrue(rows_forced[0]["anh"].endswith(".to.png"))
 
     def test_remote_marks_iterative_union_find_and_pdfimages_dash_guard(self):
         """Raster.marks() không dính RecursionError trên chuỗi dài và pdf() bỏ qua dòng pdfimages có dấu '-'."""

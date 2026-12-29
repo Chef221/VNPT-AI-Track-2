@@ -86,10 +86,15 @@ GUI_FALLBACK_WAIT = 8.0      # chuyển sang model phụ (v-swift) khi model ch�
 GUI_FALLBACK_GAIN = 3.0      # model phụ phải sớm hơn ít nhất 3s mới đáng chuyển
 
 
-EXHAUSTED_COOLDOWN = 900.0   # 15 phút: vượt hạn mức 600s của đề để ngắt vòng lặp chờ từng phút khi hết quota ngày
-DAILY_QUOTA_429 = re.compile(r"\b(?:daily|day|quota|exceeded)\b|limit[^\n]{0,40}\bday\b", re.I)
+EXHAUSTED_COOLDOWN = 180.0   # 3 phút: chuyển fallback tức thì trong đề hiện tại mà không khóa cứng các đề sau suốt 15 phút
+DAILY_QUOTA_429 = re.compile(
+    r"\b(?:daily|per[ _-]?day|24[ _-]?h(?:our)?s?|day[ _-]?limit|daily[ _-]?quota|daily[ _-]?limit"
+    r"|quota[ _-]?(?:exceeded|exhausted|reached)|out[ _-]?of[ _-]?quota)\b"
+    r"|limit[^\n]{0,40}\b(?:day|daily|24h)\b",
+    re.I,
+)
 PER_MINUTE_429 = re.compile(r"\b(?:rpm|tpm|per[ _-]?min(?:ute)?|minute)\b", re.I)
-STRONG_DAILY_429 = re.compile(r"\b(?:daily|day|quota)\b", re.I)
+STRONG_DAILY_429 = re.compile(r"\b(?:daily|per[ _-]?day|24[ _-]?h(?:our)?s?|day)\b", re.I)
 MIN_DISTINCT_429_MINUTES = 3  # 1 phút gốc + 2 phút mới liên tiếp xác nhận (bỏ qua probe <4s) -> coi như hết quota ngày
 
 
@@ -427,11 +432,9 @@ class Gateway:
         while True:
             remaining = deadline - time.monotonic()
             now_ts = time.time()
-            if current_model == origin:
-                min_blocked = min(self.pacer.blocked_for(c) for c in candidates)
-            else:
-                min_blocked = self.pacer.blocked_for(current_model)
-            if remaining <= 1 or now_ts + remaining <= min_blocked + 2:
+            active_pool = candidates if current_model == origin else (current_model,)
+            min_blocked = min(self.pacer.blocked_for(c) for c in active_pool)
+            if remaining <= 1 or now_ts + remaining <= min_blocked + 2 or all(self.pacer.is_exhausted(c, now_ts) for c in active_pool):
                 raise original_error or last or TimeoutError("hết giờ của lượt chạy")
             active_model = current_model
             if current_model == origin and len(candidates) > 1:
@@ -441,7 +444,15 @@ class Gateway:
                 if self.pacer.is_exhausted(origin, now_ts) and not self.pacer.is_exhausted(best_c, now_ts):
                     active_model = best_c
                 elif emergency_after_429 > 0:
+                    proactive_wait = max(0.0, self.pacer._proactive_until(origin, now_ts) - now_ts)
                     if self.pacer.streak_429(origin) >= emergency_after_429 and primary_wait > 0 and best_wait < primary_wait:
+                        active_model = best_c
+                    elif (
+                        self.pacer.streak_429(origin) == 0
+                        and self.pacer.blocked_for(origin) <= now_ts
+                        and proactive_wait >= GUI_FALLBACK_WAIT
+                        and best_wait + GUI_FALLBACK_GAIN < primary_wait
+                    ):
                         active_model = best_c
                 elif primary_wait >= GUI_FALLBACK_WAIT and best_wait + GUI_FALLBACK_GAIN < primary_wait:
                     active_model = best_c

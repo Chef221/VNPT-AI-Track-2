@@ -31,7 +31,9 @@ ops_path = req["ops"]
 code_sha1 = req.get("code_sha1", "")
 known_ascii_codes = set(req.get("ascii_codes") or [])
 instr_vn_codes = set(req.get("vn_codes") or [])
-vn_code_re = re.compile(r"\b[A-Z0-9_-]*Đ[A-Z0-9_-]*\b")
+data_vn_codes = set(req.get("data_vn_codes") or [])
+vn_code_re = re.compile(r"\b[A-ZĐ0-9_-]*Đ[A-ZĐ0-9_-]*\b")
+short_code_re = re.compile(r"^[A-ZĐ][A-ZĐ0-9_-]{1,15}$")
 
 placeholder_re = re.compile(r"\[\.\.\.\s*(?:đã rút gọn|đã bỏ\s+\d+|bỏ bớt phần giữa)")
 text_exts = {".txt", ".csv", ".tsv", ".json", ".jsonl", ".md", ".html", ".htm", ".xml", ".log", ".yaml", ".yml", ".ini", ".sql", ".py"}
@@ -99,6 +101,7 @@ for rel, fp in staged_files:
 
     ext = fp.suffix.lower()
     raw_text = None
+    parsed_json = None
 
     # 2. Kiểm tra JSON / JSONL hợp lệ và không chứa NaN/Infinity (bắt cả tệp 0 byte)
     if ext == ".json" and size <= 10_000_000:
@@ -109,7 +112,7 @@ for rel, fp in staged_files:
         else:
             try:
                 raw_text = fp.read_text(encoding="utf-8")
-                json.loads(raw_text, parse_constant=reject_const)
+                parsed_json = json.loads(raw_text, parse_constant=reject_const)
             except Exception as exc:
                 msg = f"JSON không hợp lệ tại {rel}: {str(exc)[:200]}"
                 hard_issues.append(msg)
@@ -142,20 +145,67 @@ for rel, fp in staged_files:
             msg = f"Đầu ra {rel} chứa chuỗi placeholder rút gọn lịch sử (ví dụ [... đã rút gọn ...])."
             hard_issues.append(msg)
             fatal_issues.append(msg)
+        reported_vn = set()
         if raw_text and ext in {".json", ".jsonl", ".csv"} and known_ascii_codes:
             bad_vn = []
             exp_ascii = []
             for m_tok in dict.fromkeys(vn_code_re.findall(raw_text)):
-                if m_tok in instr_vn_codes:
+                if m_tok in instr_vn_codes or m_tok in data_vn_codes:
                     continue
                 asc = m_tok.replace("Đ", "D")
                 if asc in known_ascii_codes:
                     bad_vn.append(m_tok)
                     exp_ascii.append(asc)
+                    reported_vn.add(m_tok)
             if bad_vn:
                 msg = (
                     f"Mã đầu ra tại {rel} chứa chữ 'Đ' có dấu ({', '.join(bad_vn[:5])}) "
                     f"trong khi đề/quy chế dùng mã ASCII không dấu ({', '.join(exp_ascii[:5])})."
+                )
+                hard_issues.append(msg)
+                soft_issues.append(msg)
+        if parsed_json is not None:
+            mixed_vn = []
+            mixed_asc = []
+            def _scan_sibling_codes(obj):
+                if isinstance(obj, list):
+                    if len(obj) >= 2 and all(isinstance(x, str) and short_code_re.fullmatch(x) for x in obj):
+                        vns = [x for x in obj if "Đ" in x and x not in instr_vn_codes and x not in reported_vn]
+                        ascs = [x for x in obj if "Đ" not in x]
+                        if vns and ascs:
+                            for x in vns:
+                                if x not in mixed_vn:
+                                    mixed_vn.append(x)
+                            for x in ascs:
+                                if x not in mixed_asc:
+                                    mixed_asc.append(x)
+                    else:
+                        for item in obj:
+                            if isinstance(item, (dict, list)):
+                                _scan_sibling_codes(item)
+                elif isinstance(obj, dict):
+                    keys = list(obj.keys())
+                    if len(keys) >= 2 and all(isinstance(k, str) and short_code_re.fullmatch(k) for k in keys):
+                        vns = [k for k in keys if "Đ" in k and k not in instr_vn_codes and k not in reported_vn]
+                        ascs = [k for k in keys if "Đ" not in k]
+                        if vns and ascs:
+                            for k in vns:
+                                if k not in mixed_vn:
+                                    mixed_vn.append(k)
+                            for k in ascs:
+                                if k not in mixed_asc:
+                                    mixed_asc.append(k)
+                    for v in obj.values():
+                        if isinstance(v, (dict, list)):
+                            _scan_sibling_codes(v)
+            _scan_sibling_codes(parsed_json)
+            if mixed_vn:
+                matched_ascii = [asc for x in mixed_vn if (asc := x.replace("Đ", "D")) in known_ascii_codes]
+                ascii_hint = f" (nguồn dữ liệu có mã ASCII {', '.join(dict.fromkeys(matched_ascii[:5]))})" if matched_ascii else ""
+                msg = (
+                    f"Mã đầu ra tại {rel} chứa chữ 'Đ' có dấu ({', '.join(mixed_vn[:5])}) "
+                    f"nằm lẫn cùng các mã ASCII không dấu ({', '.join(mixed_asc[:5])}){ascii_hint}. "
+                    "Hãy đối chiếu lại ảnh gốc bằng doc_anh xem trên tài liệu in chữ 'D' không dấu hay 'Đ' có dấu."
                 )
                 hard_issues.append(msg)
                 soft_issues.append(msg)
@@ -361,6 +411,110 @@ def _clip_middle(text: str, limit: int, head_ratio: float = 0.72) -> str:
     return text[:head] + note + (text[-tail:] if tail else "")
 
 
+_DATE_RE = re.compile(r"\b\d{1,4}[-/]\d{1,2}[-/]\d{1,4}\b")
+_BIG_NUM_RE = re.compile(r"\b(?:\d{1,3}(?:[.,]\d{3})+|\d{5,})\b")
+_LEGEND_LINE_RE = re.compile(r"^\s*(?:lưu ý|chú ý|ghi chú|chỉ áp dụng|bỏ qua)\b", re.I)
+_DOC_BLOCK_RE = re.compile(r"^=====\s+(.+?)\s+\|\s+trang\s+\d+/", re.M)
+_DOC_STEM_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*$")
+
+
+def _extract_big_nums(text: str) -> set[str]:
+    cleaned = _DATE_RE.sub(" ", text)
+    out: set[str] = set()
+    for raw in _BIG_NUM_RE.findall(cleaned):
+        digits = raw.replace(".", "").replace(",", "")
+        if len(digits) >= 4:
+            out.add(digits)
+            stripped = digits.lstrip("0")
+            if len(stripped) >= 4:
+                out.add(stripped)
+    return out
+
+
+def _check_hardcoded_cancelled_values(code: str, data: str) -> list[str]:
+    """0-LLM guard: cảnh báo khi quyet.py không đọc tai_lieu_*.txt mà gõ tay số liệu lấy từ dòng ✗/ĐÃ HỦY/~~ thay vì dòng ✓/ÁP DỤNG."""
+    if not code or not data:
+        return []
+    if re.search(r"tai_lieu_\d+\.txt|tai_lieu_\*", code):
+        return []
+    headers = list(_DOC_BLOCK_RE.finditer(data))
+    if not headers:
+        return []
+
+    code_lines = [re.sub(r"#.*$", "", ln) for ln in code.splitlines()]
+    warnings: list[str] = []
+    seen_docs: set[str] = set()
+
+    for idx, m in enumerate(headers):
+        path = m.group(1).strip()
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if len(stem) < 4 or not _DOC_STEM_RE.fullmatch(stem) or stem in seen_docs:
+            continue
+        start = m.end()
+        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(data)
+        block = data[start:end]
+
+        # Nhóm theo cấu trúc cột (số dấu '|') để không gộp bảng MST (3 cột) với bảng đơn giá/hàng hóa (7 cột)
+        groups: dict[int, tuple[list[str], list[str]]] = {}
+        for ln in block.splitlines():
+            s = ln.strip()
+            if not s or _LEGEND_LINE_RE.match(s):
+                continue
+            has_bad = ("✗" in s) or ("ĐÃ HỦY" in s) or ("~~" in s)
+            has_good = ("✓" in s) or ("ÁP DỤNG" in s)
+            cols = s.count("|")
+            if has_bad and not has_good:
+                groups.setdefault(cols, ([], []))[0].append(s)
+            elif has_good and not has_bad:
+                groups.setdefault(cols, ([], []))[1].append(s)
+
+        paired = []
+        for bad_lines, good_lines in groups.values():
+            if not bad_lines or not good_lines:
+                continue
+            bad_nums = set().union(*(_extract_big_nums(ln) for ln in bad_lines))
+            good_nums = set().union(*(_extract_big_nums(ln) for ln in good_lines))
+            bad_only = bad_nums - good_nums
+            good_only = good_nums - bad_nums
+            if bad_only and good_only:
+                paired.append((bad_only, good_only))
+        if not paired:
+            continue
+
+        doc_pat = re.compile(rf"""['"]{re.escape(stem)}['"]""")
+        matched_chunks: list[str] = []
+        for li, cln in enumerate(code_lines):
+            if doc_pat.search(cln):
+                chunk_lines = [cln]
+                if "{" in cln and "}" not in cln:
+                    for nxt in code_lines[li + 1:li + 8]:
+                        if not nxt.strip():
+                            break
+                        chunk_lines.append(nxt)
+                        if "}" in nxt:
+                            break
+                matched_chunks.append(" ".join(chunk_lines))
+        if not matched_chunks:
+            continue
+
+        code_nums = set().union(*(_extract_big_nums(ch) for ch in matched_chunks))
+        for bad_only, good_only in paired:
+            bad_hits = sorted(code_nums & bad_only)
+            good_hits = code_nums & good_only
+            if bad_hits and not good_hits:
+                seen_docs.add(stem)
+                sample_good = sorted(good_only)[:3]
+                warnings.append(
+                    f"quyet.py gõ tay số liệu cho {stem} khớp dòng bị loại (✗/ĐÃ HỦY/~~): {', '.join(bad_hits[:3])} "
+                    f"nhưng không có giá trị dòng hiệu lực (✓/ÁP DỤNG): {', '.join(sample_good)}. "
+                    "Hãy đọc và lọc trực tiếp từ tệp /tmp/.t2/tai_lieu_*.txt bằng Python thay vì gõ tay."
+                )
+                break
+        if len(warnings) >= 5:
+            break
+    return warnings
+
+
 async def _inspect_staged(
     box: Box,
     *,
@@ -373,12 +527,15 @@ async def _inspect_staged(
 ) -> dict[str, Any] | None:
     """Chạy lớp kiểm bất biến cơ học (0 LLM) trên các tệp vùng tạm, viec.json và thao_tac.sh."""
     code_sha1 = hashlib.sha1((code or "").encode("utf-8", "replace")).hexdigest()
-    src_text = f"{instruction or ''}\n{(data or '')[:60000]}"
+    src_text = f"{instruction or ''}\n{(data or '')[:120000]}"
     ascii_codes = list(dict.fromkeys(
         tok for tok in re.findall(r"\b[A-Z][A-Z0-9_-]{2,20}\b", src_text) if "D" in tok
     ))[:2000]
     vn_codes = list(dict.fromkeys(
-        tok for tok in re.findall(r"\b[A-Z0-9_-]*Đ[A-Z0-9_-]*\b", src_text) if len(tok) <= 40
+        tok for tok in re.findall(r"\b[A-ZĐ0-9_-]*Đ[A-ZĐ0-9_-]*\b", instruction or "") if len(tok) <= 40
+    ))[:500]
+    data_vn_codes = list(dict.fromkeys(
+        tok for tok in re.findall(r"\b[A-ZĐ0-9_-]*Đ[A-ZĐ0-9_-]*\b", (data or "")[:120000]) if len(tok) <= 40
     ))[:500]
     payload = json.dumps({
         "stage": stage,
@@ -387,6 +544,7 @@ async def _inspect_staged(
         "code_sha1": code_sha1,
         "ascii_codes": ascii_codes,
         "vn_codes": vn_codes,
+        "data_vn_codes": data_vn_codes,
     })
     cmd = f"python3 -c {shlex.quote(_INSPECT_SCRIPT)} <<< {shlex.quote(payload)}"
     if len(cmd.encode("utf-8", "replace")) > 60_000 and callable(getattr(box, "write", None)):
@@ -415,7 +573,12 @@ async def _inspect_staged(
         parsed = json.loads(raw)
     except ValueError:
         return None
-    return parsed if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict):
+        return None
+    if cancelled_warns := _check_hardcoded_cancelled_values(code or "", data or ""):
+        parsed.setdefault("soft_issues", []).extend(cancelled_warns)
+        parsed.setdefault("hard_issues", []).extend(cancelled_warns)
+    return parsed
 
 
 def _filter_critical_defects(body: dict[str, Any]) -> list[dict[str, str]]:

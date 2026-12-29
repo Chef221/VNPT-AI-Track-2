@@ -183,35 +183,122 @@ class PacerSchedulerTest(Base):
         self.assertNotIn("enable_thinking", json.dumps(swift_req))
         self.assertNotIn("reasoning_effort", swift_req)
 
-    async def test_daily_429_regex_marks_exhausted_without_global_block(self):
-        """429 mang thông điệp hết quota ngày đánh dấu exhausted ngay mà không khóa model khác."""
-        pro_name = "vnptai-hackathon-2026/v-pro"
+    async def test_proactive_tpm_wait_spills_even_with_emergency_after_429(self):
+        """emergency_after_429=2: chờ TPM chủ động >= GUI_FALLBACK_WAIT tràn ngay sang v-swift, nhưng < GUI_FALLBACK_WAIT vẫn giữ v-pro."""
         swift_name = "vnptai-hackathon-2026/v-swift"
-        daily_err = httpx.Response(429, json={"error": {"message": "Daily token quota exceeded", "code": "429"}})
-        pro = self.gateway([daily_err, ok("swift_ok")], model=pro_name)
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        pro = self.gateway([_ok_tokens(45_000, 6_000), ok("swift_spill"), ok("pro_short_wait"), ok("pro_next_min")], model=pro_name)
 
-        r = await pro.chat(
+        # 1. Ở :30, v-pro ăn 51K tokens -> proactive wait = 30s >= GUI_FALLBACK_WAIT (8s)
+        r0 = await pro.chat(
             [{"role": "user", "content": "x"}],
             agent_mod.TOOLS,
             deadline=self.clock.monotonic() + 300,
+            thinking="low",
+            think=600,
             fallback_models=(swift_name,),
             emergency_after_429=2,
             fallback_thinking="off",
         )
-        self.assertEqual(r.waited, 0.0)
-        self.assertTrue(pro.pacer.is_exhausted(pro_name, self.clock.time()))
-        self.assertFalse(pro.pacer.is_exhausted(swift_name, self.clock.time()))
-        self.assertEqual(pro.pacer.blocked_until, 0.0)
-        self.assertEqual(self.requests[-1][1]["model"], swift_name)
+        self.assertEqual(self.requests[-1][1]["model"], pro_name)
+        self.assertGreaterEqual(pro.pacer.wait_seconds(pro_name, self.clock.time()), gw.GUI_FALLBACK_WAIT)
 
-    async def test_per_minute_exceeded_text_is_not_daily_exhausted(self):
-        """Thông điệp 'Rate limit exceeded per minute' không bị nhận nhầm thành hết quota ngày."""
+        # 2. Lượt kế tiếp không ngủ 30s trên v-pro mà tràn ngay sang v-swift (waited == 0)
+        r1 = await pro.chat(
+            [{"role": "user", "content": "x"}],
+            agent_mod.TOOLS,
+            deadline=self.clock.monotonic() + 300,
+            thinking="low",
+            think=600,
+            fallback_models=(swift_name,),
+            emergency_after_429=2,
+            fallback_thinking="off",
+        )
+        self.assertEqual(r1.waited, 0.0)
+        self.assertEqual(r1.fallback_from, pro_name)
+        self.assertEqual(self.requests[-1][1]["model"], swift_name)
+        self.assertEqual(self.requests[-1][1]["temperature"], 0.7)
+
+        # 3. Khi chỉ còn 5s (< GUI_FALLBACK_WAIT=8s) trong phút, vẫn chờ ngắn và giữ v-pro (không tràn)
+        await self.clock.sleep(25.0)  # sang :55 -> proactive wait = 5s < 8s
+        self.assertLess(pro.pacer.wait_seconds(pro_name, self.clock.time()), gw.GUI_FALLBACK_WAIT)
+        r2 = await pro.chat(
+            [{"role": "user", "content": "x"}],
+            agent_mod.TOOLS,
+            deadline=self.clock.monotonic() + 300,
+            thinking="low",
+            think=600,
+            fallback_models=(swift_name,),
+            emergency_after_429=2,
+            fallback_thinking="off",
+        )
+        self.assertEqual(self.requests[-1][1]["model"], pro_name)
+        self.assertGreater(r2.waited, 0.0)
+
+        # 4. Sang phút mới hoàn toàn -> v-pro chạy ngay không chờ
+        r3 = await pro.chat(
+            [{"role": "user", "content": "x"}],
+            agent_mod.TOOLS,
+            deadline=self.clock.monotonic() + 300,
+            thinking="low",
+            think=600,
+            fallback_models=(swift_name,),
+            emergency_after_429=2,
+            fallback_thinking="off",
+        )
+        self.assertEqual(self.requests[-1][1]["model"], pro_name)
+        self.assertEqual(r3.waited, 0.0)
+
+    async def test_daily_429_regex_marks_exhausted_without_global_block(self):
+        """429 mang thông điệp hết quota ngày đánh dấu exhausted ngay với cooldown 180s mà không khóa model khác."""
         pro_name = "vnptai-hackathon-2026/v-pro"
-        rpm_err = httpx.Response(429, json={"error": {"message": "Rate limit exceeded per minute", "code": "429"}})
-        pro = self.gateway([rpm_err, ok("recovered")], model=pro_name)
-        r = await self._chat(pro)
-        self.assertEqual(r.retries, ["429"])
-        self.assertFalse(pro.pacer.is_exhausted(pro_name, self.clock.time()))
+        swift_name = "vnptai-hackathon-2026/v-swift"
+        for msg in ("Daily quota exceeded", "Quota exhausted", "limit reached for day"):
+            gw._PACERS.clear()
+            daily_err = httpx.Response(429, json={"error": {"message": msg, "code": "429"}})
+            pro = self.gateway([daily_err, ok("swift_ok")], model=pro_name)
+
+            t_before = self.clock.time()
+            r = await pro.chat(
+                [{"role": "user", "content": "x"}],
+                agent_mod.TOOLS,
+                deadline=self.clock.monotonic() + 300,
+                fallback_models=(swift_name,),
+                emergency_after_429=2,
+                fallback_thinking="off",
+            )
+            self.assertEqual(r.waited, 0.0)
+            self.assertTrue(pro.pacer.is_exhausted(pro_name, t_before + 1.0))
+            self.assertFalse(pro.pacer.is_exhausted(pro_name, t_before + gw.EXHAUSTED_COOLDOWN + 5.0))
+            self.assertEqual(gw.EXHAUSTED_COOLDOWN, 180.0)
+            self.assertFalse(pro.pacer.is_exhausted(swift_name, t_before + 1.0))
+            self.assertEqual(pro.pacer.blocked_until, 0.0)
+            self.assertEqual(self.requests[-1][1]["model"], swift_name)
+
+    async def test_per_minute_and_kong_rate_limit_exceeded_are_not_daily_exhausted(self):
+        """Thông điệp Kong 'API rate limit exceeded' và 'Rate limit exceeded per minute' KHÔNG bị nhận nhầm thành hết quota ngày."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        for body in (
+            {"message": "API rate limit exceeded"},
+            {"error": {"message": "Rate limit exceeded per minute", "code": "429"}},
+        ):
+            gw._PACERS.clear()
+            rpm_err = httpx.Response(429, json=body)
+            pro = self.gateway([rpm_err, ok("recovered")], model=pro_name)
+            r = await self._chat(pro)
+            self.assertEqual(r.retries, ["429"])
+            self.assertFalse(pro.pacer.is_exhausted(pro_name, self.clock.time()))
+
+    async def test_daily_429_without_fallback_fails_fast_even_when_remaining_gt_cooldown(self):
+        """Không có fallback_models: exhausted (cooldown 180s) vẫn fail-fast tức thì dù remaining=400s > 180s."""
+        pro_name = "vnptai-hackathon-2026/v-pro"
+        daily_err = httpx.Response(429, json={"error": {"message": "Daily quota exceeded", "code": "429"}})
+        pro = self.gateway([daily_err], model=pro_name)
+        with self.assertRaises(gw.openai.RateLimitError):
+            await self._chat(pro, seconds=400.0)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.clock.sleeps, [])
+        self.assertTrue(pro.pacer.is_exhausted(pro_name, self.clock.time()))
 
     async def test_retry_after_gt_120_preserved_and_marks_exhausted(self):
         """Retry-After > 120s được giữ nguyên giá trị và đánh dấu exhausted mà không chờ ngủ 60s từng phút."""

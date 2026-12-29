@@ -2158,8 +2158,13 @@ def do():
                         urls.append(dest)
         except Exception as exc:
             p = dict(url=url,loi=str(exc))
-        lines.append(xem(p,900))
-    return cut('\n'.join(lines).splitlines(),12000 if da_biet_api() else 7000)+dinh_kem(seen)
+        dai = max(900, min(2000, 7000 // max(1, len(urls))))
+        lines.append(xem(p,dai))
+    saved_pages = [{**{k:v for k,v in p.items() if k!='ma_nhung'},
+                    **({'thong_tin':thong_tin(p.get('chu',''))|p.get('cap',{})} if (p.get('chu') or p.get('cap')) and 'thong_tin' not in p else {})}
+                   for p in seen]
+    path = save(WEB,'do.json',dump(saved_pages).encode(),numbered=True) if saved_pages else ''
+    return cut('\n'.join(lines).splitlines(),12000 if da_biet_api() else 7000)+('\nJSON: '+path if path else '')+dinh_kem(seen)
 
 
 def song(*urls):

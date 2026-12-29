@@ -815,3 +815,30 @@ class Offline(unittest.TestCase):
         self.http.other = f'http://localhost:{port}/echo'
         got = self.w.lay('/other')
         self.assertEqual(got['chu'], 'session=secret789')
+
+    def test_probe_saves_do_json_with_all_table_rows_and_view_saved(self):
+        """web.do() phải ghi do_N.json chứa đủ mọi dòng bảng và in JSON: <path> để Web.probe().saved nhận được."""
+        rows_html = ''.join(
+            f'<tr><td><a href="/phieu?ma={ma}">{ma}</a></td><td>{loai}</td><td>PO-2103</td></tr>'
+            for ma, loai in (
+                ('NK-0001', 'Nhập kho'), ('NK-0002', 'Nhập kho'), ('NK-0003', 'Nhập kho'),
+                ('NK-0004', 'Nhập kho'), ('XT-0001', 'Xuất trả'), ('NK-0005', 'Nhập kho'),
+            )
+        )
+        list_html = (
+            '<title>Chứng từ kho</title>'
+            '<table><tr><th>Số chứng từ</th><th>Loại</th><th>Đơn mua</th></tr>'
+            f'{rows_html}</table>'
+            '<a href="/tep/hd.xml">hd.xml</a>'
+        )
+        self.w.request = lambda url, *a, **k: dict(self.w.page(list_html), url=url, ma=200)
+        raw_out = self.w.do()
+        view = web.View(raw_out, True).split()
+        self.assertTrue(view.saved, raw_out)
+        saved_path = Path(view.saved)
+        self.assertTrue(saved_path.is_file())
+        self.assertEqual(view.links, [self.url + '/tep/hd.xml'])
+        saved_data = json.loads(saved_path.read_text('utf-8'))
+        self.assertEqual(len(saved_data), 1)
+        got_ids = [r['Số chứng từ'] for r in saved_data[0]['bang'][0]['dong']]
+        self.assertEqual(got_ids, ['NK-0001', 'NK-0002', 'NK-0003', 'NK-0004', 'XT-0001', 'NK-0005'])
