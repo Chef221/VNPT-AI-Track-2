@@ -1,4 +1,4 @@
-# Hệ 
+# Harness chính thức 
 
 Đây là hệ thống đội dùng để thi **VNPT AI Hackathon, Track 2: The Builder**.
 
