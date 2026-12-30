@@ -91,11 +91,3 @@ Muốn đọc mã thì bắt đầu từ `agent.py`, rồi tới `desk.py` và `
 | `guard.py` | Chặn lệnh ghi hoặc gửi khi chưa tới lúc |
 | `history.py` | Rút gọn cuộc trao đổi cho vừa bộ nhớ của mô hình |
 | `box.py`, `tools.py`, `trace.py` | Chạy lệnh trong máy của đề, khai báo công cụ, ghi nhật ký |
-
-## Kiểm tra mã
-
-Sửa mã xong thì chạy bộ kiểm tra. Đứng ở thư mục kho này, dùng Python của kit và cài thêm `openpyxl`, `pypdf`:
-
-```bash
-PYTHONPATH=src python -m unittest discover -s tests -t . -p 'test_*.py'
-```
