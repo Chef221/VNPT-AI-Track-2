@@ -2,15 +2,16 @@
 
 Harness cho **VNPT AI Hackathon, Track 2: The Builder**. Một agent chạy trên Harbor, tự làm các đề việc văn phòng: xử lý tệp, thao tác trên trang web nội bộ và điều khiển phần mềm qua màn hình.
 
-Mã trong `src/` là bản ngày 29/12/2026, **chưa chạy đủ 100 đề và chưa nộp cổng chấm**. Các bản đã nộp trên bộ public 100 đề:
+Mã trong `src/` là bản đã nộp ngày 30/12/2026 và được **95,4 điểm**, cao nhất tới nay. Các bản đã nộp trên bộ public 100 đề:
 
 | Batch | Ngày nộp | Điểm | Mã |
 |---|---|---|---|
 | `kn0002` | 25/12/2026 | 81,8 | commit `9fcaf39` |
-| `kn0003` | 26/12/2026 | **93,7** | commit `1ac764f` |
+| `kn0003` | 26/12/2026 | 93,7 | commit `1ac764f` |
 | `kn0004` | 28/12/2026 | 91,7 | không lưu riêng ở kho này |
+| `kn0005` | 30/12/2026 | **95,4** | commit `b0bc27e` |
 
-Bản hiện tại phát triển tiếp từ `kn0004`. Muốn chạy lại đúng bản 93,7 thì dùng commit `1ac764f`.
+`kn0005` chạy 1 đề một lần (`-n 1`) để ít bị chặn hạn mức. Các lô trước chạy 2 đề cùng lúc.
 
 ## Cách hoạt động
 
