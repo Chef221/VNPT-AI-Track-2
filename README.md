@@ -1,4 +1,4 @@
-# Trợ lý làm việc văn phòng của đội WhyBeWhy1
+# Hệ 
 
 Đây là hệ thống đội dùng để thi **VNPT AI Hackathon, Track 2: The Builder**.
 
