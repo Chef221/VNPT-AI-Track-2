@@ -66,36 +66,6 @@ Lấy việc duyệt đề nghị thanh toán làm ví dụ:
 
 **Chỗ còn yếu:** quy định có nhiều ngoại lệ thì v-pro thỉnh thoảng vẫn áp sai. Đề màn hình cần nhiều thao tác thì có thể không kịp giờ.
 
-## Tự chạy thử
-
-Bạn cần bộ kit của ban tổ chức. Kho này không kèm kit, đề thi hay key. Làm theo README của kit để cài lệnh `track2` và tạo file `.env.team`, rồi đứng ở thư mục kit mà chạy.
-
-Cho hệ thống biết mã nằm ở đâu:
-
-```bash
-export PYTHONPATH=<thư mục kho này>/src
-```
-
-Chạy một đề mẫu:
-
-```bash
-.venv/bin/track2 run -p tasks/examples/<tên đề> --agent-import-path t2_harness.agent:T2Agent
-```
-
-Chạy cả 100 đề, lần lượt từng đề:
-
-```bash
-.venv/bin/track2 batch run --batch-id <mã lô> --agent-import-path t2_harness.agent:T2Agent -n 1
-```
-
-Mở cửa sổ khác để xem chạy tới đâu:
-
-```bash
-python3 <thư mục kho này>/bench/tien_do.py jobs/<mã lô>
-```
-
-Mỗi lần chạy đều tốn token của đội. Đừng đưa `.env.team` lên GitHub.
-
 ## Trong kho có gì
 
 | Thư mục | Nội dung |
