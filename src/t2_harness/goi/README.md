@@ -6,7 +6,7 @@ Hệ thống đưa các gói này vào máy đề rồi cài từ tệp, vì má
 |---|---|---|---|
 | beautifulsoup4 | 4.15.0 | MIT License | `d6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9` |
 | certifi | 2026.11.20 | Mozilla Public License 2.0 (MPL 2.0) | `7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f` |
-| charset-normalizer | 3.5.3 |  | `96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132` |
+| charset-normalizer | 3.5.3 | MIT | `96e268b0cbda016ac519513294fcd17032264085b600abaac58b93049477e132` |
 | et_xmlfile | 2.0.0 | MIT License | `7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa` |
 | idna | 3.22 | BSD-3-Clause | `31a31af1332d71003834bba75d6ace36b5c68932a27e803d745d3fb0e78988e4` |
 | openpyxl | 3.1.5 | MIT License | `5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2` |
